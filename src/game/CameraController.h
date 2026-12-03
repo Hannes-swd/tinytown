@@ -1,0 +1,66 @@
+#pragma once
+
+#include "render/RenderTypes.h"
+
+#include <glm/glm.hpp>
+
+#include <functional>
+
+union SDL_Event;
+
+namespace tt {
+
+// Orbit-Kamera wie bei einem Diorama auf dem Tisch:
+// Man schaut immer auf einen Punkt am Boden und kreist darum.
+//
+//   Rechte Maustaste ziehen   drehen und neigen
+//   Mittlere Maustaste ziehen verschieben (Boden "greifen")
+//   Mausrad                   zoomen
+//   W A S D / Pfeiltasten     verschieben
+//   Q / E                     drehen
+//   R / F                     neigen
+//
+// Die linke Maustaste bleibt frei für das Bauen (ab Schritt 4).
+class CameraController {
+public:
+    CameraController();
+
+    // Kamera sofort (ohne Nachziehen) auf eine Ansicht setzen.
+    void setView(glm::vec3 target, float yaw, float pitch, float distance);
+
+    void handleEvent(const SDL_Event& event);
+    void update(float dt);
+
+    // Kollision: liefert für eine Bodenstelle (x, z), wie hoch die Kamera dort mindestens sein muss
+    // (über dem Dach eines Hauses, sonst 0). Die Kamera wird dann sanft angehoben, nie herangezogen.
+    using Collider = std::function<float(glm::vec2 groundPos)>;
+    void setCollider(Collider collider) { m_collider = std::move(collider); }
+
+    Camera camera() const;
+    float distance() const { return m_current.distance; }
+
+private:
+    struct State {
+        glm::vec3 target{0.0f};
+        float yaw = 0.0f;   // Winkel um die Hochachse
+        float pitch = 0.0f; // Neigung über dem Boden
+        float distance = 0.0f;
+    };
+
+    glm::vec3 groundForward(float yaw) const;
+    glm::vec3 groundRight(float yaw) const;
+    void clampGoal();
+
+    State m_goal;    // wohin die Kamera will
+    State m_current; // wo sie gerade ist (weich nachgezogen)
+
+    glm::vec3 lookPoint() const;     // Punkt, um den die Kamera kreist (etwas über dem Boden)
+    glm::vec3 orbitDirection() const; // Richtung vom Blickpunkt zur Kamera
+
+    bool m_rotating = false;
+    bool m_panning = false;
+    Collider m_collider;
+    float m_lift = 0.0f; // aktuelles Anheben über Häuser
+};
+
+} // namespace tt

@@ -1,0 +1,33 @@
+#pragma once
+
+#include <cstdint>
+
+namespace tt {
+
+// Oberflächen-Materialien. Der Shader (scene.frag) berechnet daraus prozedurale
+// Muster: Fugen, Struktur, Relief, Glanz. Die Farbe kommt weiterhin aus der Palette.
+// Die Nummern müssen zu den MAT_*-Konstanten in shaders/common.glsl passen.
+enum class Material : uint8_t {
+    None = 0,      // nur Papier-/Kartonstruktur
+    Brick = 1,     // Ziegel im Läuferverband
+    Plaster = 2,   // Putz mit Flecken und Patina
+    RoofTiles = 3, // Dachziegel in Reihen
+    Copper = 4,    // Kupferdach mit Stehfalzen und Grünspan
+    Cobble = 5,    // Kopfsteinpflaster
+    Asphalt = 6,   // Asphalt mit Körnung und Flicken
+    Grass = 7,     // Wiese
+    Wood = 8,      // Holz mit Maserung
+    Stone = 9,     // Naturstein in Blöcken
+    Gravel = 10,   // Kies (Flachdach)
+    Slabs = 11,    // Gehwegplatten
+    Glass = 12,    // Glas: spiegelt den Himmel
+    Hedge = 13,    // Hecke (Wolle)
+    Metal = 14,    // Metall: leichter Glanz
+    Paint = 15,    // lackiertes Holz: glatt, leichter Glanz
+    Fabric = 16,   // Stoff (Markisen)
+    Emissive = 17, // Lampenglas: leuchtet nachts
+};
+
+inline float materialValue(Material m) { return static_cast<float>(m); }
+
+} // namespace tt

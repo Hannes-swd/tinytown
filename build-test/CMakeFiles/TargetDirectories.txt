@@ -1,0 +1,11 @@
+C:/Users/hanne/Cpp/TinyTown/build-test/CMakeFiles/imgui.dir
+C:/Users/hanne/Cpp/TinyTown/build-test/CMakeFiles/TinyTownShaders.dir
+C:/Users/hanne/Cpp/TinyTown/build-test/CMakeFiles/TinyTown.dir
+C:/Users/hanne/Cpp/TinyTown/build-test/CMakeFiles/ALL_BUILD.dir
+C:/Users/hanne/Cpp/TinyTown/build-test/CMakeFiles/ZERO_CHECK.dir
+C:/Users/hanne/Cpp/TinyTown/build/_deps/sdl3-build/CMakeFiles/SDL3-static.dir
+C:/Users/hanne/Cpp/TinyTown/build/_deps/sdl3-build/CMakeFiles/ALL_BUILD.dir
+C:/Users/hanne/Cpp/TinyTown/build/_deps/vk_bootstrap-build/CMakeFiles/vk-bootstrap.dir
+C:/Users/hanne/Cpp/TinyTown/build/_deps/vk_bootstrap-build/CMakeFiles/ALL_BUILD.dir
+C:/Users/hanne/Cpp/TinyTown/build/_deps/vulkanmemoryallocator-build/CMakeFiles/ALL_BUILD.dir
+C:/Users/hanne/Cpp/TinyTown/build/_deps/glm-build/CMakeFiles/ALL_BUILD.dir

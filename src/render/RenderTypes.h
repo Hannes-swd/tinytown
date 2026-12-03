@@ -1,0 +1,80 @@
+#pragma once
+
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+
+#include <cstdint>
+#include <span>
+
+namespace tt {
+
+// Verweis auf ein Mesh im Renderer (vom Renderer vergeben).
+using MeshHandle = uint32_t;
+constexpr MeshHandle kInvalidMesh = UINT32_MAX;
+
+// Verweis auf eine Instanzliste im Renderer. kDefaultInstances = eine Einheits-Instanz.
+using InstanceHandle = uint32_t;
+constexpr InstanceHandle kDefaultInstances = 0;
+
+// Eine Kopie eines Meshes: eigene Lage/Größe und Farbton. color.a = Stärke des Winds (0 = steht still).
+struct InstanceData {
+    glm::mat4 model{1.0f};
+    glm::vec4 color{1.0f, 1.0f, 1.0f, 0.0f};
+};
+
+// Wie die Oberfläche im Stil-Shader behandelt wird.
+enum class SurfaceKind : uint32_t {
+    Cardboard = 0, // Gebäude: Karton mit hellen, abgegriffenen Kanten
+    Ground = 1,    // Boden, Straßen, Grundstücke: weiches Papier
+};
+
+// Ein Objekt, das gezeichnet werden soll. Die Simulation erzeugt diese Liste,
+// der Renderer zeichnet sie nur.
+struct SceneObject {
+    MeshHandle mesh = kInvalidMesh;
+    InstanceHandle instances = kDefaultInstances;
+    glm::mat4 model{1.0f};
+    glm::vec3 size{1.0f}; // Weltgröße (für Kanten-Effekt)
+    glm::vec3 color{1.0f};
+    SurfaceKind surface = SurfaceKind::Ground;
+    bool glow = false; // Leuchtstern (Billboard, additiv), wird nach der Szene gezeichnet
+};
+
+// Punktlicht (Laterne, Scheinwerfer ...): beleuchtet alles im Umkreis `radius`.
+struct PointLight {
+    glm::vec3 position{0.0f};
+    float radius = 10.0f;
+    glm::vec3 color{1.0f};
+    float intensity = 1.0f;
+};
+
+struct Camera {
+    glm::vec3 eye{0.0f, 10.0f, 20.0f};
+    glm::vec3 target{0.0f};
+    float fovY = glm::radians(35.0f);
+};
+
+inline glm::mat4 cameraView(const Camera& camera) {
+    return glm::lookAt(camera.eye, camera.target, glm::vec3(0, 1, 0));
+}
+
+inline glm::mat4 cameraProjection(const Camera& camera, float aspect) {
+    glm::mat4 proj = glm::perspective(camera.fovY, aspect, 0.5f, 600.0f);
+    proj[1][1] *= -1.0f; // Vulkan: Y zeigt im Bild nach unten
+    return proj;
+}
+
+struct FrameParams {
+    Camera camera;
+    glm::vec3 sunDirection{0.0f, 1.0f, 0.0f}; // zeigt zur Sonne
+    glm::vec3 sunColor{1.0f};
+    float shadowRadius = 30.0f; // Bereich um das Kameraziel, der Schatten bekommt
+    float time = 0.0f;
+    bool dreamStyle = true; // Stil-Shader an/aus
+    glm::vec3 ambient{1.0f};  // Faktor fürs Umgebungslicht (nachts dunkel und bläulich)
+    float night = 0.0f;       // 0 = Tag, 1 = tiefe Nacht
+    glm::vec3 skyColor{0.10f, 0.07f, 0.16f}; // Hintergrund (linear)
+    std::span<const PointLight> lights;
+};
+
+} // namespace tt

@@ -1,0 +1,41 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\hanne\Cpp\TinyTown\build-test\CMakeFiles\ecfc9ad222208de640acb23206c50686\glow.frag.spv.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\hanne\Cpp\TinyTown\build-test\CMakeFiles\ecfc9ad222208de640acb23206c50686\glow.vert.spv.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\hanne\Cpp\TinyTown\build-test\CMakeFiles\ecfc9ad222208de640acb23206c50686\scene.frag.spv.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\hanne\Cpp\TinyTown\build-test\CMakeFiles\ecfc9ad222208de640acb23206c50686\scene.vert.spv.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\hanne\Cpp\TinyTown\build-test\CMakeFiles\ecfc9ad222208de640acb23206c50686\shadow.vert.spv.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\hanne\Cpp\TinyTown\build-test\CMakeFiles\9ae585ede84c7c54e591abbf577b2b9f\TinyTownShaders.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\hanne\Cpp\TinyTown\CMakeLists.txt" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="C:\Users\hanne\Cpp\TinyTown\shaders\scene.vert" />
+    <None Include="C:\Users\hanne\Cpp\TinyTown\shaders\scene.frag" />
+    <None Include="C:\Users\hanne\Cpp\TinyTown\shaders\shadow.vert" />
+    <None Include="C:\Users\hanne\Cpp\TinyTown\shaders\glow.vert" />
+    <None Include="C:\Users\hanne\Cpp\TinyTown\shaders\glow.frag" />
+    <None Include="C:\Users\hanne\Cpp\TinyTown\shaders\common.glsl" />
+    <None Include="C:\Users\hanne\Cpp\TinyTown\shaders\materials.glsl" />
+    <None Include="C:\Users\hanne\Cpp\TinyTown\shaders\interior.glsl" />
+    <None Include="C:\Users\hanne\Cpp\TinyTown\shaders\lights.glsl" />
+    <None Include="C:\Users\hanne\Cpp\TinyTown\build-test\CMakeFiles\TinyTownShaders" />
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{B9CA9F24-2E41-30A0-8129-7CF1093478ED}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>
