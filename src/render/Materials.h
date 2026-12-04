@@ -26,6 +26,10 @@ enum class Material : uint8_t {
     Paint = 15,    // lackiertes Holz: glatt, leichter Glanz
     Fabric = 16,   // Stoff (Markisen)
     Emissive = 17, // Lampenglas: leuchtet nachts
+    Ice = 18,      // Eis (Eiszapfen): glasig, glänzend, durchscheinend
+    Snow = 19,     // Schnee (Schneedecke auf Dächern)
+    Bark = 20,     // Baumrinde mit Furchen
+    Needle = 21,   // Nadeln/Blätter: feine Körnung
 };
 
 inline float materialValue(Material m) { return static_cast<float>(m); }

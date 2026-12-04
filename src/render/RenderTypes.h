@@ -26,6 +26,8 @@ struct InstanceData {
 enum class SurfaceKind : uint32_t {
     Cardboard = 0, // Gebäude: Karton mit hellen, abgegriffenen Kanten
     Ground = 1,    // Boden, Straßen, Grundstücke: weiches Papier
+    Snowfall = 2,  // Partikel: fallende Schneeflocken
+    Smoke = 3,     // Partikel: Rauch aus Schornsteinen
 };
 
 // Ein Objekt, das gezeichnet werden soll. Die Simulation erzeugt diese Liste,
@@ -38,6 +40,7 @@ struct SceneObject {
     glm::vec3 color{1.0f};
     SurfaceKind surface = SurfaceKind::Ground;
     bool glow = false; // Leuchtstern (Billboard, additiv), wird nach der Szene gezeichnet
+    bool particles = false; // Schneeflocken/Rauch (Billboards, halbtransparent), nach der Szene
 };
 
 // Punktlicht (Laterne, Scheinwerfer ...): beleuchtet alles im Umkreis `radius`.
@@ -74,6 +77,8 @@ struct FrameParams {
     glm::vec3 ambient{1.0f};  // Faktor fürs Umgebungslicht (nachts dunkel und bläulich)
     float night = 0.0f;       // 0 = Tag, 1 = tiefe Nacht
     glm::vec3 skyColor{0.10f, 0.07f, 0.16f}; // Hintergrund (linear)
+    float snowfall = 1.0f; // Stärke des fallenden Schnees (0 = kein Schneefall)
+    float haze = 1.0f;     // Winterdunst in der Ferne (0 = klar)
     std::span<const PointLight> lights;
 };
 

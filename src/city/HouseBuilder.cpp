@@ -192,7 +192,13 @@ public:
             const glm::vec3 side = -glm::normalize(glm::cross(top[j] - top[i], normal));
             quad(top[i], bot[i], bot[j], top[j], side, role);
         }
+        // Winter: auf nicht zu steilen Dachflächen liegt eine dicke Schneedecke
+        if (role == Role::Roof && normal.y > 0.5f) {
+            slab(top, kRoofSnow * normal.y, Role::Snow);
+        }
     }
+
+    static constexpr float kRoofSnow = 0.14f; // Dicke der Schneedecke auf flachen Dächern
 
     bool piece(const std::string& name, const glm::mat4& local, glm::vec4 room = glm::vec4(0.0f)) {
         const int index = m_kit.pieceIndex(name);
@@ -678,12 +684,38 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
         }
     }
 
+    // --- Eiszapfen: hängen in Abschnitten von 1,2 m an einer Kante (a -> b, lokal), nicht überall ---
+    auto icicleRow = [&](glm::vec3 a, glm::vec3 c, glm::vec3 outward, float chance, uint32_t salt) {
+        const float len = glm::length(c - a);
+        const int n = static_cast<int>(std::floor(len / 1.2f));
+        if (n <= 0) {
+            return;
+        }
+        const glm::vec3 dir = (c - a) / len;
+        const glm::vec3 tangent = glm::cross(up, outward);
+        const float start = (len - static_cast<float>(n) * 1.2f) * 0.5f + 0.6f;
+        for (int i = 0; i < n; ++i) {
+            const auto iu = static_cast<uint32_t>(i);
+            if (rand01(spec.seed, 900u + salt, iu) >= chance) {
+                continue;
+            }
+            const glm::vec3 p = a + dir * (start + 1.2f * static_cast<float>(i));
+            const glm::mat4 m(glm::vec4(tangent, 0), glm::vec4(up, 0), glm::vec4(outward, 0), glm::vec4(p, 1));
+            b.piece(rand01(spec.seed, 950u + salt, iu) < 0.5f ? "icicles" : "icicles_b", m);
+        }
+    };
+
     // --- Dach ------------------------------------------------------------------
     if (rc.roof == RoofKind::Flat) {
         b.setMaterialOverride(Material::Gravel); // Flachdach: Kies
         b.box({-hx, wallTop, -hz}, {hx, wallTop + 0.12f, hz}, Role::Plinth);
         b.setMaterialOverride(std::nullopt);
         const float t = 0.3f; // Attika rundherum
+        // Schnee auf dem Flachdach, innerhalb der Attika
+        b.box({-hx + t, wallTop + 0.12f, -hz + t}, {hx - t, wallTop + 0.30f, hz - t}, Role::Snow);
+        // Eiszapfen an der Attika (vorne und hinten, seltener als an Traufen)
+        icicleRow({-hx, wallTop + 0.6f, -hz - 0.12f}, {hx, wallTop + 0.6f, -hz - 0.12f}, {0, 0, -1}, 0.35f, 1u);
+        icicleRow({-hx, wallTop + 0.6f, hz + 0.12f}, {hx, wallTop + 0.6f, hz + 0.12f}, {0, 0, 1}, 0.35f, 2u);
         b.box({-hx - 0.1f, wallTop, -hz - 0.1f}, {hx + 0.1f, wallTop + 0.6f, -hz + t}, Role::Accent);
         b.box({-hx - 0.1f, wallTop, hz - t}, {hx + 0.1f, wallTop + 0.6f, hz + 0.1f}, Role::Accent);
         b.box({-hx - 0.1f, wallTop, -hz + t}, {-hx + t, wallTop + 0.6f, hz - t}, Role::Accent);
@@ -739,6 +771,15 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
         b.slab({B(-1, 1), B(-1, -1), Rm}, th * 0.7f, Role::Roof);
         b.slab({B(1, -1), B(1, 1), Rp}, th * 0.7f, Role::Roof);
         ridgeY = yb + ridgeH2;
+        // Eiszapfen an allen vier Traufen
+        for (int s = -1; s <= 1; s += 2) {
+            const float fs = static_cast<float>(s);
+            const float ey = wallTop - 0.07f;
+            icicleRow(L(-(halfAlong + eo), fs * (halfAcross + eo - 0.04f), ey), L(halfAlong + eo, fs * (halfAcross + eo - 0.04f), ey),
+                      L(0.0f, fs, 0.0f) - L(0.0f, 0.0f, 0.0f), 0.55f, 10u + static_cast<uint32_t>(s + 1));
+            icicleRow(L(fs * (halfAlong + eo - 0.04f), -(halfAcross + eo), ey), L(fs * (halfAlong + eo - 0.04f), halfAcross + eo, ey),
+                      L(fs, 0.0f, 0.0f) - L(0.0f, 0.0f, 0.0f), 0.55f, 20u + static_cast<uint32_t>(s + 1));
+        }
         surfaceY = [=](float across) {
             const float a = std::abs(across);
             return a > bC ? wallTop + (halfAcross - a) * lowTan : yb + (bC - a) * upTan;
@@ -793,6 +834,22 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
             }
         }
         surfaceY = [=](float across) { return wallTop + ridgeH * (1.0f - std::abs(across) / halfAcross); };
+
+        // Eiszapfen an den Traufen (beim Walmdach auch an den Stirnseiten)
+        const float ey = eaveY - 0.01f;
+        const float along0 = (!alongX && rc.stepped) ? -halfAlong + 0.3f : -halfAlong - o;
+        for (int s = -1; s <= 1; s += 2) {
+            const float fs = static_cast<float>(s);
+            const glm::vec3 outAcross = L(0.0f, fs, 0.0f) - L(0.0f, 0.0f, 0.0f);
+            icicleRow(L(along0 + 0.1f, fs * (halfAcross + o - 0.06f), ey), L(halfAlong + o - 0.1f, fs * (halfAcross + o - 0.06f), ey),
+                      outAcross, 0.6f, 30u + static_cast<uint32_t>(s + 1));
+            if (rc.roof == RoofKind::Hip) {
+                const glm::vec3 outAlong = L(fs, 0.0f, 0.0f) - L(0.0f, 0.0f, 0.0f);
+                icicleRow(L(fs * (halfAlong + o - 0.06f), -(halfAcross + o) + 0.1f, ey),
+                          L(fs * (halfAlong + o - 0.06f), halfAcross + o - 0.1f, ey), outAlong, 0.6f,
+                          40u + static_cast<uint32_t>(s + 1));
+            }
+        }
     }
 
     // --- Gauben auf der vorderen Dachfläche --------------------------------------

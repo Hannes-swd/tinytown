@@ -76,7 +76,9 @@ set(SHADER_SOURCES
     shaders/scene.frag
     shaders/shadow.vert
     shaders/glow.vert
-    shaders/glow.frag)
+    shaders/glow.frag
+    shaders/particles.vert
+    shaders/particles.frag)
 
 set(SHADER_INCLUDES
     shaders/common.glsl

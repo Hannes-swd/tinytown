@@ -20,6 +20,10 @@ const int MAT_METAL = 14;
 const int MAT_PAINT = 15;
 const int MAT_FABRIC = 16;
 const int MAT_EMISSIVE = 17; // Lampenglas: leuchtet nachts selbst
+const int MAT_ICE = 18;      // Eiszapfen: glasig, glänzend
+const int MAT_SNOW = 19;     // Schneedecke (eigene Geometrie auf Dächern)
+const int MAT_BARK = 20;     // Baumrinde mit Längsfurchen
+const int MAT_NEEDLE = 21;   // Nadeln/Blätter
 
 // ---------------------------------------------------------------------------
 // Rauschen und Zellen in 2D
@@ -263,6 +267,34 @@ MatOut evalMaterial(int m, vec2 uv, vec3 wp, vec3 base) {
     } else if (m == MAT_GLASS) {
         o.spec = 1.2;
         o.gloss = 180.0;
+    } else if (m == MAT_BARK) {
+        // Längsfurchen (entlang des Asts = uv.y bei senkrechten Flächen), Flechten-Flecken
+        float furrow = n2(vec2(uv.x * 46.0, uv.y * 5.0)) * 0.7 + n2(vec2(uv.x * 110.0, uv.y * 12.0)) * 0.3;
+        float ridge = smoothstep(0.32, 0.68, furrow);
+        vec3 c = base * (0.55 + 0.6 * ridge) * (0.9 + 0.2 * n2(uv * 30.0));
+        float lichen = smoothstep(0.66, 0.82, fbm2(uv * 2.4 + 9.0));
+        o.albedo = mix(c, vec3(0.40, 0.46, 0.36), lichen * 0.45);
+        o.height = ridge;
+        o.relief = 0.004;
+        o.spec = 0.02;
+    } else if (m == MAT_NEEDLE) {
+        float fine = n2(uv * 85.0);
+        o.albedo = base * (0.68 + 0.55 * fine) * (0.85 + 0.3 * n2(uv * 9.0));
+        o.height = fine;
+        o.relief = 0.003;
+        o.spec = 0.06;
+        o.gloss = 20.0;
+    } else if (m == MAT_SNOW) {
+        float drift = fbm2(uv * 1.6);
+        o.albedo = base * (0.94 + 0.06 * n2(uv * 24.0));
+        o.height = drift * 0.8 + n2(uv * 18.0) * 0.2;
+        o.relief = 0.025;
+        o.spec = 0.10;
+        o.gloss = 10.0;
+    } else if (m == MAT_ICE) {
+        o.albedo = base * (0.9 + 0.1 * n2(uv * 40.0));
+        o.spec = 1.6;
+        o.gloss = 140.0;
     }
     return o;
 }
@@ -278,6 +310,9 @@ float featureSize(int m) {
     if (m == MAT_WOOD) return 0.19;
     if (m == MAT_COPPER) return 0.42;
     if (m == MAT_GRASS) return 0.05;
+    if (m == MAT_BARK) return 0.03;
+    if (m == MAT_NEEDLE) return 0.02;
+    if (m == MAT_SNOW) return 0.4;
     return 0.05;
 }
 

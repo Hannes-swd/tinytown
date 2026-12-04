@@ -32,7 +32,9 @@ public:
 
     void beginFrame();
     // autoGrow: Häuser stocken mit der Zeit von selbst auf
-    void buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, TimeOfDay& time, bool& autoGrow);
+    // snowfall: Stärke des fallenden Schnees (0..1), Regler im Ansicht-Tab
+    void buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, TimeOfDay& time, bool& autoGrow,
+                   float& snowfall);
     ImDrawData* endFrame();
 
 private:

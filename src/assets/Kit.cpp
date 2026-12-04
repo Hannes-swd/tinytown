@@ -112,7 +112,8 @@ MeshData Kit::buildMesh(const KitPiece& piece) const {
         const auto base = static_cast<uint32_t>(mesh.vertices.size());
         const Role r = roleFromName(part.role);
         const float role = static_cast<float>(r);
-        const float wool = isWoolRole(r) ? 1.0f : 0.0f; // Woll-/Filz-Oberfläche im Shader
+        // 0.5 = Laub/Nadeln (weiches, durchscheinendes Licht); 1.0 wäre Wolle (nur Hecken)
+        const float wool = isFoliageRole(r) ? 0.5f : 0.0f;
         for (size_t i = 0; i < part.positions.size(); ++i) {
             mesh.vertices.push_back({part.positions[i], part.normals[i], glm::vec3(role, -1.0f, wool)});
         }

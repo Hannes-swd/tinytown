@@ -10,6 +10,8 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 ambient;     // rgb: Faktor fürs Umgebungslicht, w: Nacht (0 = Tag, 1 = tiefe Nacht)
     vec4 camRight;    // Kameraachsen für Leuchtsterne
     vec4 camUp;
+    vec4 weather;     // xyz: Kameraziel (Mitte des Schneefalls), w: Schneefall-Stärke 0..1
+    vec4 skyColor;    // rgb: Himmel/Dunst (linear), w: Dunst-Stärke
 } scene;
 
 // Leichtes Wiegen im Wind: je höher über dem Fuß des Objekts, desto stärker.

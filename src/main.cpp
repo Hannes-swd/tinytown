@@ -100,6 +100,10 @@ void applyUpgradeTest(tt::LotCollection& lots) {
 // Laterne aus dem Kit: Höhe des Lichtpunkts im Glas (muss zu tools/blender/make_kit.py passen)
 constexpr float kLampLightHeight = 3.72f;
 const glm::vec3 kLampColor(1.0f, 0.70f, 0.32f); // warmes Natriumdampf-Gelb
+// Schornstein aus dem Kit: Höhe, an der der Rauch aufsteigt (Rauchrohre mit Hut, make_kit.py)
+constexpr float kChimneySmokeHeight = 2.22f;
+constexpr uint32_t kSnowflakes = 9000;   // fallende Flocken (Anteil sichtbar je nach Schneefall-Regler)
+constexpr int kSmokePuffs = 8;           // Rauchwolken pro Schornstein
 
 // Nächster Punkt auf einem Straßenrand (wie beim Einrasten mit der Maus)
 glm::vec2 onRoadEdge(const tt::RoadNetwork& roads, glm::vec2 p) {
@@ -333,12 +337,13 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 applyUpgradeTest(lots);
             }
             // Kleines Wäldchen (von Hand gesetzte Natur)
-            const char* forest[] = {"tree_conifer", "tree_conifer", "tree_round", "tree_poplar", "bush", "tree_round_b"};
+            const char* forest[] = {"tree_conifer", "tree_fir", "tree_round", "tree_poplar",
+                                    "bush",         "tree_conifer", "tree_round_b", "bush_berry"};
             for (uint32_t i = 0; i < 40; ++i) {
                 const float a = static_cast<float>(i) * 2.39996f;
                 const float r = 2.2f * std::sqrt(static_cast<float>(i));
                 tt::NatureItem item;
-                item.piece = forest[(i * 7u + i / 3u) % 6u];
+                item.piece = forest[(i * 7u + i / 3u) % 8u];
                 item.position = glm::vec2(-62.0f, 58.0f) + glm::vec2(std::cos(a), std::sin(a)) * r;
                 item.yaw = a * 3.0f;
                 item.scale = 0.8f + 0.4f * static_cast<float>((i * 37u) % 10u) / 10.0f;
@@ -447,10 +452,45 @@ int run(bool testScene, bool noInput, bool styleTest) {
         const tt::MeshHandle glowMesh = renderer.createMesh(glowQuad);
         const tt::InstanceHandle glowInstances = renderer.createInstances({});
 
+        // Winter: fallender Schnee (feste Zufallswerte je Flocke, Bewegung rechnet der Shader)
+        tt::InstanceHandle snowInstances = tt::kDefaultInstances;
+        {
+            std::vector<tt::InstanceData> flakes(kSnowflakes);
+            uint32_t r = 2463534242u;
+            auto next = [&r] {
+                r ^= r << 13;
+                r ^= r >> 17;
+                r ^= r << 5;
+                return static_cast<float>(r & 0xFFFFFF) / 16777215.0f;
+            };
+            for (tt::InstanceData& f : flakes) {
+                f.color = glm::vec4(next(), next(), next(), next());
+            }
+            snowInstances = renderer.createInstances(flakes);
+        }
+        // Rauch aus den Schornsteinen (wird mit den Bauteilen neu aufgebaut)
+        const tt::InstanceHandle smokeInstances = renderer.createInstances({});
+        std::vector<tt::InstanceData> smokeData;
+
         auto uploadPieces = [&] {
             std::vector<std::vector<tt::InstanceData>> perPiece(pieceMeshes.size());
             lampLights.clear();
             glowData.clear();
+            smokeData.clear();
+            const int chimneyIndex = kit.pieceIndex("chimney");
+            auto addSmoke = [&](const glm::mat4& chimney) {
+                const glm::vec3 top = glm::vec3(chimney * glm::vec4(0.0f, kChimneySmokeHeight, 0.0f, 1.0f));
+                const float h = std::fmod(std::abs(top.x * 12.9898f + top.z * 78.233f), 1.0f);
+                if (h > 0.78f) {
+                    return; // nicht in jedem Haus wird gerade geheizt
+                }
+                for (int k = 0; k < kSmokePuffs; ++k) {
+                    const float phase = (static_cast<float>(k) + h * 0.7f) / static_cast<float>(kSmokePuffs);
+                    const float rnd = std::fmod(h * 37.0f + static_cast<float>(k) * 0.618f, 1.0f);
+                    smokeData.push_back({glm::translate(glm::mat4(1.0f), top),
+                                         glm::vec4(phase, rnd, 0.7f + 0.3f * h, 0.0f)});
+                }
+            };
             auto addLamp = [&](glm::vec2 pos, float baseY) {
                 const glm::vec3 p(pos.x, baseY + kLampLightHeight, pos.y);
                 lampLights.push_back({p, 12.0f, kLampColor, 22.0f});
@@ -484,6 +524,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         }
                         perPiece[static_cast<size_t>(p.piece)].push_back(
                             {m, glm::vec4(static_cast<float>(p.palette), room.x, room.y, code)});
+                        if (p.piece == chimneyIndex) {
+                            addSmoke(p.transform);
+                        }
                     }
                 }
             };
@@ -508,6 +551,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 renderer.updateInstances(pieceInstances[i], perPiece[i]);
             }
             renderer.updateInstances(glowInstances, glowData);
+            renderer.updateInstances(smokeInstances, smokeData);
         };
         syncKitMeshes();
         uploadPieces();
@@ -517,6 +561,20 @@ int run(bool testScene, bool noInput, bool styleTest) {
             glowObj.instances = glowInstances;
             glowObj.glow = true;
             scene.push_back(glowObj); // nach allen festen Objekten
+
+            tt::SceneObject smokeObj;
+            smokeObj.mesh = glowMesh;
+            smokeObj.instances = smokeInstances;
+            smokeObj.particles = true;
+            smokeObj.surface = tt::SurfaceKind::Smoke;
+            scene.push_back(smokeObj);
+
+            tt::SceneObject snowObj;
+            snowObj.mesh = glowMesh;
+            snowObj.instances = snowInstances;
+            snowObj.particles = true;
+            snowObj.surface = tt::SurfaceKind::Snowfall;
+            scene.push_back(snowObj);
         }
 
         tt::FrameParams params;
@@ -526,6 +584,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
 
         bool dream = true;
         bool autoGrow = true;     // Häuser stocken mit der Zeit von selbst auf
+        float snowfall = 0.6f;    // Winter: wie stark es schneit (Regler im Ansicht-Tab)
         float growHours = 0.0f;   // Spielzeit seit dem letzten Wachsen
         uint32_t growRandom = 12345u;
         bool roomsReported = false; // Meldung, wenn der Zimmer-Shader im Hintergrund fertig ist
@@ -631,7 +690,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
 
             // Menü aufbauen (kann Werkzeug und Stil ändern)
             ui.beginFrame();
-            ui.buildMenu(tools, lots, dream, timeOfDay, autoGrow);
+            ui.buildMenu(tools, lots, dream, timeOfDay, autoGrow, snowfall);
 
             // Wachsen von selbst: pro halber Spielstunde stockt ein zufälliges Haus auf
             if (autoGrow && !g_fixedTime) {
@@ -665,6 +724,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
             params.ambient = day.ambient;
             params.night = day.lamps;
             params.skyColor = day.sky;
+            params.snowfall = snowfall;
+            params.haze = 0.55f + 0.6f * snowfall; // bei starkem Schneefall verschwimmt die Ferne mehr
             frameLights.clear();
             if (day.lamps > 0.01f) {
                 for (tt::PointLight l : lampLights) {

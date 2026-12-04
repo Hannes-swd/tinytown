@@ -29,6 +29,8 @@ struct SceneUniforms {
     glm::vec4 ambient;   // rgb = Umgebungslicht-Faktor, w = Nacht (0..1)
     glm::vec4 camRight;  // für Leuchtsterne (Billboards)
     glm::vec4 camUp;
+    glm::vec4 weather;   // xyz = Kameraziel, w = Schneefall-Stärke
+    glm::vec4 skyColor;  // rgb = Himmel/Dunst, w = Dunst-Stärke
 };
 
 // Punktlichter auf der Grafikkarte: Liste + Raster über die Stadt. Jede Rasterzelle kennt
@@ -89,6 +91,7 @@ struct PipelineDesc {
     bool depthBias = false;
     bool positionOnly = false; // Schattenpass braucht keine Normalen
     bool additive = false;     // Leuchten: Farbe addieren, Tiefe nur testen
+    bool alphaBlend = false;   // Partikel: halbtransparent mischen, Tiefe nur testen
 };
 
 VkPipeline buildPipeline(VkDevice device, VkPipelineLayout layout, const PipelineDesc& desc,
@@ -155,7 +158,7 @@ VkPipeline buildPipeline(VkDevice device, VkPipelineLayout layout, const Pipelin
 
     VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depthStencil.depthTestEnable = VK_TRUE;
-    depthStencil.depthWriteEnable = desc.additive ? VK_FALSE : VK_TRUE;
+    depthStencil.depthWriteEnable = (desc.additive || desc.alphaBlend) ? VK_FALSE : VK_TRUE;
     depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
     VkPipelineColorBlendAttachmentState blendAttachment{};
@@ -165,6 +168,14 @@ VkPipeline buildPipeline(VkDevice device, VkPipelineLayout layout, const Pipelin
         blendAttachment.blendEnable = VK_TRUE;
         blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+        blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    } else if (desc.alphaBlend) {
+        blendAttachment.blendEnable = VK_TRUE;
+        blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
         blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -263,6 +274,7 @@ Renderer::~Renderer() {
     vkDestroyPipeline(device, m_scenePipeline, nullptr);
     vkDestroyPipeline(device, m_shadowPipeline, nullptr);
     vkDestroyPipeline(device, m_glowPipeline, nullptr);
+    vkDestroyPipeline(device, m_particlePipeline, nullptr);
     vkDestroyPipelineLayout(device, m_pipelineLayout, nullptr);
     vkDestroyDescriptorPool(device, m_descriptorPool, nullptr);
     vkDestroyDescriptorSetLayout(device, m_setLayout, nullptr);
@@ -516,6 +528,19 @@ void Renderer::createPipelines() {
     vkDestroyShaderModule(device, glowFrag, nullptr);
     vkDestroyShaderModule(device, glowVert, nullptr);
 
+    // Schneeflocken und Rauch: halbtransparente Billboards, Tiefe nur testen
+    VkShaderModule partVert = loadShader(device, "particles.vert.spv");
+    VkShaderModule partFrag = loadShader(device, "particles.frag.spv");
+    PipelineDesc partDesc;
+    partDesc.vert = partVert;
+    partDesc.frag = partFrag;
+    partDesc.colorFormat = m_ctx.swapchainFormat();
+    partDesc.depthFormat = kDepthFormat;
+    partDesc.alphaBlend = true;
+    m_particlePipeline = buildPipeline(device, m_pipelineLayout, partDesc, m_pipelineCache);
+    vkDestroyShaderModule(device, partFrag, nullptr);
+    vkDestroyShaderModule(device, partVert, nullptr);
+
     vkDestroyShaderModule(device, shadowVert, nullptr);
     vkDestroyShaderModule(device, fastFrag, nullptr);
     vkDestroyShaderModule(device, sceneVert, nullptr);
@@ -645,6 +670,8 @@ void Renderer::updateSceneUniforms(FrameData& frame, const FrameParams& params) 
     u.ambient = glm::vec4(params.ambient, params.night);
     u.camRight = glm::vec4(view[0][0], view[1][0], view[2][0], 0.0f);
     u.camUp = glm::vec4(view[0][1], view[1][1], view[2][1], 0.0f);
+    u.weather = glm::vec4(params.camera.target, params.snowfall);
+    u.skyColor = glm::vec4(params.skyColor, params.haze);
     std::memcpy(frame.sceneUniforms.mapped, &u, sizeof(u));
 
     // Punktlichter in die Rasterzellen eintragen, die sie erreichen
@@ -743,10 +770,11 @@ void Renderer::drawFrame(const FrameParams& params, std::span<const SceneObject>
     m_frameIndex = (m_frameIndex + 1) % kFramesInFlight;
 }
 
-void Renderer::drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> objects, bool glow) {
+void Renderer::drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> objects, DrawPass pass) {
     MeshHandle bound = kInvalidMesh;
     for (const SceneObject& object : objects) {
-        if (object.glow != glow) {
+        const DrawPass objectPass = object.glow ? DrawPass::Glow : (object.particles ? DrawPass::Particles : DrawPass::Solid);
+        if (objectPass != pass) {
             continue;
         }
         if (object.mesh >= m_meshes.size() || m_meshes[object.mesh].indexCount == 0) {
@@ -810,7 +838,7 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
     vkCmdBeginRendering(cmd, &shadowPass);
     setViewportAndScissor(cmd, m_shadowMap.extent);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_shadowPipeline);
-    drawObjects(cmd, objects, false);
+    drawObjects(cmd, objects, DrawPass::Solid);
     vkCmdEndRendering(cmd);
 
     transitionImage(cmd, m_shadowMap.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
@@ -858,10 +886,13 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
     // Sobald der volle Shader (Zimmer) fertig übersetzt ist, wird er benutzt
     const VkPipeline scenePipeline = roomsReady() ? m_fullScenePipeline : m_scenePipeline;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeline);
-    drawObjects(cmd, objects, false);
-    // Leuchtsterne der Lampen: nach allem Festen, Farbe wird addiert
+    drawObjects(cmd, objects, DrawPass::Solid);
+    // Rauch und Schneeflocken: nach allem Festen, halbtransparent
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_particlePipeline);
+    drawObjects(cmd, objects, DrawPass::Particles);
+    // Leuchtsterne der Lampen: zuletzt, Farbe wird addiert
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_glowPipeline);
-    drawObjects(cmd, objects, true);
+    drawObjects(cmd, objects, DrawPass::Glow);
     if (ui != nullptr) {
         ImGui_ImplVulkan_RenderDrawData(ui, cmd); // Menü über der Szene
     }

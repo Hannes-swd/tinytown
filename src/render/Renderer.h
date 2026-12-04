@@ -42,8 +42,8 @@ public:
     void updateMesh(MeshHandle handle, const MeshData& data);
 
     // Farbtabelle für Bauteile: Farbe = Tabelle[Palette * Rollenzahl + Rolle].
-    // Muss zu shaders/scene.vert passen (32 Paletten x 24 Rollen-Plätze).
-    static constexpr uint32_t kPaletteTableEntries = 32 * 24;
+    // Muss zu shaders/scene.vert passen (32 Paletten x 32 Rollen-Plätze).
+    static constexpr uint32_t kPaletteTableEntries = 32 * 32;
     void setPaletteTable(std::span<const glm::vec4> colors);
 
     // Instanzen: viele Kopien eines Meshes in einem Zeichenaufruf (Bäume, Laternen, Leute ...)
@@ -92,7 +92,8 @@ private:
     void updateSceneUniforms(FrameData& frame, const FrameParams& params);
     void recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const FrameData& frame,
                         const FrameParams& params, std::span<const SceneObject> objects, ImDrawData* ui);
-    void drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> objects, bool glow);
+    enum class DrawPass { Solid, Particles, Glow };
+    void drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> objects, DrawPass pass);
 
     VulkanContext& m_ctx;
 
@@ -122,6 +123,7 @@ private:
     VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
     void savePipelineCache();
     VkPipeline m_glowPipeline = VK_NULL_HANDLE; // Leuchtsterne (additiv)
+    VkPipeline m_particlePipeline = VK_NULL_HANDLE; // Schneeflocken, Rauch (halbtransparent)
 
     std::vector<GpuMesh> m_meshes;
 

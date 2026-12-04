@@ -10,7 +10,7 @@ namespace {
 const char* kRoleNames[kRoleCount] = {"Wand", "Sockel", "Rahmen", "Glas", "Laden", "Tuer", "Akzent", "Metall",
                                       "Dach", "Schornstein", "Kasten", "Pflanze", "Bluete", "Markise",
                                       "Markise2", "Schild", "Fachwerk", "Stein", "Stamm", "Laub", "Laub2",
-                                      "Ranke", "Ranke2", "Leuchte"};
+                                      "Ranke", "Ranke2", "Leuchte", "Schnee", "Eis"};
 
 glm::vec3 hexToLinear(const char* hex) {
     unsigned long value = 0xC8C8C8;
@@ -29,11 +29,13 @@ Palette base(const char* name, const char* family) {
     p.set(Role::Wall, "#d8cfc2").set(Role::Plinth, "#7d7268").set(Role::Frame, "#f3eee3")
         .set(Role::Glass, "#36424e").set(Role::Shutter, "#4d6b5a").set(Role::Door, "#5a3b28")
         .set(Role::Accent, "#ebe3d4").set(Role::Metal, "#2b2b30").set(Role::Roof, "#8a4a3c")
-        .set(Role::Chimney, "#8a5a48").set(Role::Box, "#6b4a32").set(Role::Plant, "#4d7d3a")
-        .set(Role::Blossom, "#e0525a").set(Role::Awning, "#c8443c").set(Role::Awning2, "#f4ede0")
+        .set(Role::Chimney, "#8a5a48").set(Role::Box, "#6b4a32").set(Role::Plant, "#3a5a36")
+        .set(Role::Blossom, "#b3202c").set(Role::Awning, "#c8443c").set(Role::Awning2, "#f4ede0")
         .set(Role::Sign, "#2f3a46").set(Role::Timber, "#5a3a28").set(Role::Quoin, "#e4dacb")
-        .set(Role::Trunk, "#6b4a30").set(Role::Leaf, "#5f8f3e").set(Role::Leaf2, "#79a84c")
-        .set(Role::Ivy, "#3f6e35").set(Role::Ivy2, "#5c8c42").set(Role::Lamp, "#ffd27a");
+        // Winter: Tannengrün im Blumenkasten, Ilex-Beeren, immergrüner Efeu, graue Rinde
+        .set(Role::Trunk, "#5b4b40").set(Role::Leaf, "#2c4a2f").set(Role::Leaf2, "#3d6040")
+        .set(Role::Ivy, "#2a4a2a").set(Role::Ivy2, "#3b5e36").set(Role::Lamp, "#ffd27a")
+        .set(Role::Snow, "#e8eef7").set(Role::Ice, "#cfe7f3");
     // Oberflächen: was für ein Material jede Rolle hat (Muster kommt aus dem Shader)
     p.surface(Role::Wall, Material::Plaster).surface(Role::Plinth, Material::Stone)
         .surface(Role::Frame, Material::Paint).surface(Role::Glass, Material::Glass)
@@ -43,7 +45,11 @@ Palette base(const char* name, const char* family) {
         .surface(Role::Box, Material::Wood).surface(Role::Awning, Material::Fabric)
         .surface(Role::Awning2, Material::Fabric).surface(Role::Sign, Material::Paint)
         .surface(Role::Timber, Material::Wood).surface(Role::Quoin, Material::Stone)
-        .surface(Role::Trunk, Material::Wood).surface(Role::Lamp, Material::Emissive);
+        .surface(Role::Trunk, Material::Bark).surface(Role::Lamp, Material::Emissive)
+        .surface(Role::Leaf, Material::Needle).surface(Role::Leaf2, Material::Needle)
+        .surface(Role::Ivy, Material::Needle).surface(Role::Ivy2, Material::Needle)
+        .surface(Role::Snow, Material::Snow).surface(Role::Ice, Material::Ice)
+        .surface(Role::Blossom, Material::Paint);
     return p;
 }
 
@@ -51,7 +57,7 @@ Palette base(const char* name, const char* family) {
 
 const char* roleName(Role role) { return kRoleNames[static_cast<size_t>(role)]; }
 
-bool isWoolRole(Role role) {
+bool isFoliageRole(Role role) {
     return role == Role::Leaf || role == Role::Leaf2 || role == Role::Ivy || role == Role::Ivy2;
 }
 
@@ -128,13 +134,15 @@ const std::vector<Palette>& builtinPalettes() {
         a2.surface(Role::Wall, Material::Wood); // Holzhaus
         list.push_back(a2);
 
-        // --- Natur (Bäume, Büsche): verschiedene Grüntöne, ein Hauch Herbst ---
-        const char* leaf[] = {"#5f8f3e", "#4a7a3a", "#7fae52", "#6a8f36", "#8aa04a"};
-        const char* leaf2[] = {"#7aa84e", "#5e9046", "#98c066", "#c9a23a", "#b56a3a"};
-        const char* natNames[] = {"Natur frisch", "Natur dunkel", "Natur hell", "Natur gold", "Natur herbst"};
+        // --- Natur (Winter): Fichtengrün in Nuancen, Rinde grau bis braun, rote Hagebutten ---
+        const char* leaf[] = {"#2b4a2e", "#22402a", "#35583a", "#2e4b36", "#3a5638"};
+        const char* leaf2[] = {"#3f6642", "#355a3a", "#4a7048", "#3e6248", "#566c42"};
+        const char* bark[] = {"#5b4b40", "#4a3d35", "#6a5c50", "#575049", "#64503f"};
+        const char* natNames[] = {"Natur Fichte", "Natur dunkel", "Natur hell", "Natur blau", "Natur alt"};
         for (int i = 0; i < 5; ++i) {
             Palette n = base(natNames[i], "Natur");
-            n.set(Role::Leaf, leaf[i]).set(Role::Leaf2, leaf2[i]).set(Role::Trunk, i % 2 ? "#5a3e2a" : "#74533a");
+            n.set(Role::Leaf, leaf[i]).set(Role::Leaf2, leaf2[i]).set(Role::Trunk, bark[i])
+                .set(Role::Blossom, i % 2 ? "#a3202c" : "#c0392b");
             list.push_back(n);
         }
 

@@ -14,16 +14,16 @@ layout(location = 5) in vec4 iModel2;
 layout(location = 6) in vec4 iModel3;
 layout(location = 7) in vec4 iColor; // rgb = Farbton, a = Wind
 
-// Farbtabelle für Bauteile aus dem Blender-Kit (32 Paletten x 24 Rollen-Plätze)
+// Farbtabelle für Bauteile aus dem Blender-Kit (32 Paletten x 32 Rollen-Plätze)
 layout(set = 0, binding = 2) uniform PaletteTable {
-    vec4 colors[32 * 24];
+    vec4 colors[32 * 32];
 } palettes;
 
 layout(location = 0) out vec3 vWorldPos;
 layout(location = 1) out vec3 vNormal;
 layout(location = 2) out vec3 vLocalPos; // Position im Objekt, in Weltmaßstab
 layout(location = 3) out vec3 vColor;
-layout(location = 4) out float vWool; // 1 = Woll-/Filz-Oberfläche
+layout(location = 4) out float vWool; // 1 = Woll-/Filz-Oberfläche (Hecke), 0.5 = Laub/Nadeln
 layout(location = 5) flat out float vMaterial;
 layout(location = 6) flat out vec3 vRoomOrigin; // Ursprung des Bauteils (Fenster) in der Welt
 layout(location = 7) flat out vec2 vRoomParams; // x: Raumboden unter dem Ursprung, y: halbe Glasbreite
@@ -51,7 +51,7 @@ void main() {
     if (inColor.g < -0.5) {
         int role = int(inColor.r + 0.5);
         int pal = int(iColor.r + 0.5);
-        vec4 entry = palettes.colors[clamp(pal, 0, 31) * 24 + clamp(role, 0, 23)];
+        vec4 entry = palettes.colors[clamp(pal, 0, 31) * 32 + clamp(role, 0, 31)];
         vColor = entry.rgb;
         vMaterial = entry.a; // Material steht in der Farbtabelle
         vWool = inColor.b;

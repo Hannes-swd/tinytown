@@ -858,7 +858,8 @@ float LotCollection::clearHeightAt(glm::vec2 p, float margin) const {
 }
 
 // ---------------------------------------------------------------------------
-// Bäume und Büsche aus Wolle: in Gärten, Innenhöfen und als Straßenbäume vorne
+// Winterbäume und -büsche (kahle Laubbäume, Fichten, Eiben, Hagebutten): in Gärten, Innenhöfen
+// und als Straßenbäume vorne
 // ---------------------------------------------------------------------------
 void LotCollection::addNature(uint32_t id, const Lot& lot) {
     auto rnd = [&](uint32_t a, uint32_t b) {
@@ -875,8 +876,9 @@ void LotCollection::addNature(uint32_t id, const Lot& lot) {
         float weight;
         float clearance; // Mindestabstand zu Häusern
     };
-    const Kind gardenKinds[] = {{"tree_round", 3.0f, 2.6f}, {"tree_round_b", 2.0f, 2.6f}, {"tree_poplar", 1.0f, 1.8f},
-                                {"tree_conifer", 1.2f, 2.0f}, {"bush", 3.0f, 1.0f}};
+    const Kind gardenKinds[] = {{"tree_round", 2.5f, 2.6f},   {"tree_round_b", 1.6f, 2.6f}, {"tree_poplar", 0.8f, 1.8f},
+                                {"tree_conifer", 1.6f, 2.0f}, {"tree_fir", 0.6f, 2.4f},    {"bush", 2.2f, 1.0f},
+                                {"bush_berry", 1.4f, 1.0f}};
     auto pickKind = [&](float r) -> const Kind& {
         float total = 0.0f;
         for (const Kind& k : gardenKinds) total += k.weight;

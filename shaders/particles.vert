@@ -1,0 +1,78 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Partikel als Billboards (Viereck zeigt immer zur Kamera). Mesh: Einheitsquadrat (x, y in -1..1).
+//  obj.size.w = 2: Schneeflocken. Instanz-Farbe = vier Zufallswerte. Die Flocken liegen in einer Kiste
+//                  um den sichtbaren Bereich, die mit der Kamera wandert; jede Flocke fällt und wird
+//                  oben wieder eingesetzt (in der Welt bleiben die Flocken dabei ruhig).
+//  obj.size.w = 3: Rauch. model[3] = Oberkante des Schornsteins, color.r = Phase, g = Zufall, b = Stärke.
+
+layout(location = 0) in vec3 inPosition;
+layout(location = 3) in vec4 iModel0;
+layout(location = 4) in vec4 iModel1;
+layout(location = 5) in vec4 iModel2;
+layout(location = 6) in vec4 iModel3;
+layout(location = 7) in vec4 iColor;
+
+layout(location = 0) out vec2 vUv;
+layout(location = 1) out vec3 vWorld;
+layout(location = 2) out float vAlpha;
+layout(location = 3) flat out float vKind; // 0 = Schnee, 1 = Rauch
+layout(location = 4) flat out float vSeed;
+
+void main() {
+    float t = scene.sunColor.w;
+    vec3 cam = scene.cameraPos.xyz;
+    vec3 center;
+    float size;
+    float alpha;
+
+    if (obj.size.w < 2.5) {
+        // ---- Schneeflocke ----
+        vec4 s = iColor;
+        vec3 target = scene.weather.xyz;
+        float camDist = length(cam - target);
+        float S = clamp(camDist * 0.95, 26.0, 160.0);
+        vec3 box = vec3(S, S * 0.65, S);
+        vec3 boxCenter = mix(cam, target, 0.55);
+
+        float fall = 1.3 + 1.1 * s.w;                       // Meter pro Sekunde
+        vec3 p = s.xyz * box;
+        p.y -= fall * t;
+        p.x += t * 0.45 + sin(t * 0.9 + s.w * 31.0) * 0.5;  // Wind und Taumeln
+        p.z += t * 0.15 + sin(t * 0.7 + s.x * 17.0) * 0.5;
+        vec3 lo = boxCenter - box * 0.5;
+        p = lo + mod(p - lo, box);
+        center = p;
+
+        float d = length(p - cam);
+        size = 0.012 + 0.016 * s.z + d * 0.0012;           // in der Ferne etwa gleich groß im Bild
+        vec3 q = abs(p - boxCenter) / (box * 0.5);
+        float edge = 1.0 - smoothstep(0.7, 1.0, max(q.x, max(q.y, q.z)));
+        float density = step(fract(s.x * 7.31 + s.y * 13.7 + s.z * 3.3), scene.weather.w);
+        alpha = edge * smoothstep(1.5, 6.0, d) * density;
+        vKind = 0.0;
+    } else {
+        // ---- Rauchwolke ----
+        vec3 base = iModel3.xyz;
+        float phase = iColor.r;
+        float rnd = iColor.g;
+        float life = 10.0;
+        float age = fract(t / life + phase);
+        vec3 wind = vec3(0.85, 0.0, 0.35);
+        center = base + vec3(0.0, age * 4.8, 0.0) + wind * (age * age * 4.0) +
+                 vec3(sin(age * 7.0 + rnd * 9.0), 0.0, cos(age * 5.0 + rnd * 7.0)) * 0.3 * age;
+        size = 0.22 + age * 1.6;
+        alpha = smoothstep(0.0, 0.07, age) * (1.0 - age) * (1.0 - age) * 0.6 * iColor.b;
+        vKind = 1.0;
+    }
+
+    vec3 pos = center + (scene.camRight.xyz * inPosition.x + scene.camUp.xyz * inPosition.y) * size;
+    vUv = inPosition.xy;
+    vWorld = center;
+    vAlpha = alpha;
+    vSeed = iColor.g;
+    // unsichtbare Partikel ganz aus dem Bild schieben (wird dann gar nicht gezeichnet)
+    gl_Position = alpha <= 0.002 ? vec4(2.0, 2.0, 2.0, 1.0) : scene.viewProj * vec4(pos, 1.0);
+}

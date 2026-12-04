@@ -291,7 +291,8 @@ void Ui::buildSelectionPanel(BuildTools& tools, LotCollection& lots) {
     ImGui::End();
 }
 
-void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, TimeOfDay& time, bool& autoGrow) {
+void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, TimeOfDay& time, bool& autoGrow,
+                   float& snowfall) {
     buildSelectionPanel(tools, lots);
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float margin = 14.0f;
@@ -404,9 +405,10 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                 const char* label;
                 const char* piece;
             };
-            const NatureButton buttons[] = {{"Laubbaum", "tree_round"}, {"Laubbaum 2", "tree_round_b"},
-                                            {"Pappel", "tree_poplar"},  {"Tanne", "tree_conifer"},
-                                            {"Busch", "bush"},          {"Laterne", "street_lamp"}};
+            const NatureButton buttons[] = {{"Linde", "tree_round"},  {"Eiche", "tree_round_b"},
+                                            {"Pappel", "tree_poplar"}, {"Fichte", "tree_conifer"},
+                                            {"Tanne", "tree_fir"},     {"Eibe", "bush"},
+                                            {"Hagebutte", "bush_berry"}, {"Laterne", "street_lamp"}};
             for (const NatureButton& nb : buttons) {
                 const bool active = tools.tool() == Tool::Nature && tools.naturePiece() == nb.piece;
                 ImGui::PushID(nb.piece);
@@ -474,6 +476,15 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                 if (ImGui::Button("Schnell", ImVec2(70, 26))) {
                     time.speed = 12.0f;
                 }
+            }
+            ImGui::EndGroup();
+            ImGui::SameLine();
+            // Winter: wie stark es schneit
+            ImGui::BeginGroup();
+            {
+                ImGui::TextUnformatted(snowfall <= 0.01f ? "Schneefall  aus" : "Schneefall");
+                ImGui::SetNextItemWidth(160.0f);
+                ImGui::SliderFloat("##snow", &snowfall, 0.0f, 1.0f, "");
             }
             ImGui::EndGroup();
             ImGui::EndTabItem();

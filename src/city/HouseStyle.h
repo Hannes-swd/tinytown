@@ -19,13 +19,14 @@ enum class Role : uint8_t {
     Wall, Plinth, Frame, Glass, Shutter, Door, Accent, Metal, Roof, Chimney,
     Box, Plant, Blossom, Awning, Awning2, Sign, Timber, Quoin,
     Trunk, Leaf, Leaf2, Ivy, Ivy2, Lamp,
+    Snow, Ice,
     Count
 };
 constexpr int kRoleCount = static_cast<int>(Role::Count);
-// Farbtabelle auf der Grafikkarte: 32 Paletten mit je 24 Plätzen (muss zu scene.vert passen)
-constexpr int kRoleStride = 24;
-// Rollen mit Woll-/Filz-Oberfläche im Shader
-bool isWoolRole(Role role);
+// Farbtabelle auf der Grafikkarte: 32 Paletten mit je 32 Plätzen (muss zu scene.vert passen)
+constexpr int kRoleStride = 32;
+// Rollen mit Laub-/Nadel-Oberfläche (weiches, durchscheinendes Licht im Shader)
+bool isFoliageRole(Role role);
 constexpr int kMaxPalettes = 32;
 static_assert(kRoleCount <= kRoleStride, "zu viele Rollen für die Farbtabelle");
 
