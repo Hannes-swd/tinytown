@@ -56,9 +56,14 @@ VulkanContext::VulkanContext(SDL_Window* window) : m_window(window) {
     features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     features13.dynamicRendering = VK_TRUE;
     features13.synchronization2 = VK_TRUE;
+    features13.shaderDemoteToHelperInvocation = VK_TRUE; // "discard" in Shadern (in 1.3 immer vorhanden)
+
+    VkPhysicalDeviceFeatures features{};
+    features.shaderClipDistance = VK_TRUE; // Bauanimation: Schatten wachsender Häuser abschneiden
 
     vkb::PhysicalDeviceSelector selector{m_instance};
     m_physicalDevice = unwrap(selector.set_minimum_version(1, 3)
+                                  .set_required_features(features)
                                   .set_required_features_13(features13)
                                   .set_surface(m_surface)
                                   .prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)

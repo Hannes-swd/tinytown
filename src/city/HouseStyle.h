@@ -23,11 +23,11 @@ enum class Role : uint8_t {
     Count
 };
 constexpr int kRoleCount = static_cast<int>(Role::Count);
-// Farbtabelle auf der Grafikkarte: 32 Paletten mit je 32 Plätzen (muss zu scene.vert passen)
+// Farbtabelle auf der Grafikkarte: 48 Paletten mit je 32 Plätzen (muss zu scene.vert passen)
 constexpr int kRoleStride = 32;
 // Rollen mit Laub-/Nadel-Oberfläche (weiches, durchscheinendes Licht im Shader)
 bool isFoliageRole(Role role);
-constexpr int kMaxPalettes = 32;
+constexpr int kMaxPalettes = 48;
 static_assert(kRoleCount <= kRoleStride, "zu viele Rollen für die Farbtabelle");
 
 const char* roleName(Role role);
@@ -39,12 +39,18 @@ struct Palette {
     std::string family; // z. B. "Backstein", "Putz", "Alpen"
     std::array<glm::vec3, kRoleCount> colors{};
     std::array<Material, kRoleCount> materials{};
+    // Rollen, die nur drinnen vorkommen (Pflanzen im Wintergarten ...): kein Schnee im Shader
+    std::array<bool, kRoleCount> indoor{};
 
     glm::vec3 color(Role role) const { return colors[static_cast<size_t>(role)]; }
     Material material(Role role) const { return materials[static_cast<size_t>(role)]; }
     // Farbe als "#rrggbb" (sRGB, wie in Bildprogrammen) setzen
     Palette& set(Role role, const char* hex);
     // Oberfläche einer Rolle setzen (z. B. Wand = Ziegel oder Putz)
+    Palette& inside(Role role) {
+        indoor[static_cast<size_t>(role)] = true;
+        return *this;
+    }
     Palette& surface(Role role, Material m) {
         materials[static_cast<size_t>(role)] = m;
         return *this;
@@ -110,10 +116,17 @@ struct HouseStyle {
     float quoinChance = 0.3f;          // Eckquader an den Hausecken
     float steppedGableChance = 0.0f;   // Treppengiebel (nur bei Giebel zur Straße)
     float ivyChance = 0.2f;            // Efeu wächst an einer freien Fassade hoch
+
+    // --- Flachdach-Ausstattung (verschneit) ---
+    float rooftopChance = 0.0f;        // Lüftungskästen, Treppenhaus-Aufbau, Oberlichter, Rohre
+    float waterTowerChance = 0.0f;     // Holz-Wassertank auf Stelzen (New York)
+    float waterTankChance = 0.0f;      // kleine runde Wassertanks (dichte Altstadt)
 };
 
 // Natur-Farbvarianten (Familie "Natur") für Bäume und Büsche
 int pickNaturePalette(uint32_t random);
+// Garten-Farbvarianten für Anbauten: 0 rot, 1 blau, 2 grün, 3 gelb, 4 Kupferdach, 5 weiß
+int gardenPalette(int variant);
 
 // Wie ein Gebäudetyp in der Stadt aussieht: Stil-Satz und erlaubte Farbfamilien
 struct TypeLook {
@@ -121,14 +134,28 @@ struct TypeLook {
     std::string style;
     std::vector<std::string> families;
     bool colorPerUnit = false; // true: jedes Haus eigene Farbe (Reihenhäuser), sonst eine pro Grundstück
+    int extraFloors = 0;       // diese Stadt baut höher (oder niedriger) als der Haus-Algorithmus
 };
+
+// Stadt-Stil: wie eine ganze Stadt aussieht (für jeden Gebäudetyp Stil-Satz und Farbfamilien).
+// Das erste Grundstück einer Gegend sucht sich einen aus, neue Grundstücke in der Nähe
+// übernehmen ihn; wo Städte zusammenwachsen, mischen sich die Stile.
+struct CityStyle {
+    std::string name;
+    std::vector<TypeLook> looks;
+    bool dense = false; // dichte Altstadt: viele kleine Häuser mit Gassen (LayoutMode::Dense)
+};
+// Haus-Algorithmus passend zum Stadt-Stil
+LayoutMode layoutModeFor(int cityStyle);
 
 const std::vector<HouseStyle>& builtinStyles();
 const std::vector<Palette>& builtinPalettes();
 const std::vector<TypeLook>& builtinTypeLooks();
+const std::vector<CityStyle>& builtinCityStyles();
 const HouseStyle* findStyle(const std::string& name);
 int findPaletteIndex(const std::string& name); // -1 wenn unbekannt
 const TypeLook& lookFor(BuildingType type);
+const TypeLook& lookFor(BuildingType type, int cityStyle);
 // Palette aus einer Familie per Zufallszahl wählen (Index in builtinPalettes)
 int pickPalette(const std::vector<std::string>& families, uint32_t random);
 

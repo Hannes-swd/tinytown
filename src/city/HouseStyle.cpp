@@ -63,6 +63,23 @@ bool isFoliageRole(Role role) {
 
 int pickNaturePalette(uint32_t random) { return pickPalette({"Natur"}, random * 7u); }
 
+int gardenPalette(int variant) {
+    static const std::vector<int> indices = [] {
+        std::vector<int> out;
+        const auto& list = builtinPalettes();
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i].family == "Garten") {
+                out.push_back(static_cast<int>(i));
+            }
+        }
+        return out;
+    }();
+    if (indices.empty()) {
+        return 0;
+    }
+    return indices[static_cast<size_t>(std::abs(variant)) % indices.size()];
+}
+
 Role roleFromName(const std::string& name) {
     for (int i = 0; i < kRoleCount; ++i) {
         if (name == kRoleNames[i]) {
@@ -134,6 +151,62 @@ const std::vector<Palette>& builtinPalettes() {
         a2.surface(Role::Wall, Material::Wood); // Holzhaus
         list.push_back(a2);
 
+        // --- Stuck (Londoner Reihenhäuser): weißer Putz, schwarze Gitter, Schieferdach ---
+        const char* stWall[] = {"#f4f1ea", "#efe6d2", "#dcdcd8", "#f2ece0"};
+        const char* stDoor[] = {"#1d1f24", "#1f2f4a", "#7a1f24", "#1f4a36"};
+        const char* stNames[] = {"Stuck weiß", "Stuck creme", "Stuck grau", "Stuck elfenbein"};
+        for (int i = 0; i < 4; ++i) {
+            Palette p = base(stNames[i], "Stuck");
+            p.set(Role::Wall, stWall[i]).set(Role::Door, stDoor[i]).set(Role::Frame, "#fbfaf6")
+                .set(Role::Metal, "#16171a").set(Role::Roof, "#4a5058").set(Role::Chimney, "#b9a89a")
+                .set(Role::Plinth, "#c9c4ba").set(Role::Accent, "#f7f4ee").set(Role::Shutter, "#2a2d33")
+                .set(Role::Awning, stDoor[(i + 1) % 4]);
+            list.push_back(p);
+        }
+
+        // --- Kalkstein (New York): Kalkstein, gelber und brauner Backstein ---
+        Palette k1 = base("Kalkstein", "Kalkstein");
+        k1.set(Role::Wall, "#cdbb9c").set(Role::Plinth, "#8f8576").set(Role::Frame, "#2c3a30")
+            .set(Role::Accent, "#ddd0b8").set(Role::Roof, "#4e5052").set(Role::Metal, "#1c1d20")
+            .set(Role::Awning, "#2c3a30").set(Role::Door, "#2a2420");
+        k1.surface(Role::Wall, Material::Stone);
+        list.push_back(k1);
+        Palette k2 = k1;
+        k2.name = "Backstein gelb";
+        k2.set(Role::Wall, "#c49a66").set(Role::Frame, "#1f2428").set(Role::Awning, "#7a2a24");
+        k2.surface(Role::Wall, Material::Brick);
+        list.push_back(k2);
+        Palette k3 = k1;
+        k3.name = "Brownstone";
+        k3.set(Role::Wall, "#6e4636").set(Role::Frame, "#e8e0d0").set(Role::Accent, "#8a5a48")
+            .set(Role::Awning, "#1f3d48");
+        k3.surface(Role::Wall, Material::Stone);
+        list.push_back(k3);
+
+        // --- Modern: glatter Putz, dunkle Metallrahmen ---
+        const char* moWall[] = {"#eceae6", "#c9cbcc", "#4a4d52", "#d9cbb2"};
+        const char* moFrame[] = {"#33363b", "#2a2c30", "#d9d6cf", "#3a3326"};
+        const char* moNames[] = {"Modern weiß", "Modern grau", "Modern anthrazit", "Modern sand"};
+        for (int i = 0; i < 4; ++i) {
+            Palette p = base(moNames[i], "Modern");
+            p.set(Role::Wall, moWall[i]).set(Role::Frame, moFrame[i]).set(Role::Plinth, "#6a6c70")
+                .set(Role::Accent, i == 2 ? "#8a8c90" : "#f4f3f0").set(Role::Metal, "#2a2c30")
+                .set(Role::Door, moFrame[i]).set(Role::Awning, "#3a3d42").set(Role::Roof, "#55585c");
+            p.surface(Role::Frame, Material::Metal).surface(Role::Accent, Material::Plaster);
+            list.push_back(p);
+        }
+
+        // --- Bunt (dichte Altstadt am Hang): kräftige Farben, Terrakotta-Dächer ---
+        const char* buWall[] = {"#d9835a", "#6fb3ad", "#e7c25e"};
+        const char* buNames[] = {"Bunt terrakotta", "Bunt türkis", "Bunt gelb"};
+        for (int i = 0; i < 3; ++i) {
+            Palette p = base(buNames[i], "Bunt");
+            p.set(Role::Wall, buWall[i]).set(Role::Roof, "#c4643c").set(Role::Frame, "#f6f0e4")
+                .set(Role::Door, buWall[(i + 1) % 3]).set(Role::Plinth, "#9a8a7a")
+                .set(Role::Metal, "#4a6a8c").set(Role::Awning, buWall[(i + 2) % 3]);
+            list.push_back(p);
+        }
+
         // --- Natur (Winter): Fichtengrün in Nuancen, Rinde grau bis braun, rote Hagebutten ---
         const char* leaf[] = {"#2b4a2e", "#22402a", "#35583a", "#2e4b36", "#3a5638"};
         const char* leaf2[] = {"#3f6642", "#355a3a", "#4a7048", "#3e6248", "#566c42"};
@@ -146,6 +219,46 @@ const std::vector<Palette>& builtinPalettes() {
             list.push_back(n);
         }
 
+
+        // --- Garten (Anbauten): Naturholz, weiße Rahmen, Farbe der Variante für Sitze, Rutschen, Buden ---
+        struct GardenVariant {
+            const char* name;
+            const char* accent;
+            const char* second;
+            const char* fabric;
+            const char* roof;
+            Material roofMaterial;
+        };
+        const GardenVariant gv[] = {
+            {"Garten rot", "#b8322a", "#2f6aa8", "#a82a22", "#4e3a33", Material::RoofTiles},
+            {"Garten blau", "#2f64a8", "#d8a22c", "#2a5590", "#3c4552", Material::RoofTiles},
+            {"Garten grün", "#3d7f48", "#c0392b", "#2f6a3a", "#4a4636", Material::RoofTiles},
+            {"Garten gelb", "#d9a02a", "#3a6fae", "#c8902a", "#5e4430", Material::RoofTiles},
+            {"Garten Kupfer", "#b8322a", "#2f6aa8", "#7a2a2a", "#5f9580", Material::Copper},
+            {"Garten weiß", "#ece6d8", "#b8322a", "#ece6d8", "#6a3a30", Material::RoofTiles},
+        };
+        for (const GardenVariant& v : gv) {
+            Palette g = base(v.name, "Garten");
+            g.set(Role::Wall, "#7a4c30").set(Role::Plinth, "#cdb68c").set(Role::Frame, "#f2efe8")
+                .set(Role::Glass, "#3c4c58").set(Role::Shutter, v.second).set(Role::Door, "#3f5e4a")
+                .set(Role::Accent, v.accent).set(Role::Metal, "#2f3237").set(Role::Roof, v.roof)
+                .set(Role::Box, "#c06a3c").set(Role::Plant, "#3a5a36").set(Role::Blossom, "#e07a2a")
+                .set(Role::Awning, v.fabric).set(Role::Awning2, "#efe6d2").set(Role::Sign, "#ebe7de")
+                .set(Role::Timber, "#a0703f").set(Role::Quoin, "#b9b1a5").set(Role::Trunk, "#4a3626")
+                .set(Role::Leaf, "#2f5233").set(Role::Leaf2, "#4d7a45").set(Role::Lamp, "#ffd27a");
+            g.surface(Role::Wall, Material::Wood).surface(Role::Plinth, Material::Gravel)
+                .surface(Role::Shutter, Material::Paint).surface(Role::Door, Material::Paint)
+                .surface(Role::Accent, Material::Paint).surface(Role::Roof, v.roofMaterial)
+                .surface(Role::Box, Material::Paint).surface(Role::Sign, Material::Fabric)
+                .surface(Role::Quoin, Material::Stone).surface(Role::Blossom, Material::Paint)
+                .surface(Role::Glass, Material::ClearGlass).set(Role::Glass, "#9fbccb");
+            if (std::string(v.name) == "Garten weiß") { // Wintergarten/Gewächshaus: Pflanzen, Boden, Möbel drinnen
+                g.inside(Role::Leaf).inside(Role::Leaf2).inside(Role::Blossom).inside(Role::Box).inside(Role::Trunk)
+                    .inside(Role::Accent).inside(Role::Shutter);
+                g.set(Role::Shutter, "#33413a"); // Möbel und Lampen drinnen: dunkles Eisengrün
+            }
+            list.push_back(g);
+        }
         return list;
     }();
     return palettes;
@@ -300,7 +413,106 @@ const std::vector<HouseStyle>& builtinStyles() {
         tower.shutterPiece.clear();
         tower.quoinChance = 0.0f;
         tower.cornices = true;
+        tower.rooftopChance = 0.8f;
         list.push_back(tower);
+
+        // --- Stadt-Stile ------------------------------------------------------------
+        HouseStyle stucco = townhouse; // Londoner Stuck-Reihenhaus: Mansarde, Erker, schwarze Gitter
+        stucco.name = "Stuckhaus";
+        stucco.roofs = {RoofKind::Mansard, RoofKind::Mansard, RoofKind::Flat};
+        stucco.floorHeight = 3.3f;
+        stucco.floorHeightJitter = 0.03f;
+        stucco.windowSpacing = 2.3f;
+        stucco.shutterPiece.clear();
+        stucco.flowerBoxChance = 0.15f;
+        stucco.balconyChance = 0.7f;
+        stucco.bayChance = 0.35f;
+        stucco.archedGroundChance = 0.5f;
+        stucco.pairedWindowsChance = 0.0f;
+        stucco.smallTopFloorChance = 0.6f;
+        stucco.dormerChance = 0.9f;
+        stucco.towerChance = 0.0f;
+        stucco.timberChance = 0.0f;
+        stucco.quoinChance = 0.0f;
+        stucco.steppedGableChance = 0.0f;
+        stucco.ivyChance = 0.1f;
+        stucco.rooftopChance = 0.4f;
+        list.push_back(stucco);
+
+        HouseStyle stuccoVilla = stucco; // frei stehend, Walmdach
+        stuccoVilla.name = "Stuckvilla";
+        stuccoVilla.roofs = {RoofKind::Hip, RoofKind::Mansard};
+        stuccoVilla.roofPitchDeg = 32.0f;
+        stuccoVilla.roofOverhang = 0.5f;
+        stuccoVilla.bayChance = 0.6f;
+        stuccoVilla.ivyChance = 0.35f;
+        list.push_back(stuccoVilla);
+
+        HouseStyle tenement = commercial; // New Yorker Mietshaus: Flachdach, Wassertank, Gesimse
+        tenement.name = "Mietshaus";
+        tenement.floorHeight = 3.2f;
+        tenement.windowSpacing = 1.9f;
+        tenement.windowMargin = 1.0f;
+        tenement.pairedWindowsChance = 0.3f;
+        tenement.flowerBoxPiece = "flowerbox";
+        tenement.flowerBoxChance = 0.1f;
+        tenement.bayChance = 0.0f;
+        tenement.quoinChance = 0.35f;
+        tenement.smallTopFloorChance = 0.3f;
+        tenement.archedGroundChance = 0.25f;
+        tenement.ivyChance = 0.05f;
+        tenement.rooftopChance = 0.8f;
+        tenement.waterTowerChance = 0.65f;
+        list.push_back(tenement);
+
+        HouseStyle modern = block; // Moderne: glatte Kuben, Fensterbänder, durchgehende Balkone
+        modern.name = "Moderne";
+        modern.roofs = {RoofKind::Flat};
+        modern.floorHeight = 3.0f;
+        modern.floorHeightJitter = 0.0f;
+        modern.cornices = false;
+        modern.plinthHeight = 0.3f;
+        modern.windowSpacing = 1.8f;
+        modern.windowMargin = 1.0f;
+        modern.shutterPiece.clear();
+        modern.flowerBoxPiece.clear();
+        modern.pairedWindowsChance = 0.7f;
+        modern.balconyChance = 0.85f;
+        modern.bayChance = 0.0f;
+        modern.towerChance = 0.0f;
+        modern.timberChance = 0.0f;
+        modern.quoinChance = 0.0f;
+        modern.archedGroundChance = 0.0f;
+        modern.smallTopFloorChance = 0.0f;
+        modern.dormerChance = 0.0f;
+        modern.ivyChance = 0.05f;
+        modern.chimneyPiece.clear();
+        modern.rooftopChance = 0.9f;
+        list.push_back(modern);
+
+        HouseStyle modernVilla = modern;
+        modernVilla.name = "Moderne Villa";
+        modernVilla.windowSpacing = 2.2f;
+        modernVilla.balconyChance = 0.6f;
+        modernVilla.ivyChance = 0.2f;
+        modernVilla.rooftopChance = 0.5f;
+        list.push_back(modernVilla);
+
+        HouseStyle cube = hut; // dichte Altstadt am Hang: kleine Würfelhäuser, Wassertanks auf dem Dach
+        cube.name = "Wuerfelhaus";
+        cube.roofs = {RoofKind::Flat, RoofKind::Flat, RoofKind::Flat, RoofKind::GableEaves};
+        cube.floorHeight = 2.8f;
+        cube.floorHeightJitter = 0.12f;
+        cube.windowSpacing = 2.2f;
+        cube.flowerBoxChance = 0.3f;
+        cube.balconyChance = 0.3f;
+        cube.timberChance = 0.0f;
+        cube.ivyChance = 0.1f;
+        cube.roofPitchDeg = 22.0f;
+        cube.roofOverhang = 0.3f;
+        cube.waterTankChance = 0.8f;
+        cube.rooftopChance = 0.3f;
+        list.push_back(cube);
 
         return list;
     }();
@@ -324,6 +536,94 @@ const std::vector<TypeLook>& builtinTypeLooks() {
         {BuildingType::Skyscraper, "Hochhaus", {"Putz", "Backstein"}, true},
     };
     return looks;
+}
+
+// ===========================================================================
+// Stadt-Stile: für jeden Gebäudetyp Stil-Satz, Farbfamilien, Farbe je Haus, Zusatzgeschosse.
+// Neue Stadt: Block kopieren und anpassen.
+// ===========================================================================
+const std::vector<CityStyle>& builtinCityStyles() {
+    using B = BuildingType;
+    static const std::vector<CityStyle> cities = {
+        {"Hansestadt", builtinTypeLooks()},
+        {"Londoner Stuck",
+         {{B::Hut, "Stuckhaus", {"Stuck"}, false},
+          {B::House, "Stuckhaus", {"Stuck"}, false},
+          {B::Villa, "Stuckvilla", {"Stuck"}, false},
+          {B::RowHouse, "Stuckhaus", {"Stuck"}, false}, // ganze Zeile in einer Farbe
+          {B::Courtyard, "Innenhof", {"Backstein"}, false},
+          {B::Apartment, "Stuckhaus", {"Stuck", "Backstein"}, false, 1},
+          {B::Mansion, "Stuckvilla", {"Stuck"}, false},
+          {B::Commercial, "Geschaeftshaus", {"Stuck", "Backstein"}, true},
+          {B::Tower, "Hochhaus", {"Stuck", "Modern"}, true},
+          {B::Skyscraper, "Hochhaus", {"Modern"}, true}}},
+        {"New York",
+         {{B::Hut, "Mietshaus", {"Kalkstein"}, true},
+          {B::House, "Mietshaus", {"Kalkstein"}, true, 1},
+          {B::Villa, "Stadthaus", {"Kalkstein"}, false},
+          {B::RowHouse, "Mietshaus", {"Kalkstein"}, true, 1}, // Brownstones
+          {B::Courtyard, "Mietshaus", {"Kalkstein", "Backstein"}, true, 2},
+          {B::Apartment, "Mietshaus", {"Kalkstein", "Backstein"}, true, 3},
+          {B::Mansion, "Herrenhaus", {"Kalkstein"}, false},
+          {B::Commercial, "Mietshaus", {"Kalkstein"}, true, 3},
+          {B::Tower, "Hochhaus", {"Kalkstein", "Backstein"}, true},
+          {B::Skyscraper, "Hochhaus", {"Kalkstein", "Modern"}, true}}},
+        {"Alpendorf",
+         {{B::Hut, "Huette", {"Alpen"}, true},
+          {B::House, "Chalet", {"Alpen"}, true},
+          {B::Villa, "Chalet", {"Alpen"}, false},
+          {B::RowHouse, "Chalet", {"Alpen"}, true},
+          {B::Courtyard, "Chalet", {"Alpen"}, true, -1},
+          {B::Apartment, "Chalet", {"Alpen"}, true, -1},
+          {B::Mansion, "Villa", {"Alpen"}, false},
+          {B::Commercial, "Chalet", {"Alpen"}, true},
+          {B::Tower, "Hochhaus", {"Putz"}, true},
+          {B::Skyscraper, "Hochhaus", {"Putz"}, true}}},
+        {"Moderne Stadt",
+         {{B::Hut, "Moderne Villa", {"Modern"}, true},
+          {B::House, "Moderne Villa", {"Modern"}, true},
+          {B::Villa, "Moderne Villa", {"Modern"}, false},
+          {B::RowHouse, "Moderne", {"Modern"}, true},
+          {B::Courtyard, "Moderne", {"Modern"}, true, 1},
+          {B::Apartment, "Moderne", {"Modern"}, true, 2},
+          {B::Mansion, "Moderne Villa", {"Modern"}, false},
+          {B::Commercial, "Moderne", {"Modern"}, true, 2},
+          {B::Tower, "Hochhaus", {"Modern"}, true},
+          {B::Skyscraper, "Hochhaus", {"Modern"}, true}}},
+        {"Bunte Altstadt",
+         {{B::Hut, "Wuerfelhaus", {"Bunt", "Putz"}, true},
+          {B::House, "Wuerfelhaus", {"Bunt", "Putz"}, true},
+          {B::Villa, "Villa", {"Putz"}, false},
+          {B::RowHouse, "Wuerfelhaus", {"Bunt", "Putz"}, true},
+          {B::Courtyard, "Wuerfelhaus", {"Bunt", "Putz"}, true},
+          {B::Apartment, "Wuerfelhaus", {"Bunt", "Putz"}, true},
+          {B::Mansion, "Herrenhaus", {"Putz"}, false},
+          {B::Commercial, "Wuerfelhaus", {"Bunt", "Putz"}, true},
+          {B::Tower, "Hochhaus", {"Putz"}, true},
+          {B::Skyscraper, "Hochhaus", {"Putz", "Modern"}, true}},
+         true}, // dicht: kleine Würfelhäuser, Gassen
+    };
+    return cities;
+}
+
+LayoutMode layoutModeFor(int cityStyle) {
+    const auto& cities = builtinCityStyles();
+    if (cityStyle < 0 || cityStyle >= static_cast<int>(cities.size())) {
+        return LayoutMode::Normal;
+    }
+    return cities[static_cast<size_t>(cityStyle)].dense ? LayoutMode::Dense : LayoutMode::Normal;
+}
+
+const TypeLook& lookFor(BuildingType type, int cityStyle) {
+    const auto& cities = builtinCityStyles();
+    if (cityStyle >= 0 && cityStyle < static_cast<int>(cities.size())) {
+        for (const TypeLook& look : cities[static_cast<size_t>(cityStyle)].looks) {
+            if (look.type == type) {
+                return look;
+            }
+        }
+    }
+    return lookFor(type);
 }
 
 const HouseStyle* findStyle(const std::string& name) {

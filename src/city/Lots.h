@@ -1,18 +1,23 @@
 #pragma once
 
+#include "city/GardenAddons.h"
 #include "city/HouseBuilder.h"
+#include "city/Civic.h"
 #include "city/HouseLayout.h"
+#include "city/HouseShape.h"
 #include "geometry/Mesh.h"
 #include "geometry/Polyline.h"
 
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace tt {
 
 class RoadNetwork;
+class Terrain;
 
 // Ein Grundstück. Gespeichert werden nur die Eckpunkte (beliebig viele, frei gesetzt).
 // Der Umriss wird daraus berechnet: Liegen zwei benachbarte Ecken auf demselben
@@ -24,6 +29,12 @@ struct HouseUpgrade {
     int floors = 1;
 };
 
+// Anbau auf einem Garten-Bauplatz (Spielplatz, Wintergarten ...), Stufe 1..3
+struct GardenAddon {
+    AddonKind kind = AddonKind::Playground;
+    int level = 1;
+};
+
 struct Lot {
     std::vector<glm::vec2> corners;
     glm::vec3 color{1.0f};
@@ -32,13 +43,50 @@ struct Lot {
     std::map<uint32_t, HouseUpgrade> upgrades; // Index in layout.houses -> Ausbau
     // Zusammengewachsene Häuser: aufgenommenes Haus -> Haupthaus (wird nicht mehr einzeln gebaut)
     std::map<uint32_t, uint32_t> absorbed;
+    // Stadt-Stil (Index in builtinCityStyles): beim Anlegen aus der Nachbarschaft übernommen
+    int cityStyle = 0;
+    // Index in layout.gardenSlots -> Anbau des Spielers
+    std::map<uint32_t, GardenAddon> addons;
+    // Terrassen am Hang: quer zum Hang in Streifen geteilt, jeder Streifen eben auf einer Höhenstufe.
+    // Wird beim Anlegen aus dem Gelände bestimmt und bleibt dann fest (Weltkoordinaten).
+    struct Terraces {
+        glm::vec2 axis{1.0f, 0.0f}; // bergauf
+        std::vector<float> cuts;    // Streifengrenzen entlang axis (aufsteigend)
+        std::vector<int> levels;    // Stufe je Streifen (cuts.size() + 1)
+    };
+    Terraces terraces;
+    // Öffentliches Gebäude (Feuerwehr, Schule ...) statt Wohnhäusern; Ausbaustufe 1..3
+    CivicType civic = CivicType::None;
+    int civicLevel = 1;
+    // Index in layout.houses -> vom Spieler geformter Grundriss (Formen-Werkzeug)
+    std::map<uint32_t, HouseShape> shapes;
+    // Index in layout.houses -> Fenster und Türen des Spielers (Fenster-Werkzeug)
+    std::map<uint32_t, FacadeEdits> facades;
 };
 
 class LotCollection {
 public:
     static constexpr float kLotHeight = 0.16f; // Kartonplatte, etwas höher als die Fahrbahn
 
-    uint32_t add(std::vector<glm::vec2> corners, const RoadNetwork& roads);
+    // Gelände: neue Grundstücke legen ihre Terrassen nach den Höhenstufen an
+    void setTerrain(const Terrain* terrain) { m_terrain = terrain; }
+    // Terrassen aller Grundstücke neu aus dem Gelände bestimmen (z. B. nach dem Start)
+    void retrace();
+    // Stufe des Terrassenstreifens bei p und Höhe der Oberfläche (Platte) dort
+    static int stripLevel(const Lot& lot, glm::vec2 p);
+    static float plateHeight(const Lot& lot, glm::vec2 p);
+    static int minLevel(const Lot& lot);
+    // Oberfläche bei p: Grundstücksplatte, falls p auf einem Grundstück liegt (sonst nullopt)
+    std::optional<float> surfaceAt(glm::vec2 p) const;
+
+    // cityStyle < 0: aus der Nachbarschaft übernehmen (weit weg: neue Stadt mit eigenem Stil)
+    uint32_t add(std::vector<glm::vec2> corners, const RoadNetwork& roads, int cityStyle = -1,
+                 CivicType civic = CivicType::None);
+    // Ausbaustufe eines öffentlichen Gebäudes ändern (1..3); false = geht nicht
+    bool setCivicLevel(uint32_t lot, int level, const RoadNetwork& roads);
+    // Stadt-Stil, den ein neues Grundstück an dieser Stelle bekommen würde
+    int cityStyleFor(glm::vec2 center, uint32_t random) const;
+    const char* cityStyleName(uint32_t lot) const;
     void remove(uint32_t id);
     uint32_t lotAt(glm::vec2 p) const;
     const Lot* lot(uint32_t id) const;
@@ -69,6 +117,16 @@ public:
     // Nach Straßenänderungen aufrufen: Umrisse neu an die Ränder anpassen.
     void rebuildOutlines(const RoadNetwork& roads);
 
+    // Neu Gebautes seit dem letzten Abholen (für die Bauanimation): neue Grundstücke, Ausbau, Aufstocken,
+    // Zusammenwachsen, öffentliche Gebäude. house = kAllHouses: alle Häuser des Grundstücks.
+    // Bearbeiten (Form, Fenster, Deko, Dach) zählt nicht.
+    static constexpr uint32_t kAllHouses = 0xFFFFFFFFu;
+    struct FreshBuild {
+        uint32_t lot = 0;
+        uint32_t house = kAllHouses;
+    };
+    std::vector<FreshBuild> takeFresh() { return std::exchange(m_fresh, {}); }
+
     const MeshData& mesh() const { return m_mesh; }
     // Bauteile (Fenster, Türen ...) aller Häuser, für Instancing
     const std::vector<PiecePlacement>& pieces() const { return m_pieces; }
@@ -89,6 +147,92 @@ public:
     // Wachsen von selbst: ein zufälliges Haus, das noch nicht ganz hoch ist, bekommt ein Geschoss;
     // ist es schon ganz hoch, wächst es manchmal mit einem Nachbarn zusammen
     bool growRandom(uint32_t random);
+
+    // --- Haus formen (Kasten aufziehen: anbauen / wegschneiden) -------------------
+    // Lässt sich dieses Haus formen? (nicht bei Hochhäusern, öffentlichen Gebäuden, zusammengewachsenen Häusern)
+    bool canReshape(uint32_t lot, uint32_t house) const;
+    // Was ein Kasten von a nach b (Weltkoordinaten) ergeben würde; ändert nichts (für die Vorschau)
+    ShapeEdit previewShape(uint32_t lot, uint32_t house, glm::vec2 a, glm::vec2 b, bool cut) const;
+    // Kasten anwenden; Rückgabe wie previewShape (ok = geändert)
+    ShapeEdit applyShape(uint32_t lot, uint32_t house, glm::vec2 a, glm::vec2 b, bool cut);
+    // Form verwerfen: wieder das ursprüngliche Rechteck
+    void resetShape(uint32_t lot, uint32_t house);
+    // Gültige eigene Form des Hauses (nullptr = keine, Haus ist ein Rechteck)
+    const HouseShape* shapeOf(uint32_t lot, uint32_t house) const;
+    // Aktuelle Form (auch für Häuser ohne eigene Form: ein Flügel); nullopt wenn es das Haus nicht gibt
+    std::optional<HouseShape> currentShape(uint32_t lot, uint32_t house) const;
+    // Höhe einzelner Flügel eines geformten Hauses: Geschosse des Flügels (ohne eigene Form: die des Hauses)
+    int floorsOfWing(uint32_t lot, uint32_t house, size_t wing) const;
+    // Flügel um delta Geschosse höher/niedriger (1 bis zur Grenze der Stufe); false = geht nicht
+    bool changeWingFloors(uint32_t lot, uint32_t house, size_t wing, int delta);
+    // Höchste Geschosszahl für Flügel und Blöcke dieses Hauses (Grenze der Stufe, mindestens die jetzige Höhe)
+    int maxWingFloors(uint32_t lot, uint32_t house) const;
+
+    // --- Block (vier frei verschiebbare Ecken, eigene Höhe) ----------------------------
+    // Was der Block (Ecken in Welt x/z) ergeben würde: anbauen oder wegschneiden. Ändert nichts.
+    // Ein achsparalleler Block geht über das Raster (normale Flügel), ein schiefer wird ein freier Baukörper.
+    ShapeEdit previewBlock(uint32_t lot, uint32_t house, const std::array<glm::vec2, 4>& corners, int floors, bool cut) const;
+    ShapeEdit applyBlock(uint32_t lot, uint32_t house, const std::array<glm::vec2, 4>& corners, int floors, bool cut);
+    // Höhen des Blocks für die durchsichtige Vorschau
+    struct BlockMassing {
+        float baseY = 0.0f;
+        float wallTop = 0.0f;                     // Welt y
+        std::vector<std::vector<glm::vec3>> roof; // Dachflächen (Welt), leer = Flachdach
+    };
+    std::optional<BlockMassing> blockMassing(uint32_t lot, uint32_t house, const std::array<glm::vec2, 4>& corners,
+                                             int floors) const;
+
+    // --- Fassade: Fenster und Türen des Spielers ----------------------------------------
+    // Lassen sich die Fenster dieses Hauses bearbeiten? (nicht bei Hochhäusern und öffentlichen Gebäuden)
+    bool canEditFacade(uint32_t lot, uint32_t house) const;
+    // Was zuletzt gebaut wurde: Fenster/Türen und Wände (nullptr = nichts zum Bearbeiten)
+    const FacadeReport* facadeOf(uint32_t lot, uint32_t house) const;
+    const FacadeEdits* facadeEdits(uint32_t lot, uint32_t house) const;
+    // Fenster ändern (from: wie gebaut, to: neu). Ein automatisches wird dabei zu einem eigenen.
+    // Rückgabe: Index des eigenen Fensters; -1 = so nicht möglich (z. B. ein anderer Teil steht davor), nichts geändert
+    int setWindow(uint32_t lot, uint32_t house, const FacadeOpening& from, const FacadeWindow& to);
+    int addWindow(uint32_t lot, uint32_t house, const FacadeWindow& w);
+    bool removeWindow(uint32_t lot, uint32_t house, const FacadeOpening& o);
+    // Alle Fenster wieder automatisch
+    void resetFacade(uint32_t lot, uint32_t house);
+    // Deko an den Wänden: eigene dazu; radieren nimmt eigene im Umkreis weg und lässt dort keine automatische mehr wachsen
+    bool addDeco(uint32_t lot, uint32_t house, const std::vector<FacadeDeco>& items);
+    bool eraseDeco(uint32_t lot, uint32_t house, const std::vector<FacadeErase>& spots);
+    // Alle Deko wieder automatisch
+    void resetDeco(uint32_t lot, uint32_t house);
+    // Maße einer Fensterart bei normaler Größe im Stil des Hauses (halbe Breite, Unterkante, Oberkante)
+    glm::vec3 openingSizeFor(uint32_t lot, uint32_t house, OpeningKind kind) const;
+
+    // --- Dach des Spielers ---------------------------------------------------------------
+    // Gespeicherte Angaben: piece -1 = ganzes Haus, sonst nur dieser Teil (Felder auf "auto" = wie das Haus)
+    RoofSettings roofSettings(uint32_t lot, uint32_t house, int piece) const;
+    void setRoofSettings(uint32_t lot, uint32_t house, int piece, const RoofSettings& r);
+    // Gaube/Schornstein/Dachfenster setzen bzw. verschieben; -1/false = passt dort nicht, nichts geändert
+    int addRoofItem(uint32_t lot, uint32_t house, const RoofItem& item);
+    bool moveRoofItem(uint32_t lot, uint32_t house, int index, glm::vec2 pos);
+    // Aufbau entfernen (eigener: weg; automatischer: dort keiner mehr)
+    bool removeRoofItem(uint32_t lot, uint32_t house, const RoofItemInfo& item);
+    // Ganzes Dach wieder automatisch (Form, Deckung, Aufbauten)
+    void resetRoof(uint32_t lot, uint32_t house);
+
+    // --- Anbauten im Garten ------------------------------------------------------
+    std::optional<GardenAddon> addonAt(uint32_t lot, uint32_t slot) const;
+    // Bis zu drei Anbauten, die auf den Platz und zum nächsten Haus passen (fest je Platz)
+    std::vector<AddonKind> addonChoices(uint32_t lot, uint32_t slot) const;
+    bool buildAddon(uint32_t lot, uint32_t slot, AddonKind kind);
+    bool upgradeAddon(uint32_t lot, uint32_t slot);
+    bool removeAddon(uint32_t lot, uint32_t slot);
+    // Nur für Tests: Anbau ohne Vorschlags-Prüfung setzen (Größe muss trotzdem passen)
+    bool forceAddon(uint32_t lot, uint32_t slot, AddonKind kind, int level);
+    // Lichter aller Anbauten (Flutlicht, Lichterketten, Lampen)
+    const std::vector<AddonLight>& addonLights() const { return m_addonLights; }
+    // Alle Garten-Bauplätze, für die Symbole im Garten
+    struct SlotRef {
+        uint32_t lot = 0;
+        uint32_t slot = 0;
+        LotLayout::GardenSlot shape;
+    };
+    std::vector<SlotRef> allGardenSlots() const;
 
     // --- Zusammenwachsen ---------------------------------------------------------
     struct Neighbor {
@@ -118,6 +262,7 @@ public:
         BuildingType type = BuildingType::House;
         int floors = 1;
         int palette = 0;
+        int piece = -1; // geformte Häuser: Teil (Flügel bzw. Block, siehe pieceCount), sonst -1
     };
     const std::vector<HouseHit>& houseHits() const { return m_hits; }
 
@@ -125,9 +270,12 @@ public:
     std::optional<HouseHit> pickHouse(glm::vec3 origin, glm::vec3 dir, float* tOut = nullptr) const;
     // Abstand bis zum ersten Haus entlang des Strahls (oder maxT, wenn keins im Weg ist)
     float firstHit(glm::vec3 origin, glm::vec3 dir, float maxT) const;
+    // Verdeckt ein Haus den Punkt "to" von "from" aus? (Häuser, deren grobe Hitbox den Punkt selbst enthält, zählen nicht)
+    bool occluded(glm::vec3 from, glm::vec3 to) const;
     // Mindesthöhe für die Kamera an dieser Bodenstelle: über dem höchsten Haus im Umkreis margin (sonst 0)
     float clearHeightAt(glm::vec2 p, float margin) const;
     uint32_t version() const { return m_version; }
+    const std::map<uint32_t, Lot>& lots() const { return m_lots; }
 
     // Umriss aus Ecken berechnen (folgt Straßenrändern, noch ohne Beschneiden).
     static Polyline computeOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads);
@@ -144,6 +292,28 @@ private:
     // Haus mit Zusammenwachsen (gemeinsame Grundfläche) und Ausbau (Typ, Geschosse)
     static LotLayout::House applyUpgrade(const Lot& lot, size_t index);
     static LotLayout::House mergedBase(const Lot& lot, size_t index);
+    // Eigene Form des Hauses, falls sie noch zum Haus passt
+    static const HouseShape* validShape(const Lot& lot, size_t index);
+    // Flügel (Welt) aller anderen Häuser des Grundstücks, für "ist hier Platz?"
+    struct WorldBox {
+        glm::vec2 center;
+        glm::vec2 axisX;
+        glm::vec2 axisY;
+        glm::vec2 halfSize;
+    };
+    static std::vector<WorldBox> houseBoxes(const Lot& lot, size_t index);
+    // Kasten (lokale Meter) über das Raster anbauen/wegschneiden, mit Platzprüfung (Grundstück, Nachbarn, Anbauten)
+    ShapeEdit gridEdit(uint32_t lotId, uint32_t house, const HouseShape& shape, glm::vec2 aLocal, glm::vec2 bLocal,
+                       bool cut, std::optional<int> forceLevel) const;
+    // Bauangaben eines Hauses wie in rebuildMesh (Stil, Farbe, Grundangaben); false = kein Kit-Haus
+    bool baseSpecFor(uint32_t id, const Lot& lot, size_t houseIndex, HouseSpec& spec, const HouseStyle*& style,
+                     int& palette) const;
+    // Bauangaben eines freien Teils (Block) eines geformten Hauses
+    static FreeSpec freeSpecFor(const HouseShape& shape, const std::vector<glm::vec2>& localPoly, int floors,
+                                const HouseSpec& base, bool door);
+    // Zusammengesetztes Haus aus mehreren Flügeln bauen; liefert die Hitboxen
+    void buildShaped(uint32_t id, const Lot& lot, size_t houseIndex, const LotLayout::House& house,
+                     const HouseShape& shape, const HouseSpec& base, const HouseStyle& style, int palette);
     // Hochhaus/Wolkenkratzer: Sockelbau, schmalerer Schaft, beim Wolkenkratzer noch eine Krone
     void buildHighRise(const LotLayout::House& house, const HouseSpec& base, const HouseStyle& style, int palette);
     void rebuildMesh();
@@ -154,7 +324,18 @@ private:
     MeshData m_mesh;
     std::vector<PiecePlacement> m_pieces;
     std::vector<HouseHit> m_hits;
+    // Gebaute Fenster und Wände je Haus (Schlüssel: Grundstück << 32 | Haus)
+    std::map<uint64_t, FacadeReport> m_facadeReports;
+    std::vector<FreshBuild> m_fresh; // für die Bauanimation (takeFresh)
+    // Neu bauen und prüfen, ob das eigene Fenster Nummer index jetzt zu sehen ist
+    bool windowShown(uint32_t lot, uint32_t house, int index) const;
+    FacadeWindow fitOnWall(uint32_t lot, uint32_t house, FacadeWindow w) const;
+    std::vector<AddonLight> m_addonLights;
     const Kit* m_kit = nullptr;
+    const Terrain* m_terrain = nullptr;
+    void computeTerraces(Lot& lot) const;
+    // Stützmauern, Treppen, Sockel eines Grundstücks
+    void buildTerraces(const Lot& lot);
 };
 
 } // namespace tt

@@ -30,6 +30,9 @@ enum class Material : uint8_t {
     Snow = 19,     // Schnee (Schneedecke auf Dächern)
     Bark = 20,     // Baumrinde mit Furchen
     Needle = 21,   // Nadeln/Blätter: feine Körnung
+    Turf = 22,     // geräumter Kunstrasen (Sportplatz) mit Mähstreifen, kaum Schnee
+    ClearGlass = 23, // klares Glas (Wintergarten, Gewächshaus): man sieht hindurch (Raster-Transparenz)
+    Water = 24,    // Fluss: dunkles, fließendes Wasser mit Eisrand und treibenden Schollen (Farbe r = Abstand zum Ufer, gb = Fließrichtung)
 };
 
 inline float materialValue(Material m) { return static_cast<float>(m); }

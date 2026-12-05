@@ -94,7 +94,106 @@ public:
         }
     }
 
-    void run() { layoutRegion({0, 0, m_cols, m_rows}, 0); }
+    void run(LayoutMode mode) {
+        if (mode == LayoutMode::Dense) {
+            layoutDense({0, 0, m_cols, m_rows});
+        } else {
+            layoutRegion({0, 0, m_cols, m_rows}, 0);
+        }
+    }
+
+    // Große freie Rechtecke in Gärten und Höfen (Bauplätze für Gartenanbauten).
+    // Mit Abstand zu Häusern, Hecken und zueinander; die größten zuerst.
+    std::vector<std::pair<Rect, bool>> gardenSlots(int maxCount, float minSide, float minArea) const {
+        std::vector<uint8_t> usable(m_cells.size(), 0);
+        for (size_t k = 0; k < m_cells.size(); ++k) {
+            usable[k] = (m_cells[k] == Garden || m_cells[k] == Court) ? 1 : 0;
+        }
+        // Rand um Nicht-Grün (Häuser, Hecken, Gehweg) freihalten
+        const int margin = toCells(0.6f);
+        std::vector<uint8_t> shrunk = usable;
+        for (int j = 0; j < m_rows; ++j) {
+            for (int i = 0; i < m_cols; ++i) {
+                if (!usable[static_cast<size_t>(j * m_cols + i)]) {
+                    continue;
+                }
+                for (int dj = -margin; dj <= margin && shrunk[static_cast<size_t>(j * m_cols + i)]; ++dj) {
+                    for (int di = -margin; di <= margin; ++di) {
+                        const int x = i + di;
+                        const int y = j + dj;
+                        if (x < 0 || y < 0 || x >= m_cols || y >= m_rows || !usable[static_cast<size_t>(y * m_cols + x)]) {
+                            shrunk[static_cast<size_t>(j * m_cols + i)] = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<std::pair<Rect, bool>> result;
+        for (int n = 0; n < maxCount; ++n) {
+            // größtes Rechteck aus nutzbaren Zellen (Histogramm-Verfahren)
+            std::vector<int> heights(static_cast<size_t>(m_cols), 0);
+            Rect best;
+            int bestArea = 0;
+            for (int j = 0; j < m_rows; ++j) {
+                for (int i = 0; i < m_cols; ++i) {
+                    heights[static_cast<size_t>(i)] = shrunk[static_cast<size_t>(j * m_cols + i)] ? heights[static_cast<size_t>(i)] + 1 : 0;
+                }
+                std::vector<int> stack;
+                for (int i = 0; i <= m_cols; ++i) {
+                    const int hgt = i < m_cols ? heights[static_cast<size_t>(i)] : 0;
+                    while (!stack.empty() && heights[static_cast<size_t>(stack.back())] >= hgt) {
+                        const int top = stack.back();
+                        stack.pop_back();
+                        const int hTop = heights[static_cast<size_t>(top)];
+                        const int left = stack.empty() ? 0 : stack.back() + 1;
+                        // nicht zu schmal: Seitenverhältnis höchstens 1:3
+                        const int wdt = i - left;
+                        const int area = hTop * std::min(wdt, hTop * 3);
+                        if (area > bestArea) {
+                            bestArea = area;
+                            const int useW = std::min(wdt, hTop * 3);
+                            const int x0 = left + (wdt - useW) / 2;
+                            best = {x0, j - hTop + 1, x0 + useW, j + 1};
+                        }
+                    }
+                    stack.push_back(i);
+                }
+            }
+            if (best.empty()) {
+                break;
+            }
+            // Zu lange Rechtecke auf höchstens 3:1 kürzen (auch in der Höhe)
+            if (best.height() > best.width() * 3) {
+                const int h = best.width() * 3;
+                best.y0 += (best.height() - h) / 2;
+                best.y1 = best.y0 + h;
+            }
+            const float w = toMeters(best.width());
+            const float d = toMeters(best.height());
+            if (std::min(w, d) < minSide || w * d < minArea) {
+                break;
+            }
+            bool court = false;
+            for (int j = best.y0; j < best.y1 && !court; ++j) {
+                for (int i = best.x0; i < best.x1; ++i) {
+                    if (m_cells[static_cast<size_t>(j * m_cols + i)] == Court) {
+                        court = true;
+                        break;
+                    }
+                }
+            }
+            result.push_back({best, court});
+            // belegt, mit Abstand zum nächsten Platz
+            const int gap = toCells(1.5f);
+            for (int j = std::max(0, best.y0 - gap); j < std::min(m_rows, best.y1 + gap); ++j) {
+                for (int i = std::max(0, best.x0 - gap); i < std::min(m_cols, best.x1 + gap); ++i) {
+                    shrunk[static_cast<size_t>(j * m_cols + i)] = 0;
+                }
+            }
+        }
+        return result;
+    }
 
     float cell() const { return m_cell; }
     glm::vec2 cellCorner(int i, int j) const { return m_origin + glm::vec2(i, j) * m_cell; }
@@ -513,6 +612,106 @@ private:
         }
     }
 
+    // --- Dichte Altstadt -------------------------------------------------------
+    // Das Grundstück wird zufällig immer weiter geteilt (mal mit schmaler Gasse dazwischen,
+    // mal Wand an Wand), bis nur noch kleine Parzellen übrig sind. Auf jede kommt ein
+    // kleines Würfelhaus mit eigener Höhe; ab und zu bleibt ein kleiner Platz frei.
+    void layoutDense(Rect region) {
+        int count = 0;
+        const Rect b = freeBounds(region, count);
+        if (count == 0 || b.empty()) {
+            return;
+        }
+        splitDense(b, 0);
+        fill(region, Garden); // Reste am Rand: verschneite Beete
+    }
+
+    void splitDense(Rect r, int level) {
+        const float w = toMeters(r.width());
+        const float d = toMeters(r.height());
+        const float maxUnit = random(5.5f, 8.5f);
+        if ((w <= maxUnit && d <= maxUnit) || level > 16) {
+            denseLeaf(r);
+            return;
+        }
+        // Meist quer zur längeren Seite teilen, manchmal anders herum (unregelmäßiger)
+        bool alongX = w >= d;
+        if (w > maxUnit && d > maxUnit && random() < 0.25f) {
+            alongX = !alongX;
+        }
+        if ((alongX ? w : d) <= maxUnit) {
+            alongX = !alongX;
+        }
+        const int len = alongX ? r.width() : r.height();
+        // Große Stücke werden öfter von Gassen getrennt, kleine stehen Wand an Wand
+        const float sideM = toMeters(len);
+        const float laneChance = sideM > 22.0f ? 0.85f : (sideM > 12.0f ? 0.35f : 0.1f);
+        const int lane = random() < laneChance ? toCells(random(1.3f, 2.2f)) : 0;
+        const int cut = static_cast<int>(std::round(static_cast<float>(len - lane) * random(0.35f, 0.65f)));
+        const int minPart = toCells(2.8f);
+        if (cut < minPart || len - cut - lane < minPart) {
+            denseLeaf(r);
+            return;
+        }
+        Rect a = r;
+        Rect c = r;
+        if (alongX) {
+            a.x1 = r.x0 + cut;
+            c.x0 = a.x1 + lane;
+            if (lane > 0) {
+                fill({a.x1, r.y0, c.x0, r.y1}, Paved);
+            }
+        } else {
+            a.y1 = r.y0 + cut;
+            c.y0 = a.y1 + lane;
+            if (lane > 0) {
+                fill({r.x0, a.y1, r.x1, c.y0}, Paved);
+            }
+        }
+        splitDense(a, level + 1);
+        splitDense(c, level + 1);
+    }
+
+    void denseLeaf(Rect r) {
+        Rect f = largestFreeRectangle(r);
+        const int minSide = toCells(2.8f);
+        if (f.empty() || f.width() < minSide || f.height() < minSide) {
+            return;
+        }
+        const float roll = random();
+        if (roll < 0.06f) {
+            fill(f, Paved); // kleiner Platz
+            return;
+        }
+        if (roll < 0.10f) {
+            return; // Beet mit Baum
+        }
+        // Manche Häuser springen an einer Seite etwas zurück (unruhigere Fluchten)
+        for (int side = 0; side < 4; ++side) {
+            if (random() >= 0.25f) {
+                continue;
+            }
+            const int inset = toCells(random(0.4f, 1.0f));
+            if (side < 2 ? f.width() - inset < minSide : f.height() - inset < minSide) {
+                continue;
+            }
+            switch (side) {
+            case 0: f.x0 += inset; break;
+            case 1: f.x1 -= inset; break;
+            case 2: f.y0 += inset; break;
+            default: f.y1 -= inset; break;
+            }
+        }
+        const float area = toMeters(f.width()) * toMeters(f.height());
+        const BuildingType type = area < 22.0f ? BuildingType::Hut : BuildingType::House;
+        const float h = random();
+        int floors = h < 0.12f ? 1 : (h < 0.45f ? 2 : (h < 0.82f ? 3 : 4));
+        if (type == BuildingType::Hut) {
+            floors = std::min(floors, 3);
+        }
+        placeHouse(f, type, floors, floors >= 2 && random() < 0.2f);
+    }
+
     // --- Großes Grundstück ohne Straßenfront: gleich große Teile mit Gassen ------
     void layoutDivided(Rect b, int depth) {
         const bool alongX = b.width() >= b.height();
@@ -637,7 +836,7 @@ const char* buildingTypeName(BuildingType type) {
     }
 }
 
-LotLayout layoutLot(const Polyline& outline, const RoadNetwork& roads, uint32_t seed) {
+LotLayout layoutLot(const Polyline& outline, const RoadNetwork& roads, uint32_t seed, LayoutMode mode) {
     LotLayout layout;
     const size_t n = outline.size();
     if (n < 3 || std::abs(signedArea(outline)) < 4.0f) {
@@ -722,7 +921,7 @@ LotLayout layoutLot(const Polyline& outline, const RoadNetwork& roads, uint32_t 
     localRoad[0] = frontRoad;
 
     Layouter layouter(local, localRoad, seed);
-    layouter.run();
+    layouter.run(mode);
 
     const float c = layouter.cell();
     const auto& placed = layouter.houses();
@@ -762,6 +961,19 @@ LotLayout layoutLot(const Polyline& outline, const RoadNetwork& roads, uint32_t 
         house.attached = attachedSides(hi_);
         house.seed = seed * 131u + static_cast<uint32_t>(hi_) * 7u + 1u;
         layout.houses.push_back(house);
+    }
+
+    // Bauplätze im Garten (für Spielplatz, Wintergarten ...)
+    for (const auto& [rect, court] : layouter.gardenSlots(3, 4.5f, 28.0f)) {
+        const glm::vec2 lo = layouter.cellCorner(rect.x0, rect.y0);
+        const glm::vec2 hi = layouter.cellCorner(rect.x1, rect.y1);
+        LotLayout::GardenSlot slot;
+        slot.center = toWorldPt((lo + hi) * 0.5f);
+        slot.axisX = axisX;
+        slot.axisY = axisY;
+        slot.halfSize = (hi - lo) * 0.5f;
+        slot.courtyard = court;
+        layout.gardenSlots.push_back(slot);
     }
 
     // Grüne Flächen zeilenweise zu Streifen zusammenfassen.

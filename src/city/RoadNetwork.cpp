@@ -31,6 +31,22 @@ constexpr float kMinEdgeLength = 0.5f;
 
 const RoadStyle& style(RoadType type) { return kStyles[static_cast<size_t>(type)]; }
 
+// Linienzug so unterteilen, dass kein Segment länger als step ist
+Polyline densify(const Polyline& line, float step) {
+    Polyline out;
+    for (size_t i = 0; i + 1 < line.size(); ++i) {
+        const float len = glm::distance(line[i], line[i + 1]);
+        const int n = std::max(1, static_cast<int>(std::ceil(len / step)));
+        for (int k = 0; k < n; ++k) {
+            out.push_back(glm::mix(line[i], line[i + 1], static_cast<float>(k) / static_cast<float>(n)));
+        }
+    }
+    if (!line.empty()) {
+        out.push_back(line.back());
+    }
+    return out;
+}
+
 // Gassen sind gepflastert, Straßen asphaltiert
 float roadMaterial(RoadType type) {
     return materialValue(type == RoadType::Alley ? Material::Cobble : Material::Asphalt);
@@ -461,7 +477,8 @@ void RoadNetwork::rebuild() {
     m_boundaries.clear();
     m_corners.clear();
     m_areas.clear();
-    m_mesh = {};
+    m_flatMesh = {};
+    m_parts.clear();
     constexpr float kAreaShrink = 0.02f;
 
     // ------------------------------------------------------------------------
@@ -690,16 +707,21 @@ void RoadNetwork::rebuild() {
         const float startTrim = std::min(ta != trims.end() ? ta->second : 0.0f, maxTrim);
         const float endTrim = std::min(tb != trims.end() ? tb->second : 0.0f, maxTrim);
 
-        const Polyline center = trimEnd(trimStart(e.path, startTrim), endTrim);
+        // dicht unterteilt, damit die Fahrbahn Rampen und Brückenwölbung folgen kann
+        const Polyline center = densify(trimEnd(trimStart(e.path, startTrim), endTrim), 1.5f);
         const Polyline left = offsetPolyline(center, e.width * 0.5f);
         const Polyline right = offsetPolyline(center, -e.width * 0.5f);
 
-        const size_t mark = m_mesh.vertices.size();
-        appendStrip(m_mesh, left, right, kRoadHeight, style(e.type).surface);
-        m_mesh.setMaterial(mark, roadMaterial(e.type));
+        const size_t mark = m_flatMesh.vertices.size();
+        const size_t markI = m_flatMesh.indices.size();
+        appendStrip(m_flatMesh, left, right, kRoadHeight, style(e.type).surface);
+        m_flatMesh.setMaterial(mark, roadMaterial(e.type));
         if (e.type == RoadType::Avenue) {
-            appendDashes(m_mesh, center, kRoadHeight + 0.01f);
+            appendDashes(m_flatMesh, center, kRoadHeight + 0.01f);
         }
+        m_parts.push_back({mark, m_flatMesh.vertices.size(), markI, m_flatMesh.indices.size(), id, 0});
+        m_parts.back().left = left;
+        m_parts.back().right = right;
         m_boundaries.push_back({left, e.type});
         m_boundaries.push_back({right, e.type});
         sides[id] = {left, right};
@@ -783,18 +805,21 @@ void RoadNetwork::rebuild() {
         }
         polygon = removeDuplicatePoints(polygon, 0.01f);
         if (polygon.size() >= 3) {
-            const size_t mark = m_mesh.vertices.size();
+            const size_t mark = m_flatMesh.vertices.size();
+            const size_t markI = m_flatMesh.indices.size();
             // gleiche Farbe wie die Fahrbahn: keine sichtbaren Nahtkanten
-            appendPolygon(m_mesh, polygon, kRoadHeight + 0.004f, style(widest).surface);
-            m_mesh.setMaterial(mark, roadMaterial(widest));
+            appendPolygon(m_flatMesh, polygon, kRoadHeight + 0.004f, style(widest).surface);
+            m_flatMesh.setMaterial(mark, roadMaterial(widest));
+            m_parts.push_back({mark, m_flatMesh.vertices.size(), markI, m_flatMesh.indices.size(), 0, nodeId});
             m_areas.push_back(insetPolygon(polygon, kAreaShrink));
         }
     }
     placeLamps();
+    applyHeights();
 }
 
 void RoadNetwork::placeLamps() {
-    m_lamps.clear();
+    m_flatLamps.clear();
     auto onRoad = [&](glm::vec2 p) {
         for (const Polyline& area : m_areas) {
             if (pointInPolygon(area, p)) {
@@ -804,7 +829,7 @@ void RoadNetwork::placeLamps() {
         return false;
     };
     auto tooClose = [&](glm::vec2 p) {
-        for (const Lamp& l : m_lamps) {
+        for (const Lamp& l : m_flatLamps) {
             if (glm::distance(l.position, p) < 6.0f) {
                 return true;
             }
@@ -860,7 +885,7 @@ void RoadNetwork::placeLamps() {
                     if (onRoad(p) || tooClose(p)) {
                         continue;
                     }
-                    m_lamps.push_back({p, -left * sign});
+                    m_flatLamps.push_back({p, -left * sign, id, 0.0f});
                     break;
                 }
             }
@@ -868,4 +893,344 @@ void RoadNetwork::placeLamps() {
     }
 }
 
+
+// ===========================================================================
+// Höhen: Rampen über Geländestufen, Brücken über Flüssen
+// ===========================================================================
+
+namespace {
+
+// Wie hoch und steil Brücken je Straßentyp werden
+struct BridgeStyle {
+    float grade;     // Steigung der Auffahrt
+    float clearance; // Fahrbahn über dem Wasser (bei kurzem Feld)
+    float perMeter;  // zusätzlich je Meter Feldlänge
+    float maxClear;
+    float hump;      // Wölbung der Fahrbahn je Meter Feldlänge
+    float maxHump;
+};
+BridgeStyle bridgeStyle(RoadType type) {
+    switch (type) {
+    case RoadType::Alley: return {0.12f, 1.5f, 0.03f, 2.2f, 0.025f, 0.45f};  // Holzsteg
+    case RoadType::Street: return {0.09f, 1.9f, 0.08f, 3.4f, 0.04f, 0.70f}; // Steinbogen
+    case RoadType::Avenue: return {0.08f, 2.2f, 0.05f, 3.2f, 0.008f, 0.15f}; // breite Brücke
+    }
+    return {0.1f, 2.0f, 0.05f, 3.0f, 0.02f, 0.3f};
+}
+
+constexpr float kRampGrade = 0.10f; // Rampen über Geländestufen
+
+} // namespace
+
+void RoadNetwork::updateHeights(const Terrain* terrain) {
+    m_terrain = terrain;
+    applyHeights();
+}
+
+float RoadNetwork::nodeHeight(uint32_t node) const {
+    const auto it = m_nodeHeights.find(node);
+    return it != m_nodeHeights.end() ? it->second : 0.0f;
+}
+
+float RoadNetwork::heightOnEdge(uint32_t edge, float arc) const {
+    const auto it = m_profiles.find(edge);
+    if (it == m_profiles.end() || it->second.arcs.size() < 2) {
+        return 0.0f;
+    }
+    const Profile& p = it->second;
+    const float len = p.arcs.back();
+    const float f = std::clamp(arc / std::max(len, 1e-4f), 0.0f, 1.0f) * static_cast<float>(p.arcs.size() - 1);
+    const size_t i = std::min(static_cast<size_t>(f), p.arcs.size() - 2);
+    return glm::mix(p.heights[i], p.heights[i + 1], f - static_cast<float>(i));
+}
+
+std::vector<Terrain::Corridor> RoadNetwork::corridors() const {
+    std::vector<Terrain::Corridor> out;
+    for (const auto& [id, p] : m_profiles) {
+        Terrain::Corridor c;
+        c.path = p.samples;
+        c.heights = p.heights;
+        c.bridge = p.bridge;
+        c.halfWidth = m_edges.at(id).width * 0.5f;
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+void RoadNetwork::applyHeights() {
+    m_mesh = m_flatMesh;
+    m_lamps = m_flatLamps;
+    m_profiles.clear();
+    m_nodeHeights.clear();
+    m_bridges.clear();
+    if (!m_terrain) {
+        return;
+    }
+    const Terrain& terrain = *m_terrain;
+
+    // 1) Jede Straße etwa alle Meter abtasten und Brückenfelder (Wasser oder Ufer darunter) finden
+    struct Span {
+        size_t i0 = 0; // erster/letzter Abtastpunkt des Felds (inkl. 1 m Widerlager)
+        size_t i1 = 0;
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        float deck = 0.0f;
+        float hump = 0.0f;
+        float grade = 0.1f;
+    };
+    std::map<uint32_t, std::vector<Span>> spans;
+    for (const auto& [id, e] : m_edges) {
+        Profile pr;
+        const float len = polylineLength(e.path);
+        const int n = std::max(2, static_cast<int>(std::ceil(len)) + 1);
+        for (int i = 0; i < n; ++i) {
+            const float s = len * static_cast<float>(i) / static_cast<float>(n - 1);
+            pr.arcs.push_back(s);
+            pr.samples.push_back(pointAtArc(e.path, s));
+        }
+        std::vector<uint8_t> wet(static_cast<size_t>(n), 0);
+        for (int i = 0; i < n; ++i) {
+            const glm::vec2 a = pr.samples[static_cast<size_t>(std::max(i - 1, 0))];
+            const glm::vec2 b = pr.samples[static_cast<size_t>(std::min(i + 1, n - 1))];
+            const glm::vec2 d = glm::length(b - a) > 1e-5f ? glm::normalize(b - a) : glm::vec2(1.0f, 0.0f);
+            const glm::vec2 side = glm::vec2(-d.y, d.x) * (e.width * 0.5f);
+            const glm::vec2 p = pr.samples[static_cast<size_t>(i)];
+            const float edgeDist = std::min({terrain.riverEdgeAt(p), terrain.riverEdgeAt(p + side), terrain.riverEdgeAt(p - side)});
+            wet[static_cast<size_t>(i)] = edgeDist < 1.2f ? 1 : 0;
+        }
+        const BridgeStyle bs = bridgeStyle(e.type);
+        std::vector<Span> list;
+        for (int i = 0; i < n;) {
+            if (!wet[static_cast<size_t>(i)]) {
+                ++i;
+                continue;
+            }
+            int j = i;
+            while (j + 1 < n && wet[static_cast<size_t>(j + 1)]) {
+                ++j;
+            }
+            Span sp;
+            sp.i0 = static_cast<size_t>(std::max(i - 1, 0));
+            sp.i1 = static_cast<size_t>(std::min(j + 1, n - 1));
+            sp.s0 = pr.arcs[sp.i0];
+            sp.s1 = pr.arcs[sp.i1];
+            const float spanLen = sp.s1 - sp.s0;
+            sp.deck = Terrain::kWaterLevel + std::min(bs.clearance + bs.perMeter * spanLen, bs.maxClear);
+            sp.hump = std::min(bs.hump * spanLen, bs.maxHump);
+            sp.grade = bs.grade;
+            list.push_back(sp);
+            i = j + 1;
+        }
+        pr.bridge.assign(static_cast<size_t>(n - 1), 0);
+        for (const Span& sp : list) {
+            for (size_t k = sp.i0; k < sp.i1; ++k) {
+                pr.bridge[k] = 1;
+            }
+        }
+        spans[id] = std::move(list);
+        m_profiles[id] = std::move(pr);
+    }
+    // Mindesthöhe durch Brücken (Feld mit Wölbung, davor/dahinter Auffahrt)
+    auto deckRamp = [&](uint32_t id, float s) {
+        float h = -1e9f;
+        for (const Span& sp : spans[id]) {
+            if (s >= sp.s0 && s <= sp.s1) {
+                const float u = 2.0f * (s - sp.s0) / std::max(sp.s1 - sp.s0, 1e-3f) - 1.0f;
+                h = std::max(h, sp.deck + sp.hump * (1.0f - u * u));
+            } else {
+                const float dist = s < sp.s0 ? sp.s0 - s : s - sp.s1;
+                h = std::max(h, sp.deck - sp.grade * dist);
+            }
+        }
+        return h;
+    };
+
+    // 2) Knotenhöhen: Stufe des Geländes, an Kreuzungen ein ebenes Stück
+    auto flatZone = [&](uint32_t node) {
+        const Node& nd = m_nodes.at(node);
+        return nd.edges.size() >= 2 ? trimRadius(node) + 1.5f : 0.0f;
+    };
+    for (const auto& [nid, nd] : m_nodes) {
+        float h = static_cast<float>(terrain.levelAt(nd.position)) * Terrain::kStep;
+        for (uint32_t eid : nd.edges) {
+            const Edge& e = m_edges.at(eid);
+            const float len = m_profiles[eid].arcs.back();
+            const float s = e.a == nid ? std::min(flatZone(nid), len) : std::max(len - flatZone(nid), 0.0f);
+            h = std::max(h, deckRamp(eid, s));
+        }
+        m_nodeHeights[nid] = h;
+    }
+
+    // 3) Höhenverlauf je Straße: Stufen des Geländes, gleitend gemittelt -> Rampen mit kRampGrade;
+    //    an den Knoten eben auf Knotenhöhe; über Brücken mindestens die Brückenrampe
+    for (auto& [id, pr] : m_profiles) {
+        const Edge& e = m_edges.at(id);
+        const size_t n = pr.samples.size();
+        const float len = pr.arcs.back();
+        const float ds = len / static_cast<float>(n - 1);
+        std::vector<float> level(n);
+        for (size_t i = 0; i < n; ++i) {
+            level[i] = static_cast<float>(terrain.levelAt(pr.samples[i])) * Terrain::kStep;
+        }
+        const int r = std::max(1, static_cast<int>(std::round(0.5f * Terrain::kStep / kRampGrade / std::max(ds, 1e-3f))));
+        pr.heights.assign(n, 0.0f);
+        for (size_t i = 0; i < n; ++i) {
+            float sum = 0.0f;
+            for (int k = -r; k <= r; ++k) {
+                sum += level[static_cast<size_t>(std::clamp(static_cast<int>(i) + k, 0, static_cast<int>(n) - 1))];
+            }
+            pr.heights[i] = sum / static_cast<float>(2 * r + 1);
+        }
+        const float ha = m_nodeHeights[e.a];
+        const float hb = m_nodeHeights[e.b];
+        const float fa = flatZone(e.a);
+        const float fb = flatZone(e.b);
+        constexpr float kBlend = 10.0f;
+        for (size_t i = 0; i < n; ++i) {
+            const float s = pr.arcs[i];
+            const float wa = std::clamp(1.0f - (s - fa) / kBlend, 0.0f, 1.0f);
+            const float wb = std::clamp(1.0f - (len - s - fb) / kBlend, 0.0f, 1.0f);
+            float h = pr.heights[i];
+            h = glm::mix(h, ha, wa);
+            h = glm::mix(h, hb, wb);
+            pr.heights[i] = std::max(h, deckRamp(id, s));
+        }
+        for (const Span& sp : spans[id]) {
+            Bridge b;
+            b.edge = id;
+            b.type = e.type;
+            b.width = e.width;
+            // Brücke reicht bis dahin, wo die Fahrbahn wieder auf dem Boden liegt (Auffahrt auf dem Damm)
+            b.path.assign(pr.samples.begin() + static_cast<std::ptrdiff_t>(sp.i0),
+                          pr.samples.begin() + static_cast<std::ptrdiff_t>(sp.i1) + 1);
+            b.heights.assign(pr.heights.begin() + static_cast<std::ptrdiff_t>(sp.i0),
+                             pr.heights.begin() + static_cast<std::ptrdiff_t>(sp.i1) + 1);
+            b.deck = sp.deck;
+            b.waterStart = 1.0f * ds; // Widerlager: je 1 Abtastpunkt
+            b.waterEnd = sp.s1 - sp.s0 - 1.0f * ds;
+            m_bridges.push_back(std::move(b));
+        }
+    }
+
+    // 4) Mesh anheben (Fahrbahnen entlang ihres Verlaufs, Kreuzungen auf Knotenhöhe), Normalen neu
+    for (const MeshPart& part : m_parts) {
+        for (size_t v = part.vBegin; v < part.vEnd; ++v) {
+            Vertex& vx = m_mesh.vertices[v];
+            if (part.edge != 0) {
+                const Edge& e = m_edges.at(part.edge);
+                vx.position.y += heightOnEdge(part.edge, closestPointOnPolyline(e.path, glm::vec2(vx.position.x, vx.position.z)).arcLength);
+            } else {
+                vx.position.y += nodeHeight(part.node);
+            }
+        }
+        if (part.edge == 0) {
+            continue; // Kreuzungen bleiben eben
+        }
+        std::vector<glm::vec3> nrm(part.vEnd - part.vBegin, glm::vec3(0.0f));
+        for (size_t k = part.iBegin; k + 2 < part.iEnd; k += 3) {
+            const uint32_t i0 = m_mesh.indices[k];
+            const uint32_t i1 = m_mesh.indices[k + 1];
+            const uint32_t i2 = m_mesh.indices[k + 2];
+            const glm::vec3 a = m_mesh.vertices[i0].position;
+            glm::vec3 fn = glm::cross(m_mesh.vertices[i1].position - a, m_mesh.vertices[i2].position - a);
+            if (fn.y < 0.0f) {
+                fn = -fn;
+            }
+            for (uint32_t i : {i0, i1, i2}) {
+                if (i >= part.vBegin && i < part.vEnd) {
+                    nrm[i - part.vBegin] += fn;
+                }
+            }
+        }
+        for (size_t v = part.vBegin; v < part.vEnd; ++v) {
+            const glm::vec3 nn = nrm[v - part.vBegin];
+            if (glm::length(nn) > 1e-8f) {
+                m_mesh.vertices[v].normal = glm::normalize(nn);
+            }
+        }
+    }
+
+
+    // 4b) Seitenwände: von der Fahrbahnkante senkrecht hinunter bis unter den Boden. Auf Rampen und
+    // Dämmen sieht man so eine Bruchsteinmauer statt eines Spalts unter der Straße; auf Brücken keine
+    if (m_terrain != nullptr) {
+        const glm::vec3 wallColor(0.56f, 0.53f, 0.49f);
+        const size_t wallMark = m_mesh.vertices.size();
+        for (const MeshPart& part : m_parts) {
+            if (part.edge == 0) {
+                continue;
+            }
+            const Edge& e = m_edges.at(part.edge);
+            const auto prof = m_profiles.find(part.edge);
+            for (int s = 0; s < 2; ++s) {
+                const Polyline& line = s == 0 ? part.left : part.right;
+                for (size_t i = 0; i + 1 < line.size(); ++i) {
+                    const glm::vec2 a = line[i];
+                    const glm::vec2 b = line[i + 1];
+                    const glm::vec2 d = b - a;
+                    if (glm::length(d) < 1e-4f) {
+                        continue;
+                    }
+                    const glm::vec2 mid = 0.5f * (a + b);
+                    if (prof != m_profiles.end() && !prof->second.bridge.empty()) {
+                        const ClosestPoint cp = closestPointOnPolyline(prof->second.samples, mid);
+                        if (prof->second.bridge[std::min(cp.segment, prof->second.bridge.size() - 1)] != 0) {
+                            continue; // Brücke: eigene Widerlager und Geländer
+                        }
+                    }
+                    const float topA = kRoadHeight + heightOnEdge(part.edge, closestPointOnPolyline(e.path, a).arcLength);
+                    const float topB = kRoadHeight + heightOnEdge(part.edge, closestPointOnPolyline(e.path, b).arcLength);
+                    const float groundA = m_terrain->heightAt(a);
+                    const float groundB = m_terrain->heightAt(b);
+                    if (groundA > topA - 0.03f && groundB > topB - 0.03f) {
+                        continue; // Boden reicht bis an die Fahrbahn
+                    }
+                    const float botA = std::min(groundA, topA) - 0.5f;
+                    const float botB = std::min(groundB, topB) - 0.5f;
+                    // nach außen (weg von der Fahrbahn)
+                    glm::vec2 out = glm::normalize(glm::vec2(d.y, -d.x));
+                    const glm::vec2 toCenter = closestPointOnPolyline(e.path, mid).point - mid;
+                    if (glm::dot(out, toCenter) > 0.0f) {
+                        out = -out;
+                    }
+                    const glm::vec3 n(out.x, 0.0f, out.y);
+                    const auto base = static_cast<uint32_t>(m_mesh.vertices.size());
+                    m_mesh.vertices.push_back({glm::vec3(a.x, botA, a.y), n, wallColor});
+                    m_mesh.vertices.push_back({glm::vec3(b.x, botB, b.y), n, wallColor});
+                    m_mesh.vertices.push_back({glm::vec3(b.x, topB, b.y), n, wallColor});
+                    m_mesh.vertices.push_back({glm::vec3(a.x, topA, a.y), n, wallColor});
+                    // Umlauf so, dass die Vorderseite nach außen zeigt
+                    const glm::vec3 fn = glm::cross(m_mesh.vertices[base + 1].position - m_mesh.vertices[base].position,
+                                                    m_mesh.vertices[base + 2].position - m_mesh.vertices[base].position);
+                    if (glm::dot(fn, n) >= 0.0f) {
+                        m_mesh.indices.insert(m_mesh.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+                    } else {
+                        m_mesh.indices.insert(m_mesh.indices.end(), {base, base + 2, base + 1, base, base + 3, base + 2});
+                    }
+                }
+            }
+        }
+        m_mesh.setMaterial(wallMark, materialValue(Material::Stone));
+    }
+    // 5) Laternen: Höhe der Fahrbahn daneben; auf Brücken keine (die Brücke bringt eigene mit)
+    std::vector<Lamp> lamps;
+    for (Lamp l : m_lamps) {
+        const auto it = m_profiles.find(l.edge);
+        if (it != m_profiles.end()) {
+            const ClosestPoint cp = closestPointOnPolyline(it->second.samples, l.position);
+            // auf der Brücke und bis 6 m davor keine (dort stehen die Brückenlaternen)
+            const std::vector<uint8_t>& br = it->second.bridge;
+            bool nearBridge = false;
+            for (size_t k = cp.segment > 6 ? cp.segment - 6 : 0; k < std::min(cp.segment + 7, br.size()); ++k) {
+                nearBridge = nearBridge || br[k] != 0;
+            }
+            if (nearBridge) {
+                continue;
+            }
+            l.height = heightOnEdge(l.edge, cp.arcLength);
+        }
+        lamps.push_back(l);
+    }
+    m_lamps = std::move(lamps);
+}
 } // namespace tt

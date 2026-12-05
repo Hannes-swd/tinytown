@@ -28,7 +28,11 @@ enum class SurfaceKind : uint32_t {
     Ground = 1,    // Boden, Straßen, Grundstücke: weiches Papier
     Snowfall = 2,  // Partikel: fallende Schneeflocken
     Smoke = 3,     // Partikel: Rauch aus Schornsteinen
+    Dust = 4,      // Partikel: Staub/Rauch der Bauanimation (Lage, Größe, Deckkraft je Instanz)
 };
+
+// Bauanimation: höchstens so viele Baustellen gleichzeitig schneiden Häuser ab (muss zu common.glsl passen)
+constexpr int kMaxBuildSites = 24;
 
 // Ein Objekt, das gezeichnet werden soll. Die Simulation erzeugt diese Liste,
 // der Renderer zeichnet sie nur.
@@ -41,6 +45,7 @@ struct SceneObject {
     SurfaceKind surface = SurfaceKind::Ground;
     bool glow = false; // Leuchtstern (Billboard, additiv), wird nach der Szene gezeichnet
     bool particles = false; // Schneeflocken/Rauch (Billboards, halbtransparent), nach der Szene
+    bool ghost = false;     // durchsichtige Vorschau (Formen-Werkzeug), nach Schnee und Rauch
 };
 
 // Punktlicht (Laterne, Scheinwerfer ...): beleuchtet alles im Umkreis `radius`.
@@ -80,6 +85,9 @@ struct FrameParams {
     float snowfall = 1.0f; // Stärke des fallenden Schnees (0 = kein Schneefall)
     float haze = 1.0f;     // Winterdunst in der Ferne (0 = klar)
     std::span<const PointLight> lights;
+    // Bauanimation: je Baustelle zwei vec4: (Mitte x/z, Achse x), (halbe Größe x/z, Baukante y, Boden y).
+    // Im Grundriss wird oberhalb der Baukante nichts gezeichnet (Haus wächst von unten).
+    std::span<const glm::vec4> buildSites;
 };
 
 } // namespace tt

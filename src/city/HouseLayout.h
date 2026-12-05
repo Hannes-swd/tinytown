@@ -88,8 +88,24 @@ struct LotLayout {
         bool courtyard = false;
     };
     std::vector<Patch> green;
+
+    // Freie Bauplätze im Garten/Innenhof: dort kann der Spieler etwas hinzubauen
+    // (Spielplatz, Wintergarten ...). Gedrehtes Rechteck in Weltkoordinaten.
+    struct GardenSlot {
+        glm::vec2 center{0.0f};
+        glm::vec2 axisX{1.0f, 0.0f};
+        glm::vec2 axisY{0.0f, 1.0f};
+        glm::vec2 halfSize{1.0f};
+        bool courtyard = false;
+    };
+    std::vector<GardenSlot> gardenSlots;
 };
 
-LotLayout layoutLot(const Polyline& outline, const RoadNetwork& roads, uint32_t seed);
+// Normal: Regeln oben. Dense: dichte Altstadt – viele kleine Häuser verschiedener Höhe,
+// dazwischen schmale Gassen und kleine Plätze (keine Gärten).
+enum class LayoutMode { Normal, Dense };
+
+LotLayout layoutLot(const Polyline& outline, const RoadNetwork& roads, uint32_t seed,
+                    LayoutMode mode = LayoutMode::Normal);
 
 } // namespace tt

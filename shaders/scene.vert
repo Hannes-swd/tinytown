@@ -14,9 +14,9 @@ layout(location = 5) in vec4 iModel2;
 layout(location = 6) in vec4 iModel3;
 layout(location = 7) in vec4 iColor; // rgb = Farbton, a = Wind
 
-// Farbtabelle für Bauteile aus dem Blender-Kit (32 Paletten x 32 Rollen-Plätze)
+// Farbtabelle für Bauteile aus dem Blender-Kit (48 Paletten x 32 Rollen-Plätze)
 layout(set = 0, binding = 2) uniform PaletteTable {
-    vec4 colors[32 * 32];
+    vec4 colors[48 * 32];
 } palettes;
 
 layout(location = 0) out vec3 vWorldPos;
@@ -51,7 +51,7 @@ void main() {
     if (inColor.g < -0.5) {
         int role = int(inColor.r + 0.5);
         int pal = int(iColor.r + 0.5);
-        vec4 entry = palettes.colors[clamp(pal, 0, 31) * 32 + clamp(role, 0, 31)];
+        vec4 entry = palettes.colors[clamp(pal, 0, 47) * 32 + clamp(role, 0, 31)];
         vColor = entry.rgb;
         vMaterial = entry.a; // Material steht in der Farbtabelle
         vWool = inColor.b;
@@ -65,7 +65,7 @@ void main() {
     // Fensterglas mit Raum dahinter liegt fast in der Wandebene: für den Tiefentest ein Stück zur
     // Kamera ziehen, damit die Wand nie durch die Scheibe flimmert (Rahmen steht 10 cm vor, bleibt vorne).
     vec3 depthPos = world;
-    if (vRoomParams.y > 0.0 && abs(vMaterial - 12.0) < 0.5) {
+    if (vRoomParams.y > 0.0 && abs(mod(vMaterial, 32.0) - 12.0) < 0.5) {
         depthPos += normalize(scene.cameraPos.xyz - world) * 0.07;
     }
     gl_Position = scene.viewProj * vec4(depthPos, 1.0);

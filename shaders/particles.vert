@@ -53,6 +53,12 @@ void main() {
         float density = step(fract(s.x * 7.31 + s.y * 13.7 + s.z * 3.3), scene.weather.w);
         alpha = edge * smoothstep(1.5, 6.0, d) * density;
         vKind = 0.0;
+    } else if (obj.size.w > 3.5) {
+        // ---- Baustaub (Bauanimation): Lage, Größe und Deckkraft rechnet das Spiel je Bild ----
+        center = iModel3.xyz;
+        size = iColor.b;
+        alpha = iColor.r;
+        vKind = 2.0;
     } else {
         // ---- Rauchwolke ----
         vec3 base = iModel3.xyz;

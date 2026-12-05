@@ -1,0 +1,642 @@
+#include "ui/Icons.h"
+
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
+
+namespace tt {
+
+namespace {
+
+constexpr float kPi = 3.14159265f;
+
+// Zeichenstift in Symbol-Koordinaten: x, y in -1..1 (y nach unten), runde Linienenden
+struct Pen {
+    ImDrawList* d;
+    ImVec2 c;
+    float h;   // halbe Kantenlänge in Pixeln
+    ImU32 col;
+    float w;   // Linienstärke in Pixeln
+
+    ImVec2 P(float x, float y) const { return ImVec2(c.x + x * h, c.y + y * h); }
+    void dot(float x, float y, float r) const { d->AddCircleFilled(P(x, y), r, col, 12); }
+    void cap(float x, float y) const { d->AddCircleFilled(P(x, y), w * 0.5f, col, 8); }
+
+    void line(float x0, float y0, float x1, float y1, float scale = 1.0f) const {
+        d->AddLine(P(x0, y0), P(x1, y1), col, w * scale);
+        if (scale == 1.0f) {
+            cap(x0, y0);
+            cap(x1, y1);
+        }
+    }
+    void poly(std::initializer_list<ImVec2> pts, bool closed) const {
+        for (const ImVec2& p : pts) {
+            d->PathLineTo(P(p.x, p.y));
+        }
+        d->PathStroke(col, closed ? ImDrawFlags_Closed : ImDrawFlags_None, w);
+        if (!closed) {
+            cap(pts.begin()->x, pts.begin()->y);
+            cap((pts.end() - 1)->x, (pts.end() - 1)->y);
+        }
+    }
+    void fillPoly(std::initializer_list<ImVec2> pts) const {
+        for (const ImVec2& p : pts) {
+            d->PathLineTo(P(p.x, p.y));
+        }
+        d->PathFillConvex(col);
+    }
+    void circle(float x, float y, float r) const { d->AddCircle(P(x, y), r * h, col, 0, w); }
+    void fillCircle(float x, float y, float r) const { d->AddCircleFilled(P(x, y), r * h, col, 0); }
+    void rect(float x0, float y0, float x1, float y1, float round = 0.0f) const {
+        d->AddRect(P(x0, y0), P(x1, y1), col, round * h, 0, w);
+    }
+    void fillRect(float x0, float y0, float x1, float y1, float round = 0.0f) const {
+        d->AddRectFilled(P(x0, y0), P(x1, y1), col, round * h);
+    }
+    // Bogen um (x, y), Winkel in Grad (0 = rechts, 90 = unten)
+    void arc(float x, float y, float r, float a0, float a1, bool closed = false) const {
+        d->PathArcTo(P(x, y), r * h, a0 * kPi / 180.0f, a1 * kPi / 180.0f);
+        d->PathStroke(col, closed ? ImDrawFlags_Closed : ImDrawFlags_None, w);
+    }
+    void ellipse(float x, float y, float rx, float ry) const {
+        d->AddEllipse(P(x, y), ImVec2(rx * h, ry * h), col, 0.0f, 0, w);
+    }
+    // Welle über die Breite (Wasser)
+    void wave(float y, float amp, float x0 = -0.8f, float x1 = 0.8f) const {
+        const int n = 18;
+        for (int i = 0; i <= n; ++i) {
+            const float t = static_cast<float>(i) / n;
+            const float x = x0 + (x1 - x0) * t;
+            d->PathLineTo(P(x, y + std::sin(t * 2.0f * kPi * 1.5f) * amp));
+        }
+        d->PathStroke(col, ImDrawFlags_None, w);
+        cap(x0, y);
+        cap(x1, y + std::sin(2.0f * kPi * 1.5f) * amp);
+    }
+    // Stern mit n Zacken (gefüllt)
+    void star(float x, float y, float r, int n, float inner) const {
+        for (int i = 0; i < n * 2; ++i) {
+            const float a = -kPi * 0.5f + static_cast<float>(i) * kPi / n;
+            const float rr = (i % 2 == 0) ? r : r * inner;
+            d->PathLineTo(P(x + std::cos(a) * rr, y + std::sin(a) * rr));
+        }
+        d->PathFillConcave(col);
+    }
+    void arrowUp(float x, float y0, float y1) const { // Spitze bei y0 (oben)
+        line(x, y1, x, y0);
+        poly({{x - 0.25f, y0 + 0.25f}, {x, y0}, {x + 0.25f, y0 + 0.25f}}, false);
+    }
+    void arrowDown(float x, float y0, float y1) const { // Spitze bei y1 (unten)
+        line(x, y0, x, y1);
+        poly({{x - 0.25f, y1 - 0.25f}, {x, y1}, {x + 0.25f, y1 - 0.25f}}, false);
+    }
+    void tree(float crownY, float crownR) const {
+        circle(0.0f, crownY, crownR);
+        line(0.0f, crownY + crownR, 0.0f, 0.85f);
+    }
+    void bushShape() const {
+        arc(0.0f, 0.55f, 0.78f, 180.0f, 360.0f);
+        line(-0.78f, 0.55f, 0.78f, 0.55f);
+        line(0.0f, 0.55f, 0.0f, 0.85f);
+    }
+    void mountain() const {
+        poly({{-0.85f, 0.75f}, {-0.3f, 0.0f}, {0.05f, 0.4f}, {0.35f, 0.05f}, {0.85f, 0.75f}}, true);
+    }
+};
+
+} // namespace
+
+void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 color) {
+    const Pen p{draw, center, size * 0.5f, color, std::max(1.6f, size * 0.085f)};
+    switch (icon) {
+    // ---- Kategorien ----------------------------------------------------------
+    case Icon::Select:
+        p.poly({{-0.45f, -0.8f}, {-0.45f, 0.5f}, {-0.13f, 0.22f}, {0.1f, 0.72f}, {0.3f, 0.63f}, {0.08f, 0.15f},
+                {0.48f, 0.12f}},
+               true);
+        break;
+    case Icon::Road:
+        p.line(-0.3f, -0.8f, -0.8f, 0.8f);
+        p.line(0.3f, -0.8f, 0.8f, 0.8f);
+        p.line(0.0f, -0.7f, 0.0f, -0.45f);
+        p.line(0.0f, -0.12f, 0.0f, 0.15f);
+        p.line(0.0f, 0.5f, 0.0f, 0.8f);
+        break;
+    case Icon::House:
+        p.poly({{-0.8f, -0.02f}, {0.0f, -0.75f}, {0.8f, -0.02f}}, false);
+        p.poly({{-0.55f, -0.25f}, {-0.55f, 0.75f}, {0.55f, 0.75f}, {0.55f, -0.25f}}, false);
+        p.poly({{-0.15f, 0.75f}, {-0.15f, 0.3f}, {0.15f, 0.3f}, {0.15f, 0.75f}}, false);
+        break;
+    case Icon::Civic:
+        p.poly({{-0.82f, -0.32f}, {0.0f, -0.82f}, {0.82f, -0.32f}}, true);
+        for (float x : {-0.55f, -0.18f, 0.18f, 0.55f}) {
+            p.line(x, -0.12f, x, 0.52f);
+        }
+        p.line(-0.82f, 0.78f, 0.82f, 0.78f);
+        break;
+    case Icon::Tree:
+    case Icon::TreeRound:
+        p.tree(-0.28f, 0.52f);
+        break;
+    case Icon::Mountain:
+        p.mountain();
+        p.poly({{-0.48f, 0.25f}, {-0.3f, 0.0f}, {-0.12f, 0.25f}}, false);
+        break;
+    case Icon::Water: {
+        // Tropfen
+        p.d->PathLineTo(p.P(0.0f, -0.85f));
+        p.d->PathArcTo(p.P(0.0f, 0.25f), 0.55f * p.h, -55.0f * kPi / 180.0f, 235.0f * kPi / 180.0f);
+        p.d->PathStroke(color, ImDrawFlags_Closed, p.w);
+        p.arc(0.0f, 0.25f, 0.3f, 100.0f, 160.0f);
+        break;
+    }
+    case Icon::Demolish:
+    case Icon::Trash:
+        // Mülltonne: Deckel mit Griff, Tonne nach unten schmaler, drei Rillen
+        p.line(-0.72f, -0.5f, 0.72f, -0.5f);
+        p.poly({{-0.22f, -0.5f}, {-0.22f, -0.78f}, {0.22f, -0.78f}, {0.22f, -0.5f}}, false);
+        p.poly({{-0.55f, -0.32f}, {-0.45f, 0.82f}, {0.45f, 0.82f}, {0.55f, -0.32f}}, false);
+        p.line(-0.18f, -0.1f, -0.15f, 0.55f);
+        p.line(0.18f, -0.1f, 0.15f, 0.55f);
+        break;
+    case Icon::View: {
+        const int n = 16;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i = 0; i <= n; ++i) {
+                const float t = -0.88f + 1.76f * static_cast<float>(i) / n;
+                const float y = 0.52f * (1.0f - (t / 0.88f) * (t / 0.88f));
+                p.d->PathLineTo(p.P(t, pass == 0 ? -y : y));
+            }
+            p.d->PathStroke(color, ImDrawFlags_None, p.w);
+        }
+        p.fillCircle(0.0f, 0.0f, 0.24f);
+        break;
+    }
+    // ---- Transport -----------------------------------------------------------
+    case Icon::Alley:
+        p.line(-0.28f, -0.85f, -0.28f, 0.85f);
+        p.line(0.28f, -0.85f, 0.28f, 0.85f);
+        break;
+    case Icon::Street:
+        p.line(-0.6f, -0.85f, -0.6f, 0.85f);
+        p.line(0.6f, -0.85f, 0.6f, 0.85f);
+        p.line(0.0f, -0.75f, 0.0f, -0.45f);
+        p.line(0.0f, -0.15f, 0.0f, 0.15f);
+        p.line(0.0f, 0.45f, 0.0f, 0.75f);
+        break;
+    case Icon::Avenue:
+        p.line(-0.85f, -0.85f, -0.85f, 0.85f);
+        p.line(0.85f, -0.85f, 0.85f, 0.85f);
+        p.fillRect(-0.09f, -0.85f, 0.09f, 0.85f, 0.05f);
+        for (float x : {-0.47f, 0.47f}) {
+            p.line(x, -0.7f, x, -0.4f);
+            p.line(x, -0.15f, x, 0.15f);
+            p.line(x, 0.4f, x, 0.7f);
+        }
+        break;
+    // ---- Gebäude -------------------------------------------------------------
+    case Icon::Lot: {
+        // gestrichelte Fläche mit kleinem Haus
+        const float e = 0.82f;
+        const float corners[4][2] = {{-e, -e}, {e, -e}, {e, e}, {-e, e}};
+        for (int i = 0; i < 4; ++i) {
+            const float* a = corners[i];
+            const float* b = corners[(i + 1) % 4];
+            for (int k = 0; k < 3; ++k) {
+                const float t0 = (static_cast<float>(k) * 2.0f + 0.0f) / 5.0f + 0.04f;
+                const float t1 = t0 + 0.12f;
+                p.line(a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0, a[0] + (b[0] - a[0]) * t1,
+                       a[1] + (b[1] - a[1]) * t1);
+            }
+        }
+        p.poly({{-0.42f, 0.0f}, {0.0f, -0.4f}, {0.42f, 0.0f}}, false);
+        p.poly({{-0.28f, -0.12f}, {-0.28f, 0.42f}, {0.28f, 0.42f}, {0.28f, -0.12f}}, false);
+        break;
+    }
+    case Icon::Grow:
+        p.line(0.0f, 0.82f, 0.0f, -0.15f);
+        p.poly({{0.0f, 0.15f}, {-0.3f, 0.1f}, {-0.55f, -0.15f}, {-0.6f, -0.35f}, {-0.3f, -0.3f}, {-0.08f, -0.08f}},
+               true);
+        p.poly({{0.0f, -0.12f}, {0.3f, -0.17f}, {0.55f, -0.45f}, {0.6f, -0.68f}, {0.3f, -0.62f}, {0.08f, -0.38f}},
+               true);
+        p.line(-0.5f, 0.82f, 0.5f, 0.82f);
+        break;
+    case Icon::Palette:
+        p.circle(0.0f, 0.0f, 0.8f);
+        p.fillCircle(-0.35f, -0.25f, 0.14f);
+        p.fillCircle(0.08f, -0.42f, 0.14f);
+        p.fillCircle(0.42f, -0.12f, 0.14f);
+        p.fillCircle(0.3f, 0.35f, 0.14f);
+        p.fillCircle(-0.25f, 0.35f, 0.14f);
+        break;
+    // ---- Öffentlich ----------------------------------------------------------
+    case Icon::Fire:
+        p.poly({{0.05f, -0.85f}, {0.32f, -0.45f}, {0.55f, -0.05f}, {0.58f, 0.35f}, {0.4f, 0.65f}, {0.12f, 0.8f},
+                {-0.12f, 0.8f}, {-0.4f, 0.65f}, {-0.58f, 0.35f}, {-0.52f, -0.02f}, {-0.32f, -0.28f}, {-0.2f, 0.02f},
+                {-0.06f, -0.35f}},
+               true);
+        p.poly({{0.0f, 0.78f}, {-0.2f, 0.55f}, {-0.12f, 0.25f}, {0.02f, 0.05f}, {0.18f, 0.32f}, {0.2f, 0.58f}}, false);
+        break;
+    case Icon::Hospital:
+        p.rect(-0.78f, -0.78f, 0.78f, 0.78f, 0.25f);
+        p.fillRect(-0.11f, -0.42f, 0.11f, 0.42f);
+        p.fillRect(-0.42f, -0.11f, 0.42f, 0.11f);
+        break;
+    case Icon::School:
+        p.poly({{-0.88f, -0.22f}, {0.0f, -0.62f}, {0.88f, -0.22f}, {0.0f, 0.18f}}, true);
+        p.poly({{-0.48f, -0.02f}, {-0.48f, 0.42f}, {0.0f, 0.62f}, {0.48f, 0.42f}, {0.48f, -0.02f}}, false);
+        p.line(0.88f, -0.22f, 0.88f, 0.42f);
+        break;
+    case Icon::Police:
+        p.poly({{0.0f, -0.88f}, {0.72f, -0.58f}, {0.66f, 0.15f}, {0.0f, 0.88f}, {-0.66f, 0.15f}, {-0.72f, -0.58f}},
+               true);
+        p.star(0.0f, -0.02f, 0.34f, 5, 0.45f);
+        break;
+    case Icon::TownHall:
+        p.poly({{-0.82f, -0.05f}, {-0.82f, 0.8f}, {0.82f, 0.8f}, {0.82f, -0.05f}}, true);
+        p.poly({{-0.25f, -0.05f}, {-0.25f, -0.55f}, {0.25f, -0.55f}, {0.25f, -0.05f}}, false);
+        p.poly({{-0.34f, -0.55f}, {0.0f, -0.88f}, {0.34f, -0.55f}}, false);
+        p.circle(0.0f, -0.3f, 0.11f);
+        p.poly({{-0.15f, 0.8f}, {-0.15f, 0.45f}, {0.15f, 0.45f}, {0.15f, 0.8f}}, false);
+        p.line(-0.55f, 0.2f, -0.55f, 0.45f);
+        p.line(0.55f, 0.2f, 0.55f, 0.45f);
+        break;
+    case Icon::Church:
+        p.poly({{-0.6f, 0.82f}, {-0.6f, 0.0f}, {0.0f, -0.45f}, {0.6f, 0.0f}, {0.6f, 0.82f}}, true);
+        p.line(0.0f, -0.45f, 0.0f, -0.9f);
+        p.line(-0.17f, -0.72f, 0.17f, -0.72f);
+        p.poly({{-0.17f, 0.82f}, {-0.17f, 0.45f}, {0.0f, 0.3f}, {0.17f, 0.45f}, {0.17f, 0.82f}}, false);
+        break;
+    case Icon::Library:
+        p.rect(-0.75f, -0.55f, -0.38f, 0.78f, 0.06f);
+        p.rect(-0.3f, -0.78f, 0.07f, 0.78f, 0.06f);
+        p.line(-0.75f, -0.3f, -0.38f, -0.3f);
+        p.line(-0.3f, -0.5f, 0.07f, -0.5f);
+        p.poly({{0.2f, -0.52f}, {0.52f, -0.62f}, {0.85f, 0.68f}, {0.53f, 0.78f}}, true);
+        break;
+    case Icon::Museum:
+        p.arc(0.0f, -0.18f, 0.48f, 180.0f, 360.0f);
+        p.line(-0.8f, -0.18f, 0.8f, -0.18f);
+        p.line(0.0f, -0.66f, 0.0f, -0.85f);
+        for (float x : {-0.52f, -0.17f, 0.17f, 0.52f}) {
+            p.line(x, 0.0f, x, 0.55f);
+        }
+        p.line(-0.82f, 0.78f, 0.82f, 0.78f);
+        break;
+    // ---- Natur ---------------------------------------------------------------
+    case Icon::TreeOak:
+        p.ellipse(0.0f, -0.25f, 0.75f, 0.5f);
+        p.line(0.0f, 0.25f, 0.0f, 0.85f);
+        p.line(0.0f, 0.45f, 0.28f, 0.2f);
+        break;
+    case Icon::Poplar:
+        p.ellipse(0.0f, -0.18f, 0.32f, 0.7f);
+        p.line(0.0f, 0.52f, 0.0f, 0.88f);
+        break;
+    case Icon::Conifer:
+        p.poly({{0.0f, -0.88f}, {0.35f, -0.38f}, {0.2f, -0.38f}, {0.55f, 0.12f}, {0.35f, 0.12f}, {0.7f, 0.6f},
+                {-0.7f, 0.6f}, {-0.35f, 0.12f}, {-0.55f, 0.12f}, {-0.2f, -0.38f}, {-0.35f, -0.38f}},
+               true);
+        p.line(0.0f, 0.6f, 0.0f, 0.88f);
+        break;
+    case Icon::Fir:
+        p.poly({{0.0f, -0.9f}, {0.42f, 0.6f}, {-0.42f, 0.6f}}, true);
+        p.line(0.0f, 0.6f, 0.0f, 0.88f);
+        break;
+    case Icon::Bush:
+        p.bushShape();
+        break;
+    case Icon::BerryBush:
+        p.bushShape();
+        {
+            const ImU32 red = IM_COL32(224, 72, 66, 255);
+            for (const ImVec2 b : {ImVec2(-0.35f, 0.15f), ImVec2(0.12f, -0.05f), ImVec2(0.4f, 0.28f)}) {
+                draw->AddCircleFilled(p.P(b.x, b.y), 0.12f * p.h, red, 12);
+            }
+        }
+        break;
+    case Icon::Lamp:
+        p.line(0.0f, 0.85f, 0.0f, -0.32f);
+        p.poly({{-0.25f, -0.32f}, {0.25f, -0.32f}, {0.18f, -0.72f}, {-0.18f, -0.72f}}, true);
+        p.line(-0.3f, -0.78f, 0.3f, -0.78f);
+        p.line(-0.32f, 0.85f, 0.32f, 0.85f);
+        break;
+    // ---- Gelände -------------------------------------------------------------
+    case Icon::Raise:
+        p.mountain();
+        p.arrowUp(0.6f, -0.85f, -0.2f);
+        break;
+    case Icon::Lower:
+        p.mountain();
+        p.arrowDown(0.6f, -0.85f, -0.2f);
+        break;
+    case Icon::BrushSmall:
+        p.fillCircle(0.0f, 0.0f, 0.24f);
+        break;
+    case Icon::BrushMedium:
+        p.fillCircle(0.0f, 0.0f, 0.46f);
+        break;
+    case Icon::BrushLarge:
+        p.fillCircle(0.0f, 0.0f, 0.72f);
+        break;
+    // ---- Wasser --------------------------------------------------------------
+    case Icon::Creek:
+        p.wave(0.0f, 0.16f, -0.6f, 0.6f);
+        break;
+    case Icon::River:
+        p.wave(-0.22f, 0.16f);
+        p.wave(0.22f, 0.16f);
+        break;
+    case Icon::Stream:
+        p.wave(-0.45f, 0.15f);
+        p.wave(0.0f, 0.15f);
+        p.wave(0.45f, 0.15f);
+        break;
+    case Icon::Fill:
+        // Schaufel
+        p.line(0.78f, -0.78f, 0.02f, -0.02f);
+        p.line(0.6f, -0.95f, 0.95f, -0.6f);
+        p.poly({{0.13f, 0.23f}, {-0.23f, -0.13f}, {-0.62f, 0.26f}, {-0.68f, 0.68f}, {-0.26f, 0.62f}}, true);
+        break;
+    // ---- Ansicht -------------------------------------------------------------
+    case Icon::Dream:
+        p.star(-0.15f, 0.12f, 0.68f, 4, 0.3f);
+        p.star(0.58f, -0.55f, 0.3f, 4, 0.3f);
+        break;
+    case Icon::Realistic:
+        p.rect(-0.85f, -0.45f, 0.85f, 0.65f, 0.15f);
+        p.poly({{-0.35f, -0.45f}, {-0.2f, -0.7f}, {0.2f, -0.7f}, {0.35f, -0.45f}}, false);
+        p.circle(0.0f, 0.1f, 0.32f);
+        break;
+    case Icon::Sun:
+        p.circle(0.0f, 0.0f, 0.36f);
+        for (int i = 0; i < 8; ++i) {
+            const float a = static_cast<float>(i) * kPi / 4.0f;
+            p.line(std::cos(a) * 0.6f, std::sin(a) * 0.6f, std::cos(a) * 0.85f, std::sin(a) * 0.85f);
+        }
+        break;
+    case Icon::Moon:
+        p.d->PathArcTo(p.P(0.0f, 0.0f), 0.72f * p.h, 50.0f * kPi / 180.0f, 310.0f * kPi / 180.0f);
+        p.d->PathArcTo(p.P(0.82f, 0.0f), 0.66f * p.h, 237.0f * kPi / 180.0f, 123.0f * kPi / 180.0f);
+        p.d->PathStroke(color, ImDrawFlags_Closed, p.w);
+        break;
+    case Icon::Play:
+        p.fillPoly({{-0.38f, -0.62f}, {0.62f, 0.0f}, {-0.38f, 0.62f}});
+        break;
+    case Icon::Pause:
+        p.fillRect(-0.48f, -0.6f, -0.14f, 0.6f, 0.08f);
+        p.fillRect(0.14f, -0.6f, 0.48f, 0.6f, 0.08f);
+        break;
+    case Icon::Fast:
+        p.fillPoly({{-0.85f, -0.55f}, {0.0f, 0.0f}, {-0.85f, 0.55f}});
+        p.fillPoly({{0.0f, -0.55f}, {0.85f, 0.0f}, {0.0f, 0.55f}});
+        break;
+    case Icon::Snow:
+        for (int i = 0; i < 3; ++i) {
+            const float a = static_cast<float>(i) * kPi / 3.0f + kPi * 0.5f;
+            const float cx = std::cos(a);
+            const float sy = std::sin(a);
+            p.line(-cx * 0.85f, -sy * 0.85f, cx * 0.85f, sy * 0.85f);
+            for (float s : {-1.0f, 1.0f}) {
+                const float bx = cx * 0.55f * s;
+                const float by = sy * 0.55f * s;
+                const float b1 = a + kPi * (s > 0 ? 0.0f : 1.0f);
+                p.line(bx, by, bx + std::cos(b1 + 0.7f) * 0.25f, by + std::sin(b1 + 0.7f) * 0.25f);
+                p.line(bx, by, bx + std::cos(b1 - 0.7f) * 0.25f, by + std::sin(b1 - 0.7f) * 0.25f);
+            }
+        }
+        break;
+    case Icon::Help:
+        p.circle(0.0f, 0.0f, 0.82f);
+        p.arc(0.0f, -0.2f, 0.26f, 190.0f, 400.0f);
+        p.line(0.2f, -0.03f, 0.0f, 0.15f);
+        p.line(0.0f, 0.15f, 0.0f, 0.25f);
+        p.fillCircle(0.0f, 0.48f, 0.09f);
+        break;
+    // ---- Hausfenster ---------------------------------------------------------
+    case Icon::Close:
+        p.line(-0.5f, -0.5f, 0.5f, 0.5f);
+        p.line(0.5f, -0.5f, -0.5f, 0.5f);
+        break;
+    case Icon::Form:
+        p.poly({{0.0f, -0.82f}, {0.72f, -0.42f}, {0.72f, 0.42f}, {0.0f, 0.82f}, {-0.72f, 0.42f}, {-0.72f, -0.42f}},
+               true);
+        p.poly({{-0.72f, -0.42f}, {0.0f, 0.0f}, {0.72f, -0.42f}}, false);
+        p.line(0.0f, 0.0f, 0.0f, 0.82f);
+        break;
+    case Icon::Window:
+        p.rect(-0.62f, -0.78f, 0.62f, 0.68f, 0.06f);
+        p.line(0.0f, -0.78f, 0.0f, 0.68f);
+        p.line(-0.62f, -0.08f, 0.62f, -0.08f);
+        p.line(-0.82f, 0.82f, 0.82f, 0.82f);
+        break;
+    case Icon::Deco:
+        for (int i = 0; i < 5; ++i) {
+            const float a = -kPi * 0.5f + static_cast<float>(i) * 2.0f * kPi / 5.0f;
+            p.circle(std::cos(a) * 0.36f, -0.32f + std::sin(a) * 0.36f, 0.2f);
+        }
+        p.fillCircle(0.0f, -0.32f, 0.12f);
+        p.line(0.0f, 0.12f, 0.0f, 0.88f);
+        p.poly({{0.0f, 0.62f}, {0.22f, 0.38f}, {0.48f, 0.34f}}, false);
+        break;
+    case Icon::Roof:
+        p.poly({{-0.88f, 0.45f}, {0.0f, -0.45f}, {0.88f, 0.45f}}, true);
+        p.poly({{0.38f, -0.06f}, {0.38f, -0.62f}, {0.6f, -0.62f}, {0.6f, 0.17f}}, false);
+        p.poly({{-0.6f, 0.45f}, {-0.6f, 0.82f}, {0.6f, 0.82f}, {0.6f, 0.45f}}, false);
+        break;
+    case Icon::Upgrade:
+        p.rect(-0.78f, 0.22f, 0.22f, 0.8f, 0.06f);
+        p.rect(-0.78f, -0.36f, 0.22f, 0.22f, 0.06f);
+        p.arrowUp(0.62f, -0.82f, 0.8f);
+        break;
+    case Icon::Floors:
+        p.rect(-0.72f, -0.8f, 0.72f, 0.8f, 0.08f);
+        p.line(-0.72f, -0.27f, 0.72f, -0.27f);
+        p.line(-0.72f, 0.27f, 0.72f, 0.27f);
+        break;
+    case Icon::Height:
+        p.line(0.0f, -0.78f, 0.0f, 0.78f);
+        p.poly({{-0.26f, -0.52f}, {0.0f, -0.78f}, {0.26f, -0.52f}}, false);
+        p.poly({{-0.26f, 0.52f}, {0.0f, 0.78f}, {0.26f, 0.52f}}, false);
+        p.line(-0.5f, -0.92f, 0.5f, -0.92f);
+        p.line(-0.5f, 0.92f, 0.5f, 0.92f);
+        break;
+    case Icon::Area:
+        p.rect(-0.75f, -0.75f, 0.75f, 0.75f, 0.1f);
+        p.line(-0.75f, 0.0f, 0.75f, 0.0f, 0.6f);
+        p.line(0.0f, -0.75f, 0.0f, 0.75f, 0.6f);
+        break;
+    case Icon::Up:
+        p.poly({{-0.55f, 0.28f}, {0.0f, -0.28f}, {0.55f, 0.28f}}, false);
+        break;
+    case Icon::Down:
+        p.poly({{-0.55f, -0.28f}, {0.0f, 0.28f}, {0.55f, -0.28f}}, false);
+        break;
+    // ---- Hausfenster-Seiten --------------------------------------------------
+    case Icon::Plus:
+        p.line(0.0f, -0.6f, 0.0f, 0.6f);
+        p.line(-0.6f, 0.0f, 0.6f, 0.0f);
+        break;
+    case Icon::Minus:
+        p.line(-0.6f, 0.0f, 0.6f, 0.0f);
+        break;
+    case Icon::NewBlock:
+        p.poly({{-0.18f, -0.35f}, {0.29f, -0.09f}, {0.29f, 0.45f}, {-0.18f, 0.71f}, {-0.65f, 0.45f}, {-0.65f, -0.09f}},
+               true);
+        p.poly({{-0.65f, -0.09f}, {-0.18f, 0.18f}, {0.29f, -0.09f}}, false);
+        p.line(-0.18f, 0.18f, -0.18f, 0.71f);
+        p.line(0.58f, -0.88f, 0.58f, -0.28f);
+        p.line(0.28f, -0.58f, 0.88f, -0.58f);
+        break;
+    case Icon::Attach:
+        p.rect(-0.82f, -0.45f, 0.05f, 0.8f, 0.06f);
+        p.fillRect(0.18f, 0.0f, 0.82f, 0.8f, 0.06f);
+        p.line(0.5f, -0.75f, 0.5f, -0.25f);
+        p.line(0.25f, -0.5f, 0.75f, -0.5f);
+        break;
+    case Icon::Cut:
+        p.line(-0.3f, 0.3f, 0.55f, -0.8f);
+        p.line(0.3f, 0.3f, -0.55f, -0.8f);
+        p.circle(-0.45f, 0.52f, 0.24f);
+        p.circle(0.45f, 0.52f, 0.24f);
+        break;
+    case Icon::Reset:
+        p.arc(0.0f, 0.0f, 0.6f, 30.0f, 300.0f);
+        p.poly({{0.2f, -0.8f}, {0.3f, -0.52f}, {0.0f, -0.47f}}, false);
+        break;
+    case Icon::Split:
+        p.rect(-0.85f, -0.5f, -0.2f, 0.5f, 0.06f);
+        p.rect(0.2f, -0.5f, 0.85f, 0.5f, 0.06f);
+        p.line(0.0f, -0.85f, 0.0f, -0.62f);
+        p.line(0.0f, 0.62f, 0.0f, 0.85f);
+        break;
+    case Icon::WinTall:
+        p.rect(-0.38f, -0.82f, 0.38f, 0.82f, 0.06f);
+        p.line(0.0f, -0.82f, 0.0f, 0.82f);
+        p.line(-0.38f, -0.2f, 0.38f, -0.2f);
+        break;
+    case Icon::WinSmall:
+        p.rect(-0.45f, -0.45f, 0.45f, 0.45f, 0.06f);
+        p.line(0.0f, -0.45f, 0.0f, 0.45f);
+        p.line(-0.45f, 0.0f, 0.45f, 0.0f);
+        break;
+    case Icon::WinArch:
+        p.d->PathLineTo(p.P(-0.42f, 0.82f));
+        p.d->PathArcTo(p.P(0.0f, -0.3f), 0.42f * p.h, kPi, 2.0f * kPi);
+        p.d->PathLineTo(p.P(0.42f, 0.82f));
+        p.d->PathStroke(color, ImDrawFlags_Closed, p.w);
+        p.line(0.0f, -0.72f, 0.0f, 0.82f);
+        p.line(-0.42f, 0.0f, 0.42f, 0.0f);
+        break;
+    case Icon::Door:
+        p.rect(-0.42f, -0.85f, 0.42f, 0.82f, 0.06f);
+        p.fillCircle(0.2f, 0.08f, 0.08f);
+        p.line(-0.65f, 0.85f, 0.65f, 0.85f);
+        break;
+    case Icon::Shutters:
+        p.rect(-0.28f, -0.62f, 0.28f, 0.62f, 0.04f);
+        for (float s : {-1.0f, 1.0f}) {
+            p.rect(s * 0.42f - (s > 0 ? 0.0f : 0.35f), -0.62f, s * 0.42f + (s > 0 ? 0.35f : 0.0f), 0.62f, 0.04f);
+            for (float y : {-0.3f, 0.0f, 0.3f}) {
+                p.line(s * 0.5f, y, s * 0.69f, y, 0.6f);
+            }
+        }
+        break;
+    case Icon::Flowerbox:
+        p.poly({{-0.78f, 0.2f}, {0.78f, 0.2f}, {0.6f, 0.78f}, {-0.6f, 0.78f}}, true);
+        for (const ImVec2 f : {ImVec2(-0.42f, -0.25f), ImVec2(0.0f, -0.5f), ImVec2(0.42f, -0.25f)}) {
+            p.line(f.x, f.y + 0.15f, f.x, 0.2f);
+            p.circle(f.x, f.y, 0.15f);
+        }
+        break;
+    case Icon::Balcony:
+        p.line(-0.88f, 0.3f, 0.88f, 0.3f);
+        p.line(-0.88f, -0.3f, 0.88f, -0.3f);
+        for (float x : {-0.88f, -0.44f, 0.0f, 0.44f, 0.88f}) {
+            p.line(x, -0.3f, x, 0.3f);
+        }
+        p.line(-0.5f, 0.3f, -0.3f, 0.7f);
+        p.line(0.5f, 0.3f, 0.3f, 0.7f);
+        break;
+    case Icon::Brush:
+        p.line(0.8f, -0.8f, 0.12f, -0.12f);
+        p.d->AddLine(p.P(0.12f, -0.12f), p.P(-0.08f, 0.08f), color, p.w * 2.2f);
+        p.fillPoly({{-0.16f, -0.02f}, {0.02f, 0.16f}, {-0.35f, 0.62f}, {-0.7f, 0.7f}, {-0.62f, 0.35f}});
+        break;
+    case Icon::IvyGrow: {
+        const int n = 16;
+        for (int i = 0; i <= n; ++i) {
+            const float t = static_cast<float>(i) / n;
+            p.d->PathLineTo(p.P(std::sin(t * kPi * 2.0f) * 0.22f, 0.85f - t * 1.7f));
+        }
+        p.d->PathStroke(color, ImDrawFlags_None, p.w);
+        p.fillCircle(-0.45f, 0.45f, 0.2f);
+        p.fillCircle(0.45f, 0.0f, 0.2f);
+        p.fillCircle(-0.42f, -0.45f, 0.18f);
+        break;
+    }
+    case Icon::Icicles:
+        p.line(-0.88f, -0.65f, 0.88f, -0.65f);
+        p.poly({{-0.72f, -0.65f}, {-0.55f, 0.3f}, {-0.38f, -0.65f}}, false);
+        p.poly({{-0.22f, -0.65f}, {-0.02f, 0.82f}, {0.18f, -0.65f}}, false);
+        p.poly({{0.32f, -0.65f}, {0.48f, 0.1f}, {0.64f, -0.65f}}, false);
+        break;
+    case Icon::Eraser:
+        p.poly({{-0.25f, -0.6f}, {0.6f, 0.25f}, {0.15f, 0.7f}, {-0.7f, -0.15f}}, true);
+        p.line(0.09f, -0.26f, -0.36f, 0.19f);
+        p.line(0.0f, 0.88f, 0.85f, 0.88f);
+        break;
+    case Icon::Auto:
+        p.line(-0.75f, 0.75f, 0.22f, -0.22f);
+        p.star(0.45f, -0.45f, 0.42f, 4, 0.32f);
+        p.star(-0.5f, -0.45f, 0.18f, 4, 0.32f);
+        break;
+    case Icon::RoofGable:
+        p.poly({{-0.88f, 0.15f}, {0.0f, -0.72f}, {0.88f, 0.15f}}, true);
+        p.poly({{-0.6f, 0.15f}, {-0.6f, 0.82f}, {0.6f, 0.82f}, {0.6f, 0.15f}}, false);
+        break;
+    case Icon::RoofHip:
+        p.poly({{-0.88f, 0.15f}, {-0.35f, -0.55f}, {0.35f, -0.55f}, {0.88f, 0.15f}}, true);
+        p.poly({{-0.6f, 0.15f}, {-0.6f, 0.82f}, {0.6f, 0.82f}, {0.6f, 0.15f}}, false);
+        break;
+    case Icon::RoofMansard:
+        p.poly({{-0.88f, 0.15f}, {-0.7f, -0.32f}, {-0.32f, -0.65f}, {0.32f, -0.65f}, {0.7f, -0.32f}, {0.88f, 0.15f}}, true);
+        p.poly({{-0.6f, 0.15f}, {-0.6f, 0.82f}, {0.6f, 0.82f}, {0.6f, 0.15f}}, false);
+        break;
+    case Icon::RoofFlat:
+        p.rect(-0.65f, -0.25f, 0.65f, 0.82f, 0.04f);
+        p.line(-0.82f, -0.4f, 0.82f, -0.4f);
+        break;
+    case Icon::RoofStepped:
+        p.poly({{-0.6f, 0.82f}, {-0.6f, -0.1f}, {-0.4f, -0.1f}, {-0.4f, -0.35f}, {-0.2f, -0.35f}, {-0.2f, -0.62f},
+                {0.2f, -0.62f}, {0.2f, -0.35f}, {0.4f, -0.35f}, {0.4f, -0.1f}, {0.6f, -0.1f}, {0.6f, 0.82f}},
+               true);
+        break;
+    case Icon::RidgeAlong:
+        p.rect(-0.85f, -0.55f, 0.85f, 0.55f, 0.06f);
+        p.d->AddLine(p.P(-0.85f, 0.0f), p.P(0.85f, 0.0f), color, p.w * 1.8f);
+        break;
+    case Icon::RidgeAcross:
+        p.rect(-0.85f, -0.55f, 0.85f, 0.55f, 0.06f);
+        p.d->AddLine(p.P(0.0f, -0.55f), p.P(0.0f, 0.55f), color, p.w * 1.8f);
+        break;
+    case Icon::Dormer:
+        p.poly({{-0.45f, 0.78f}, {-0.45f, 0.0f}, {0.0f, -0.45f}, {0.45f, 0.0f}, {0.45f, 0.78f}}, true);
+        p.rect(-0.2f, 0.15f, 0.2f, 0.55f, 0.03f);
+        p.line(-0.88f, 0.78f, 0.88f, 0.78f);
+        break;
+    case Icon::Chimney:
+        p.line(-0.85f, 0.75f, 0.85f, 0.0f);
+        p.poly({{0.05f, 0.36f}, {0.05f, -0.55f}, {0.45f, -0.55f}, {0.45f, 0.19f}}, false);
+        p.line(-0.02f, -0.55f, 0.52f, -0.55f);
+        p.circle(0.3f, -0.82f, 0.1f);
+        break;
+    case Icon::Skylight:
+        p.poly({{-0.62f, 0.2f}, {0.38f, -0.52f}, {0.62f, -0.1f}, {-0.38f, 0.62f}}, true);
+        p.line(-0.12f, -0.16f, 0.12f, 0.26f);
+        p.line(-0.5f, 0.41f, 0.5f, -0.31f);
+        break;
+    }
+}
+
+} // namespace tt

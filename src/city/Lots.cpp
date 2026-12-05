@@ -1,6 +1,7 @@
 #include "city/Lots.h"
 
 #include "city/RoadNetwork.h"
+#include "city/Terrain.h"
 #include "city/HouseStyle.h"
 #include "render/Materials.h"
 #include "geometry/Clipping.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 
 namespace tt {
 
@@ -130,7 +132,13 @@ Polyline LotCollection::previewOutline(const std::vector<glm::vec2>& corners, co
 
 void LotCollection::updateLot(uint32_t id, Lot& lot, const RoadNetwork& roads) {
     lot.outline = clipOutline(computeOutline(lot.corners, roads), id, roads);
-    lot.layout = layoutLot(lot.outline, roads, id);
+    lot.layout = layoutLot(lot.outline, roads, id, layoutModeFor(lot.cityStyle));
+    if (lot.civic != CivicType::None) {
+        // Öffentliches Gebäude: ein Hauptgebäude (wächst mit der Fläche), Rest wird Hof
+        lot.layout = layoutCivic(lot.outline, lot.layout, lot.civic, lot.civicLevel, id * 2654435761u + 7u);
+        lot.upgrades.clear();
+        lot.absorbed.clear();
+    }
     // Ausbauten von Häusern, die es nach der Neuberechnung nicht mehr gibt, verwerfen
     for (auto it = lot.upgrades.begin(); it != lot.upgrades.end();) {
         it = it->first >= lot.layout.houses.size() ? lot.upgrades.erase(it) : std::next(it);
@@ -139,6 +147,13 @@ void LotCollection::updateLot(uint32_t id, Lot& lot, const RoadNetwork& roads) {
         const bool gone = it->first >= lot.layout.houses.size() || it->second >= lot.layout.houses.size();
         it = gone ? lot.absorbed.erase(it) : std::next(it);
     }
+    // Geformte Häuser: Form verwerfen, wenn das Haus nach der Neuberechnung anders liegt
+    for (auto it = lot.shapes.begin(); it != lot.shapes.end();) {
+        const bool gone = lot.civic != CivicType::None || it->first >= lot.layout.houses.size() ||
+                          !sameFrame(it->second, lot.layout.houses[it->first]);
+        it = gone ? lot.shapes.erase(it) : std::next(it);
+    }
+    computeTerraces(lot);
 }
 
 namespace {
@@ -228,8 +243,11 @@ std::vector<LotCollection::Neighbor> LotCollection::neighbors(uint32_t lotId, ui
         return result;
     }
     const Lot& lot = it->second;
+    if (validShape(lot, house)) {
+        return result; // geformte Häuser wachsen nicht mit Nachbarn zusammen
+    }
     for (size_t j = 0; j < lot.layout.houses.size(); ++j) {
-        if (j == house || lot.absorbed.count(static_cast<uint32_t>(j)) > 0) {
+        if (j == house || lot.absorbed.count(static_cast<uint32_t>(j)) > 0 || validShape(lot, j)) {
             continue;
         }
         const LotLayout::House other = applyUpgrade(lot, j);
@@ -276,9 +294,12 @@ bool LotCollection::mergeWith(uint32_t lotId, uint32_t house, uint32_t other) {
     }
     lot.absorbed[other] = house;
     lot.upgrades.erase(other);
+    lot.shapes.erase(house);
+    lot.shapes.erase(other);
     // Typ des Haupthauses bleibt, Höhe: das höhere der beiden
     const int floors = std::max(before.floors, otherHouse.floors);
     lot.upgrades[house] = {before.type, std::min(floors, stageInfo(before.type).maxFloors)};
+    m_fresh.push_back({lotId, house});
     rebuildMesh();
     return true;
 }
@@ -331,6 +352,9 @@ bool LotCollection::changeFloors(uint32_t lotId, uint32_t house, int delta) {
         return false;
     }
     m_lots[lotId].upgrades[house] = {h->type, floors};
+    if (delta > 0) {
+        m_fresh.push_back({lotId, house}); // Aufstocken: Bauanimation
+    }
     rebuildMesh();
     return true;
 }
@@ -346,6 +370,7 @@ bool LotCollection::upgradeTo(uint32_t lotId, uint32_t house, BuildingType type)
     }
     const StageInfo& stage = stageInfo(type);
     m_lots[lotId].upgrades[house] = {type, std::clamp(h->floors + 1, stage.minFloors, stage.maxFloors)};
+    m_fresh.push_back({lotId, house});
     rebuildMesh();
     return true;
 }
@@ -361,6 +386,1384 @@ void LotCollection::resetHouse(uint32_t lotId, uint32_t house) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Haus formen
+// ---------------------------------------------------------------------------
+namespace {
+// Überlappen sich zwei gedrehte Rechtecke? (Trennachsen-Test)
+bool boxesOverlap(glm::vec2 ca, glm::vec2 ax, glm::vec2 ay, glm::vec2 ha, glm::vec2 cb, glm::vec2 bx, glm::vec2 by,
+                  glm::vec2 hb) {
+    const glm::vec2 d = cb - ca;
+    for (glm::vec2 axis : {ax, ay, bx, by}) {
+        const float ra = ha.x * std::abs(glm::dot(ax, axis)) + ha.y * std::abs(glm::dot(ay, axis));
+        const float rb = hb.x * std::abs(glm::dot(bx, axis)) + hb.y * std::abs(glm::dot(by, axis));
+        if (std::abs(glm::dot(d, axis)) >= ra + rb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Grundflächen eines geformten Hauses (Welt-Mitte, halbe Größe im Rahmen des Hauses):
+// Flügel und Blöcke (Blöcke als umschließendes Rechteck)
+std::vector<std::pair<glm::vec2, glm::vec2>> shapeFootprints(const HouseShape& s) {
+    std::vector<std::pair<glm::vec2, glm::vec2>> out;
+    for (const WingBox& w : shapeWings(s)) {
+        out.emplace_back(shapeWorld(s, w.center()), w.half());
+    }
+    for (const HouseShape::FreeBlock& b : s.blocks) {
+        if (b.poly.empty()) {
+            continue;
+        }
+        glm::vec2 lo = b.poly[0];
+        glm::vec2 hi = b.poly[0];
+        for (glm::vec2 p : b.poly) {
+            lo = glm::min(lo, p);
+            hi = glm::max(hi, p);
+        }
+        out.emplace_back(shapeWorld(s, (lo + hi) * 0.5f), (hi - lo) * 0.5f);
+    }
+    return out;
+}
+
+std::vector<std::pair<glm::vec2, glm::vec2>> houseFootprints(const HouseShape* shape, const LotLayout::House& house) {
+    if (shape != nullptr) {
+        return shapeFootprints(*shape);
+    }
+    return {{house.center, house.halfSize}};
+}
+
+Polyline boxPolygon(glm::vec2 c, glm::vec2 ax, glm::vec2 ay, glm::vec2 h) {
+    return {c - ax * h.x - ay * h.y, c + ax * h.x - ay * h.y, c + ax * h.x + ay * h.y, c - ax * h.x + ay * h.y};
+}
+
+Polyline boxLocal(const WingBox& w) {
+    return {w.lo, {w.hi.x, w.lo.y}, w.hi, {w.lo.x, w.hi.y}};
+}
+
+Polyline localToWorld(const HouseShape& s, const Polyline& local) {
+    Polyline out;
+    for (glm::vec2 p : local) {
+        out.push_back(shapeWorld(s, p));
+    }
+    return out;
+}
+
+// Kreuzen oder berühren sich Kanten der beiden Vielecke?
+bool edgesCross(const Polyline& a, const Polyline& b) {
+    for (size_t i = 0; i < a.size(); ++i) {
+        for (size_t j = 0; j < b.size(); ++j) {
+            if (segmentDistance(a[i], a[(i + 1) % a.size()], b[j], b[(j + 1) % b.size()]) < 1e-4f) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// inner liegt ganz in outer, ohne dessen Rand zu berühren
+bool strictlyInside(const Polyline& inner, const Polyline& outer) {
+    for (glm::vec2 p : inner) {
+        if (!pointInPolygon(outer, p)) {
+            return false;
+        }
+    }
+    return !edgesCross(inner, outer);
+}
+
+// Reicht das Stück für einen Baukörper? (Fläche, nicht zu schmal)
+bool usableBlock(const Polyline& p) {
+    const float a = std::abs(signedArea(p));
+    float perimeter = 0.0f;
+    for (size_t i = 0; i < p.size(); ++i) {
+        perimeter += glm::length(p[(i + 1) % p.size()] - p[i]);
+    }
+    return a >= 1.5f && perimeter > 0.0f && 2.0f * a / perimeter >= 0.4f;
+}
+
+// Blöcke an einem Schnitt (lokal) zuschneiden; zu kleine Reste fallen weg
+std::vector<HouseShape::FreeBlock> clipBlocks(const std::vector<HouseShape::FreeBlock>& blocks, const Polyline& cut) {
+    std::vector<HouseShape::FreeBlock> out;
+    for (const HouseShape::FreeBlock& b : blocks) {
+        if (!polygonsOverlap(b.poly, cut)) {
+            out.push_back(b);
+            continue;
+        }
+        for (const Polyline& raw : polygonDifference(b.poly, cut)) {
+            Polyline piece = removeCollinearPoints(raw, 0.01f);
+            if (piece.size() < 3) {
+                continue;
+            }
+            if (signedArea(piece) < 0.0f) {
+                std::reverse(piece.begin(), piece.end());
+            }
+            if (usableBlock(piece)) {
+                out.push_back({piece, b.level});
+            }
+        }
+    }
+    return out;
+}
+
+constexpr size_t kMaxBlocks = 12;
+} // namespace
+
+const HouseShape* LotCollection::validShape(const Lot& lot, size_t index) {
+    const auto it = lot.shapes.find(static_cast<uint32_t>(index));
+    if (it == lot.shapes.end() || lot.civic != CivicType::None || index >= lot.layout.houses.size() ||
+        lot.absorbed.count(static_cast<uint32_t>(index)) > 0) {
+        return nullptr;
+    }
+    for (const auto& [member, owner] : lot.absorbed) {
+        if (owner == index) {
+            return nullptr; // zusammengewachsen: gemeinsamer Baukörper statt eigener Form
+        }
+    }
+    return sameFrame(it->second, lot.layout.houses[index]) ? &it->second : nullptr;
+}
+
+std::vector<LotCollection::WorldBox> LotCollection::houseBoxes(const Lot& lot, size_t index) {
+    std::vector<WorldBox> out;
+    for (size_t j = 0; j < lot.layout.houses.size(); ++j) {
+        if (j == index || lot.absorbed.count(static_cast<uint32_t>(j)) > 0) {
+            continue;
+        }
+        if (const HouseShape* s = validShape(lot, j)) {
+            for (const auto& [c, h] : shapeFootprints(*s)) {
+                out.push_back({c, s->axisX, s->axisY, h});
+            }
+            continue;
+        }
+        const LotLayout::House h = applyUpgrade(lot, j);
+        out.push_back({h.center, h.axisX, h.axisY, h.halfSize});
+    }
+    return out;
+}
+
+bool LotCollection::canReshape(uint32_t lotId, uint32_t house) const {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || it->second.civic != CivicType::None) {
+        return false;
+    }
+    const std::optional<LotLayout::House> h = houseAt(lotId, house);
+    return h && h->type != BuildingType::Tower && h->type != BuildingType::Skyscraper && mergedCount(lotId, house) == 1;
+}
+
+const HouseShape* LotCollection::shapeOf(uint32_t lotId, uint32_t house) const {
+    const auto it = m_lots.find(lotId);
+    return it == m_lots.end() ? nullptr : validShape(it->second, house);
+}
+
+std::optional<HouseShape> LotCollection::currentShape(uint32_t lotId, uint32_t house) const {
+    if (const HouseShape* s = shapeOf(lotId, house)) {
+        return *s;
+    }
+    const std::optional<LotLayout::House> h = houseAt(lotId, house);
+    if (!h) {
+        return std::nullopt;
+    }
+    return initialShape(*h);
+}
+
+ShapeEdit LotCollection::previewShape(uint32_t lotId, uint32_t house, glm::vec2 a, glm::vec2 b, bool cut) const {
+    if (!canReshape(lotId, house)) {
+        ShapeEdit none;
+        none.problem = "Dieses Haus lässt sich nicht formen";
+        return none;
+    }
+    const HouseShape shape = *currentShape(lotId, house);
+    return gridEdit(lotId, house, shape, shapeLocal(shape, a), shapeLocal(shape, b), cut, std::nullopt);
+}
+
+ShapeEdit LotCollection::gridEdit(uint32_t lotId, uint32_t house, const HouseShape& shape, glm::vec2 aLocal,
+                                  glm::vec2 bLocal, bool cut, std::optional<int> forceLevel) const {
+    const Lot& lot = m_lots.at(lotId);
+    const std::vector<WorldBox> others = houseBoxes(lot, house);
+    // Darf auf dieser Zelle gebaut werden? Auf dem Grundstück, nicht in anderen Häusern oder Garten-Anbauten
+    auto allowed = [&](glm::vec2 lo, glm::vec2 hi) {
+        const glm::vec2 c = shapeWorld(shape, (lo + hi) * 0.5f);
+        const glm::vec2 half = (hi - lo) * 0.5f;
+        for (float sx : {-1.0f, 1.0f}) {
+            for (float sy : {-1.0f, 1.0f}) {
+                const glm::vec2 p = c + shape.axisX * (sx * (half.x - 0.08f)) + shape.axisY * (sy * (half.y - 0.08f));
+                if (!pointInPolygon(lot.outline, p)) {
+                    return false;
+                }
+            }
+        }
+        const glm::vec2 shrunk = half - 0.1f;
+        for (const WorldBox& o : others) {
+            if (boxesOverlap(c, shape.axisX, shape.axisY, shrunk, o.center, o.axisX, o.axisY, o.halfSize)) {
+                return false;
+            }
+        }
+        for (const auto& [slot, addon] : lot.addons) {
+            if (slot < lot.layout.gardenSlots.size()) {
+                const LotLayout::GardenSlot& g = lot.layout.gardenSlots[slot];
+                if (boxesOverlap(c, shape.axisX, shape.axisY, shrunk, g.center, g.axisX, g.axisY, g.halfSize)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    return editShape(shape, aLocal, bLocal, cut, allowed, forceLevel);
+}
+
+ShapeEdit LotCollection::applyShape(uint32_t lotId, uint32_t house, glm::vec2 a, glm::vec2 b, bool cut) {
+    ShapeEdit result = previewShape(lotId, house, a, b, cut);
+    if (result.ok) {
+        m_lots[lotId].shapes[house] = result.shape;
+        rebuildMesh();
+    }
+    return result;
+}
+
+int LotCollection::floorsOfWing(uint32_t lotId, uint32_t house, size_t wing) const {
+    const std::optional<LotLayout::House> h = houseAt(lotId, house);
+    if (!h) {
+        return 0;
+    }
+    const HouseShape* s = shapeOf(lotId, house);
+    if (s == nullptr || wing >= pieceCount(*s)) {
+        return h->floors;
+    }
+    return wingFloors(*s, wing, h->floors, std::max(stageInfo(h->type).maxFloors, h->floors));
+}
+
+bool LotCollection::changeWingFloors(uint32_t lotId, uint32_t house, size_t wing, int delta) {
+    const HouseShape* s = shapeOf(lotId, house);
+    const std::optional<LotLayout::House> h = houseAt(lotId, house);
+    if (s == nullptr || !h || wing >= pieceCount(*s) || delta == 0 || !canReshape(lotId, house)) {
+        return false;
+    }
+    const int maxF = std::max(stageInfo(h->type).maxFloors, h->floors);
+    const int next = wingFloors(*s, wing, h->floors, maxF) + delta;
+    if (next < 1 || next > maxF) {
+        return false;
+    }
+    HouseShape& shape = m_lots[lotId].shapes[house];
+    if (wing < shape.wings.size()) {
+        shape.levels.resize(shape.wings.size(), 0);
+        shape.levels[wing] = next - h->floors; // relativ: wächst beim Aufstocken des Hauses mit
+    } else {
+        shape.blocks[wing - shape.wings.size()].level = next - h->floors;
+    }
+    rebuildMesh();
+    return true;
+}
+
+int LotCollection::maxWingFloors(uint32_t lotId, uint32_t house) const {
+    const std::optional<LotLayout::House> h = houseAt(lotId, house);
+    return h ? std::max(stageInfo(h->type).maxFloors, h->floors) : 1;
+}
+
+// ---------------------------------------------------------------------------
+// Block: vier frei verschiebbare Ecken, anbauen oder wegschneiden
+// ---------------------------------------------------------------------------
+ShapeEdit LotCollection::previewBlock(uint32_t lotId, uint32_t house, const std::array<glm::vec2, 4>& corners, int floors,
+                                      bool cut) const {
+    ShapeEdit result;
+    if (!canReshape(lotId, house)) {
+        result.problem = "Dieses Haus lässt sich nicht formen";
+        return result;
+    }
+    const Lot& lot = m_lots.at(lotId);
+    const LotLayout::House h = *houseAt(lotId, house);
+    const HouseShape shape = *currentShape(lotId, house);
+
+    // --- Form des Blocks (lokale Meter, gegen den Uhrzeigersinn) ---
+    Polyline q;
+    for (glm::vec2 c : corners) {
+        q.push_back(shapeLocal(shape, c));
+    }
+    if (!isSimplePolygon(q)) {
+        result.problem = "Die Seiten des Blocks überkreuzen sich";
+        return result;
+    }
+    if (signedArea(q) < 0.0f) {
+        std::reverse(q.begin(), q.end());
+    }
+    for (size_t i = 0; i < q.size(); ++i) {
+        if (glm::length(q[(i + 1) % q.size()] - q[i]) < 1.0f) {
+            result.problem = "Eine Seite ist zu kurz (mindestens 1 m)";
+            return result;
+        }
+    }
+    if (signedArea(q) < 3.0f) {
+        result.problem = "Der Block ist zu klein";
+        return result;
+    }
+    const int maxF = std::max(stageInfo(h.type).maxFloors, h.floors);
+    const int level = std::clamp(floors, 1, maxF) - h.floors;
+
+    // --- Achsparallel zum Haus: über das Raster, dann werden es richtige Flügel (Giebel, Erker ...) ---
+    glm::vec2 lo = q[0];
+    glm::vec2 hi = q[0];
+    for (glm::vec2 p : q) {
+        lo = glm::min(lo, p);
+        hi = glm::max(hi, p);
+    }
+    bool aligned = std::abs(signedArea(q) - (hi.x - lo.x) * (hi.y - lo.y)) < 0.1f;
+    for (glm::vec2 p : q) {
+        const bool onX = std::abs(p.x - lo.x) < 0.05f || std::abs(p.x - hi.x) < 0.05f;
+        const bool onY = std::abs(p.y - lo.y) < 0.05f || std::abs(p.y - hi.y) < 0.05f;
+        aligned = aligned && onX && onY;
+    }
+    if (aligned) {
+        ShapeEdit grid = gridEdit(lotId, house, shape, lo, hi, cut, cut ? std::nullopt : std::optional<int>(level));
+        if (grid.ok) {
+            const Polyline rect = insetPolygon(boxLocal(cellBox(shape, grid.box)), -0.003f);
+            if (!cut) {
+                // Was vorher schräg weggeschnitten war, ist im Kasten wieder Haus
+                std::vector<std::vector<glm::vec2>> cuts;
+                for (const std::vector<glm::vec2>& c : grid.shape.cuts) {
+                    if (!polygonsOverlap(c, rect)) {
+                        cuts.push_back(c);
+                        continue;
+                    }
+                    for (const Polyline& piece : polygonDifference(c, rect)) {
+                        if (std::abs(signedArea(piece)) > 0.05f) {
+                            cuts.push_back(piece);
+                        }
+                    }
+                }
+                grid.shape.cuts = std::move(cuts);
+            } else {
+                grid.shape.blocks = clipBlocks(grid.shape.blocks, rect);
+            }
+            const std::string problem = checkPieces(grid.shape);
+            if (problem.empty()) {
+                return grid;
+            }
+        }
+        // sonst wie ein schiefer Block (z. B. schmaler als ein Flügel)
+    }
+
+    // --- Schiefer Block: eigener Baukörper bzw. schräger Schnitt ---
+    HouseShape next = shape;
+    if (!cut) {
+        // Steht hier schon (mindestens so hohes) Haus?
+        Polyline probe = insetPolygon(q, 0.1f);
+        glm::vec2 mid(0.0f);
+        for (glm::vec2 p : q) {
+            mid += p * 0.25f;
+        }
+        probe.push_back(mid);
+        bool covered = true;
+        for (glm::vec2 p : probe) {
+            bool in = false;
+            for (size_t k = 0; k < pieceCount(shape) && !in; ++k) {
+                if (wingLevel(shape, k) < level) {
+                    continue;
+                }
+                for (const std::vector<glm::vec2>& poly : piecePolygons(shape, k)) {
+                    in = in || pointInPolygon(poly, p);
+                }
+            }
+            covered = covered && in;
+        }
+        if (covered) {
+            result.problem = "Hier steht schon Haus";
+            return result;
+        }
+        // Platz: auf dem Grundstück, nicht in anderen Häusern oder Garten-Anbauten
+        const Polyline inner = localToWorld(shape, insetPolygon(q, 0.08f));
+        bool onLot = !edgesCross(inner, lot.outline);
+        for (glm::vec2 p : inner) {
+            onLot = onLot && pointInPolygon(lot.outline, p);
+        }
+        if (!onLot) {
+            result.problem = "Kein Platz: der Block ragt über das Grundstück";
+            return result;
+        }
+        const Polyline shrunk = localToWorld(shape, insetPolygon(q, 0.1f));
+        for (const WorldBox& o : houseBoxes(lot, house)) {
+            if (polygonsOverlap(shrunk, boxPolygon(o.center, o.axisX, o.axisY, o.halfSize))) {
+                result.problem = "Kein Platz: ein Nachbarhaus ist im Weg";
+                return result;
+            }
+        }
+        for (const auto& [slot, addon] : lot.addons) {
+            if (slot < lot.layout.gardenSlots.size()) {
+                const LotLayout::GardenSlot& g = lot.layout.gardenSlots[slot];
+                if (polygonsOverlap(shrunk, boxPolygon(g.center, g.axisX, g.axisY, g.halfSize))) {
+                    result.problem = "Kein Platz: ein Anbau im Garten ist im Weg";
+                    return result;
+                }
+            }
+        }
+        if (next.blocks.size() >= kMaxBlocks) {
+            result.problem = "Zu viele Blöcke (höchstens 12)";
+            return result;
+        }
+        next.blocks.push_back({q, level});
+    } else {
+        // Ein Hauch größer, damit Schnittkanten nicht genau auf Hauskanten liegen
+        const Polyline c = insetPolygon(q, -0.003f);
+        bool hits = false;
+        bool cutsWings = false;
+        for (size_t k = 0; k < pieceCount(shape); ++k) {
+            for (const std::vector<glm::vec2>& poly : piecePolygons(shape, k)) {
+                if (strictlyInside(c, poly)) {
+                    result.problem = "Mitten im Haus geht kein Loch – der Block muss über den Rand reichen";
+                    return result;
+                }
+                if (polygonsOverlap(c, poly)) {
+                    hits = true;
+                    cutsWings = cutsWings || k < shape.wings.size();
+                }
+            }
+        }
+        if (!hits) {
+            result.problem = "Der Block muss das Haus treffen";
+            return result;
+        }
+        if (cutsWings) {
+            if (next.cuts.size() >= kMaxBlocks) {
+                result.problem = "Zu viele Schnitte (höchstens 12)";
+                return result;
+            }
+            next.cuts.push_back(c);
+        }
+        next.blocks = clipBlocks(next.blocks, c);
+    }
+    const std::string problem = checkPieces(next);
+    if (!problem.empty()) {
+        result.problem = problem;
+        return result;
+    }
+    result.ok = true;
+    result.shape = std::move(next);
+    return result;
+}
+
+ShapeEdit LotCollection::applyBlock(uint32_t lotId, uint32_t house, const std::array<glm::vec2, 4>& corners, int floors,
+                                    bool cut) {
+    ShapeEdit result = previewBlock(lotId, house, corners, floors, cut);
+    if (result.ok) {
+        m_lots[lotId].shapes[house] = result.shape;
+        rebuildMesh();
+    }
+    return result;
+}
+
+std::optional<LotCollection::BlockMassing> LotCollection::blockMassing(uint32_t lotId, uint32_t house,
+                                                                       const std::array<glm::vec2, 4>& corners,
+                                                                       int floors) const {
+    const auto it = m_lots.find(lotId);
+    const std::optional<LotLayout::House> h = houseAt(lotId, house);
+    const std::optional<HouseShape> shape = currentShape(lotId, house);
+    if (it == m_lots.end() || !h || !shape) {
+        return std::nullopt;
+    }
+    HouseSpec base;
+    const HouseStyle* style = nullptr;
+    int palette = 0;
+    if (!baseSpecFor(lotId, it->second, house, base, style, palette)) {
+        return std::nullopt;
+    }
+    std::vector<glm::vec2> poly;
+    for (glm::vec2 c : corners) {
+        poly.push_back(shapeLocal(*shape, c));
+    }
+    if (signedArea(poly) < 0.0f) {
+        std::reverse(poly.begin(), poly.end());
+    }
+    const int extra = base.floors - h->floors; // manche Städte bauen höher
+    const FreeSpec fs = freeSpecFor(*shape, poly, std::max(1, floors + extra), base, false);
+    const FreeMassing m = planFree(*style, fs);
+    BlockMassing out;
+    out.baseY = base.baseY;
+    out.wallTop = base.baseY + m.wallTop;
+    if (!m.flat) {
+        out.roof = m.roof;
+    }
+    return out;
+}
+
+namespace {
+
+// Dach des Spielers für einen Teil (-1 = ungeformtes Haus)
+RoofSettings roofOf(const HouseSpec& spec, int piece) {
+    return spec.edits != nullptr ? spec.edits->roofFor(piece) : RoofSettings{};
+}
+
+// Dachform, First und Deckung des Spielers in die Angaben übernehmen
+void applyRoof(HouseSpec& s, const RoofSettings& r) {
+    if (r.kind == kRoofStepped) {
+        s.roofOverride = -1;
+        s.forceStepped = true;
+        s.ridge = 1; // Treppengiebel zur Straße
+    } else if (r.kind >= 0) {
+        s.roofOverride = r.kind;
+        s.forceStepped = false;
+    }
+    if (r.ridge >= 0 && r.kind != kRoofStepped) {
+        s.ridge = r.ridge;
+    }
+    s.roofMaterial = r.material;
+}
+
+// Stil mit Neigung/Überstand des Spielers (Kopie nur, wenn nötig; store hält sie am Leben)
+const HouseStyle* roofStyle(const HouseStyle& base, const RoofSettings& r, std::deque<HouseStyle>& store) {
+    if (r.pitchDeg <= 0.0f && r.overhang < 0.0f) {
+        return &base;
+    }
+    store.push_back(base);
+    if (r.pitchDeg > 0.0f) {
+        store.back().roofPitchDeg = std::clamp(r.pitchDeg, 10.0f, 65.0f);
+    }
+    if (r.overhang >= 0.0f) {
+        store.back().roofOverhang = std::clamp(r.overhang, 0.05f, 1.5f);
+    }
+    return &store.back();
+}
+
+} // namespace
+
+bool LotCollection::baseSpecFor(uint32_t id, const Lot& lot, size_t houseIndex, HouseSpec& spec, const HouseStyle*& style,
+                                int& palette) const {
+    if (m_kit == nullptr || m_kit->pieces().empty() || lot.civic != CivicType::None ||
+        houseIndex >= lot.layout.houses.size() || lot.absorbed.count(static_cast<uint32_t>(houseIndex)) > 0) {
+        return false;
+    }
+    const LotLayout::House house = applyUpgrade(lot, houseIndex);
+    const HouseShape* shape = (house.type == BuildingType::Tower || house.type == BuildingType::Skyscraper)
+                                  ? nullptr
+                                  : validShape(lot, houseIndex);
+    // Haus steht eben auf der höchsten Stufe unter sich (wie in rebuildMesh)
+    float baseY = plateHeight(lot, house.center);
+    for (const auto& [pc, ph] : houseFootprints(shape, house)) {
+        for (float sx : {-1.0f, 1.0f}) {
+            for (float sy : {-1.0f, 1.0f}) {
+                baseY = std::max(baseY, plateHeight(lot, pc + house.axisX * (sx * ph.x) + house.axisY * (sy * ph.y)));
+            }
+        }
+    }
+    // Stil und Farbvariante je nach Gebäudetyp
+    const TypeLook& look = lookFor(house.type, lot.cityStyle);
+    const uint32_t colorSeed = look.colorPerUnit ? house.seed * 2654435761u : id * 2246822519u + 17u;
+    palette = pickPalette(look.families, colorSeed >> 4);
+    spec = HouseSpec{};
+    spec.center = house.center;
+    spec.axisX = house.axisX;
+    spec.axisY = house.axisY;
+    spec.halfSize = house.halfSize;
+    spec.floors = std::max(1, house.floors + look.extraFloors); // manche Städte bauen höher
+    spec.baseY = baseY;
+    spec.seed = house.seed;
+    spec.attached = house.attached;
+    spec.attic = house.attic;
+    spec.shopFacade = house.shop == LotLayout::Side::None ? -1 : static_cast<int>(house.shop);
+    // Tür nur, wenn die Vorderseite frei ist und das Haus vorne an der Straße/am Weg liegt
+    spec.door = !house.attached[0];
+    style = findStyle(look.style);
+    return style != nullptr;
+}
+
+FreeSpec LotCollection::freeSpecFor(const HouseShape& shape, const std::vector<glm::vec2>& localPoly, int floors,
+                                    const HouseSpec& base, bool door) {
+    FreeSpec f;
+    for (glm::vec2 p : localPoly) {
+        f.outline.push_back(shapeWorld(shape, p));
+    }
+    f.floors = std::max(1, floors);
+    f.baseY = base.baseY;
+    f.recipe = base; // Rezept (Fachwerk, Fenster, Dachneigung ...) wie beim ursprünglichen Haus
+    f.recipe.recipeHalf = base.halfSize;
+    f.recipe.recipeAttached = base.attached;
+    f.recipe.recipeFloors = base.floors;
+    f.recipe.tallGround = base.shopFacade >= 0; // gleiche Erdgeschosshöhe wie die anderen Teile
+    f.recipe.shopFacade = -1;
+    f.recipe.attic = false;
+    f.street = -base.axisY;
+    f.door = door && base.door;
+    f.shop = false;
+    return f;
+}
+
+void LotCollection::resetShape(uint32_t lotId, uint32_t house) {
+    const auto it = m_lots.find(lotId);
+    if (it != m_lots.end() && it->second.shapes.erase(house) > 0) {
+        rebuildMesh();
+    }
+}
+
+void LotCollection::buildShaped(uint32_t id, const Lot& lot, size_t houseIndex, const LotLayout::House& house,
+                                const HouseShape& shape, const HouseSpec& base, const HouseStyle& style, int palette) {
+    (void)lot;
+    const std::vector<WingBox> wings = shapeWings(shape);
+    const size_t n = wings.size();
+    constexpr float eps = 0.02f;
+    // Schräg angeschnittene Flügel werden als freie Baukörper gebaut (unten), nicht als Rechteck
+    std::vector<bool> cutWing(n, false);
+    for (size_t k = 0; k < n; ++k) {
+        cutWing[k] = wingIsCut(shape, k);
+    }
+
+    // Stöße zwischen Flügeln: je Flügel und Seite (vorne, hinten, links, rechts) der Nachbarflügel
+    // und der gemeinsame Abschnitt (lokal entlang der Seite)
+    struct Touch {
+        size_t other;
+        glm::vec2 span;
+    };
+    std::vector<std::array<std::vector<Touch>, 4>> touches(n);
+    for (size_t a = 0; a < n; ++a) {
+        for (size_t b = 0; b < n; ++b) {
+            if (a == b || cutWing[a] || cutWing[b]) {
+                continue;
+            }
+            const WingBox& A = wings[a];
+            const WingBox& B = wings[b];
+            const glm::vec2 ox(std::max(A.lo.x, B.lo.x), std::min(A.hi.x, B.hi.x));
+            const glm::vec2 oy(std::max(A.lo.y, B.lo.y), std::min(A.hi.y, B.hi.y));
+            if (ox.y - ox.x > 0.05f && std::abs(A.lo.y - B.hi.y) < eps) touches[a][0].push_back({b, ox});
+            if (ox.y - ox.x > 0.05f && std::abs(A.hi.y - B.lo.y) < eps) touches[a][1].push_back({b, ox});
+            if (oy.y - oy.x > 0.05f && std::abs(A.lo.x - B.hi.x) < eps) touches[a][2].push_back({b, oy});
+            if (oy.y - oy.x > 0.05f && std::abs(A.hi.x - B.lo.x) < eps) touches[a][3].push_back({b, oy});
+        }
+    }
+
+    // Haustür am vordersten Flügel (gleich weit vorne: am breitesten)
+    size_t doorWing = 0;
+    for (size_t k = 1; k < n; ++k) {
+        const float dy = wings[k].lo.y - wings[doorWing].lo.y;
+        if (dy < -eps || (std::abs(dy) <= eps && wings[k].hi.x - wings[k].lo.x > wings[doorWing].hi.x - wings[doorWing].lo.x)) {
+            doorWing = k;
+        }
+    }
+
+    // Geschosse je Flügel: eigene Höhe relativ zum Haus, höchstens bis zur Grenze der Stufe
+    const int maxFloors = std::max(stageInfo(house.type).maxFloors, house.floors);
+    const int extraFloors = base.floors - house.floors; // manche Städte bauen höher
+    std::vector<int> wingF(n);
+    for (size_t k = 0; k < n; ++k) {
+        wingF[k] = std::max(1, wingFloors(shape, k, house.floors, maxFloors) + extraFloors);
+    }
+    // Ein Nachbarflügel, der gleich hoch oder höher ist, ist für diesen Flügel eine Wand.
+    // Ein niedrigerer verdeckt die Fassade nur bis zu seinem Dach (darüber Fenster).
+    auto blocks = [&](size_t k, size_t other) { return wingF[other] >= wingF[k]; };
+
+    std::vector<HouseSpec> specs(n);
+    std::vector<std::array<bool, 4>> full(n);
+    std::deque<HouseStyle> styleStore;              // Stile mit Dachneigung/-überstand des Spielers
+    std::vector<const HouseStyle*> wingStyle(n, &style);
+    const float edge[4] = {-shape.halfSize.y, shape.halfSize.y, -shape.halfSize.x, shape.halfSize.x};
+    for (size_t k = 0; k < n; ++k) {
+        const WingBox& w = wings[k];
+        const glm::vec2 c = w.center();
+        HouseSpec s = base;
+        s.center = shapeWorld(shape, c);
+        s.halfSize = w.half();
+        s.attic = false;
+        s.extras = k == 0;
+        s.door = base.door && k == doorWing;
+        s.tallGround = base.shopFacade >= 0; // alle Flügel gleich hoch
+        s.shopFacade = -1;
+        s.recipeHalf = base.halfSize; // alle Flügel im Stil des ursprünglichen Hauses
+        s.recipeAttached = base.attached;
+        s.recipeFloors = base.floors;
+        s.floors = wingF[k];
+        const float side[4] = {w.lo.y, w.hi.y, w.lo.x, w.hi.x};
+        for (int fi = 0; fi < 4; ++fi) {
+            const auto f = static_cast<size_t>(fi);
+            // Nachbarhaus und Laden gelten nur an Seiten, die auf der ursprünglichen Hauskante liegen
+            const bool onEdge = std::abs(side[fi] - edge[fi]) < 0.05f;
+            s.attached[f] = base.attached[f] && onEdge;
+            if (base.shopFacade == fi && onEdge) {
+                s.shopFacade = fi;
+            }
+            float sum = 0.0f;
+            const float offset = fi < 2 ? c.x : c.y;
+            for (const Touch& t : touches[k][f]) {
+                if (!blocks(k, t.other)) {
+                    continue; // niedrigerer Flügel: weiter unten (coveredBelow)
+                }
+                s.covered[f].push_back(t.span - offset);
+                sum += t.span.y - t.span.x;
+            }
+            const float length = fi < 2 ? 2.0f * s.halfSize.x : 2.0f * s.halfSize.y;
+            full[k][f] = sum >= length - 0.05f;
+            if (full[k][f]) {
+                s.attached[f] = true; // ganz zugebaut: geschlossene Wand
+            }
+        }
+        // First zum ganz angeschlossenen Nachbarflügel hin (Seitenflügel laufen auf das Haupthaus zu)
+        const bool fullX = full[k][2] || full[k][3];
+        const bool fullZ = full[k][0] || full[k][1];
+        s.ridge = (fullX && !fullZ) ? 0 : ((fullZ && !fullX) ? 1 : -1);
+        // Schmale Flügel (unter 3,5 m): Flachdach statt eines winzigen Satteldachs
+        if (std::min(s.halfSize.x, s.halfSize.y) < 1.75f) {
+            s.roofOverride = static_cast<int>(RoofKind::Flat);
+        }
+        // Dach des Spielers (ganzes Haus, darüber dieser Flügel)
+        const RoofSettings rr = roofOf(base, static_cast<int>(k));
+        applyRoof(s, rr);
+        wingStyle[k] = roofStyle(style, rr, styleStore);
+        specs[k] = s;
+    }
+
+    // Dachanschlüsse: läuft der First eines Flügels auf einen quer liegenden Nachbarflügel zu,
+    // geht sein Dach in dessen Dach hinein (Kehle). Ist der Flügel breiter (höherer First), quert er ihn ganz.
+    std::vector<RoofPlan> plans(n);
+    for (size_t k = 0; k < n; ++k) {
+        plans[k] = planRoof(*wingStyle[k], specs[k]);
+    }
+    for (size_t k = 0; k < n; ++k) {
+        if (plans[k].kind == RoofKind::Flat) {
+            continue;
+        }
+        const int ends[2] = {plans[k].alongX ? 2 : 0, plans[k].alongX ? 3 : 1};
+        for (int fi : ends) {
+            const auto f = static_cast<size_t>(fi);
+            if (touches[k][f].size() != 1 || !full[k][f]) {
+                continue; // Ende frei oder an mehreren Flügeln: normaler Giebel
+            }
+            const size_t other = touches[k][f][0].other;
+            if (plans[other].kind == RoofKind::Flat || plans[other].alongX == plans[k].alongX) {
+                continue;
+            }
+            const WingBox& N = wings[other];
+            const float depth = fi < 2 ? N.hi.y - N.lo.y : N.hi.x - N.lo.x;
+            if (wingF[other] > wingF[k]) {
+                // Nachbar ist höher: nur wenn unser Dach über seine Traufe reicht, läuft es in seine Dachfläche
+                // (Kehle bis zu seinem First, nie hindurch); sonst endet es mit Giebel an seiner Wand
+                if (plans[k].ridgeY > plans[other].wallTop && plans[k].ridgeY < plans[other].ridgeY - 0.1f) {
+                    specs[k].roofReach[f] = depth * 0.5f;
+                    specs[k].roofCross[f] = false;
+                }
+                continue;
+            }
+            if (plans[k].halfAcross <= plans[other].halfAcross + 0.05f) {
+                specs[k].roofReach[f] = depth * 0.5f; // bis zum First des Nachbarn
+                specs[k].roofCross[f] = false;
+                continue;
+            }
+            // Breiter als der Nachbar tief ist: ganz hindurch, dahinter wieder Giebel. Nur, wenn dort frei ist.
+            const int farSide = fi; // gegenüberliegende Seite des Nachbarn liegt in derselben Richtung
+            bool farFree = true;
+            const glm::vec2 mySpan = fi < 2 ? glm::vec2(wings[k].lo.x, wings[k].hi.x) : glm::vec2(wings[k].lo.y, wings[k].hi.y);
+            for (const Touch& t : touches[other][static_cast<size_t>(farSide)]) {
+                if (t.span.y > mySpan.x + 0.05f && t.span.x < mySpan.y - 0.05f) {
+                    farFree = false;
+                }
+            }
+            if (farFree) {
+                specs[k].roofReach[f] = depth;
+                specs[k].roofCross[f] = true;
+            }
+        }
+    }
+
+    // Niedrigere Nachbarflügel: ihr Dach-Umriss auf unserer Wand (in Stücken von höchstens 0,5 m).
+    // Darunter keine Fenster, darüber eine normale Fassade.
+    for (size_t k = 0; k < n; ++k) {
+        const glm::vec2 c = wings[k].center();
+        for (int fi = 0; fi < 4; ++fi) {
+            const auto f = static_cast<size_t>(fi);
+            const float offset = fi < 2 ? c.x : c.y;
+            for (const Touch& t : touches[k][f]) {
+                const size_t o = t.other;
+                if (blocks(k, o)) {
+                    continue;
+                }
+                const RoofPlan& p = plans[o];
+                const HouseStyle& os = *wingStyle[o];
+                const float pad = 0.3f; // Dachstärke über der Fläche
+                // First des Nachbarn quer zu unserer Wand? Dann zeigt er uns sein Giebelprofil, sonst die Traufe.
+                const bool ridgeTowardUs = fi < 2 ? !p.alongX : p.alongX;
+                const float ridgePos = fi < 2 ? wings[o].center().x : wings[o].center().y;
+                auto topOver = [&](float a, float b) {
+                    if (p.kind == RoofKind::Flat || !ridgeTowardUs) {
+                        return roofHeightAcross(os, p, p.kind == RoofKind::Flat ? 0.0f : p.halfAcross) + pad;
+                    }
+                    const float nearest = (ridgePos >= a && ridgePos <= b) ? 0.0f
+                                                                          : std::min(std::abs(a - ridgePos), std::abs(b - ridgePos));
+                    return roofHeightAcross(os, p, nearest) + pad;
+                };
+                const int pieces = std::max(1, static_cast<int>(std::ceil((t.span.y - t.span.x) / 0.5f)));
+                const float step = (t.span.y - t.span.x) / static_cast<float>(pieces);
+                for (int i = 0; i < pieces; ++i) {
+                    const float a = t.span.x + step * static_cast<float>(i);
+                    const float b = a + step;
+                    specs[k].coveredBelow[f].push_back({a - offset, b - offset, topOver(a, b)});
+                }
+                // Dachüberstand des Nachbarn reicht etwas über seine Seitenwände hinaus
+                const float eave = p.wallTop + pad;
+                specs[k].coveredBelow[f].push_back({t.span.x - offset - os.roofOverhang, t.span.x - offset, eave});
+                specs[k].coveredBelow[f].push_back({t.span.y - offset, t.span.y - offset + os.roofOverhang, eave});
+            }
+        }
+    }
+
+    // --- Freie Teile: schräg angeschnittene Flügel und Blöcke (Walmdach, schräge Wände) ---
+    struct FreePart {
+        FreeSpec spec;
+        int piece;
+        const HouseStyle* style = nullptr;
+    };
+    std::vector<FreePart> freeParts;
+    // Dach des Spielers an einem freien Teil: Form (Flach/Walm), Deckung, Neigung/Überstand
+    auto roofPart = [&](FreePart& p) {
+        const RoofSettings rr = roofOf(base, p.piece);
+        p.spec.roofKind = rr.kind == kRoofStepped ? static_cast<int>(RoofKind::GableFront) : rr.kind;
+        p.spec.recipe.roofMaterial = rr.material;
+        p.style = roofStyle(style, rr, styleStore);
+    };
+    for (size_t k = 0; k < n; ++k) {
+        if (!cutWing[k]) {
+            continue;
+        }
+        const std::vector<std::vector<glm::vec2>> polys = piecePolygons(shape, k);
+        size_t biggest = 0; // die Tür kommt an das größte Stück
+        for (size_t i = 1; i < polys.size(); ++i) {
+            if (std::abs(signedArea(polys[i])) > std::abs(signedArea(polys[biggest]))) {
+                biggest = i;
+            }
+        }
+        for (size_t i = 0; i < polys.size(); ++i) {
+            freeParts.push_back({freeSpecFor(shape, polys[i], wingF[k], base, k == doorWing && i == biggest),
+                                 static_cast<int>(k)});
+        }
+    }
+    for (size_t b = 0; b < shape.blocks.size(); ++b) {
+        const int f = std::max(1, wingFloors(shape, n + b, house.floors, maxFloors) + extraFloors);
+        freeParts.push_back({freeSpecFor(shape, shape.blocks[b].poly, f, base, false), static_cast<int>(n + b)});
+    }
+    for (FreePart& p : freeParts) {
+        roofPart(p);
+    }
+    if (!freeParts.empty()) {
+        // Wo ein anderer Teil steht, keine Fenster, Türen, Efeu ... (bis zu seiner Dachfläche)
+        std::vector<Occluder> freeOcc;
+        for (const FreePart& p : freeParts) {
+            freeOcc.push_back(freeOccluder(*p.style, p.spec));
+        }
+        std::vector<Occluder> wingOcc;
+        HouseShape frame; // nur Lage und Achsen (für die Höhenfunktion)
+        frame.center = shape.center;
+        frame.axisX = shape.axisX;
+        frame.axisY = shape.axisY;
+        const float baseY = base.baseY;
+        for (size_t k = 0; k < n; ++k) {
+            if (cutWing[k]) {
+                continue;
+            }
+            const HouseStyle* stylePtr = wingStyle[k];
+            const WingBox& w = wings[k];
+            const float o = stylePtr->roofOverhang;
+            Occluder oc;
+            oc.outline = localToWorld(shape, boxLocal({w.lo - o, w.hi + o}));
+            const RoofPlan plan = plans[k];
+            const glm::vec2 wc = w.center();
+            oc.top = [frame, wc, plan, stylePtr, baseY](glm::vec2 p) {
+                if (plan.kind == RoofKind::Flat) {
+                    return baseY + plan.ridgeY;
+                }
+                const glm::vec2 l = shapeLocal(frame, p) - wc;
+                return baseY + roofHeightAcross(*stylePtr, plan, plan.alongX ? std::abs(l.y) : std::abs(l.x));
+            };
+            wingOcc.push_back(std::move(oc));
+        }
+        for (size_t i = 0; i < freeParts.size(); ++i) {
+            FreeSpec& fs = freeParts[i].spec;
+            fs.occluders = wingOcc;
+            for (size_t j = 0; j < freeParts.size(); ++j) {
+                if (j != i) {
+                    fs.occluders.push_back(freeOcc[j]);
+                }
+            }
+        }
+        for (size_t k = 0; k < n; ++k) {
+            if (!cutWing[k]) {
+                specs[k].occluders = freeOcc;
+            }
+        }
+    }
+
+    // Hitbox (gedrehter Quader im Rahmen des Hauses) aus den gebauten Ecken messen
+    auto pushHit = [&](size_t firstVertex, int piece, const std::vector<glm::vec2>& footprint) {
+        glm::vec2 lo(1e9f);
+        glm::vec2 hi(-1e9f);
+        float top = base.baseY + 1.0f;
+        auto grow = [&](glm::vec2 q) {
+            const glm::vec2 d = q - house.center;
+            const glm::vec2 l(glm::dot(d, house.axisX), glm::dot(d, house.axisY));
+            lo = glm::min(lo, l);
+            hi = glm::max(hi, l);
+        };
+        for (glm::vec2 q : footprint) {
+            grow(q);
+        }
+        for (size_t v = firstVertex; v < m_mesh.vertices.size(); ++v) {
+            const glm::vec3 p = m_mesh.vertices[v].position;
+            grow(glm::vec2(p.x, p.z));
+            top = std::max(top, p.y);
+        }
+        if (lo.x > hi.x) {
+            return;
+        }
+        HouseHit hit;
+        hit.lot = id;
+        hit.house = static_cast<uint32_t>(houseIndex);
+        hit.center = house.center + house.axisX * ((lo.x + hi.x) * 0.5f) + house.axisY * ((lo.y + hi.y) * 0.5f);
+        hit.axisX = house.axisX;
+        hit.axisY = house.axisY;
+        hit.baseY = base.baseY;
+        hit.halfSize = (hi - lo) * 0.5f;
+        hit.topY = top;
+        hit.type = house.type;
+        hit.floors = house.floors; // Geschosse des Hauses (Teile: floorsOfWing)
+        hit.palette = palette;
+        hit.piece = piece;
+        m_hits.push_back(hit);
+    };
+    for (size_t k = 0; k < n; ++k) {
+        if (cutWing[k]) {
+            continue;
+        }
+        const size_t firstVertex = m_mesh.vertices.size();
+        buildHouse(m_mesh, m_pieces, *m_kit, *wingStyle[k], palette, specs[k]);
+        pushHit(firstVertex, static_cast<int>(k), localToWorld(shape, boxLocal(wings[k])));
+    }
+    for (const FreePart& p : freeParts) {
+        const size_t firstVertex = m_mesh.vertices.size();
+        buildFreeHouse(m_mesh, m_pieces, *m_kit, *p.style, palette, p.spec);
+        pushHit(firstVertex, p.piece, p.spec.outline);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fassade: Fenster und Türen des Spielers
+// ---------------------------------------------------------------------------
+bool LotCollection::canEditFacade(uint32_t lotId, uint32_t house) const {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || it->second.civic != CivicType::None || m_kit == nullptr) {
+        return false;
+    }
+    const std::optional<LotLayout::House> h = houseAt(lotId, house);
+    return h && h->type != BuildingType::Tower && h->type != BuildingType::Skyscraper &&
+           facadeOf(lotId, house) != nullptr;
+}
+
+const FacadeReport* LotCollection::facadeOf(uint32_t lotId, uint32_t house) const {
+    const auto it = m_facadeReports.find((static_cast<uint64_t>(lotId) << 32) | house);
+    return it == m_facadeReports.end() ? nullptr : &it->second;
+}
+
+const FacadeEdits* LotCollection::facadeEdits(uint32_t lotId, uint32_t house) const {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end()) {
+        return nullptr;
+    }
+    const auto e = it->second.facades.find(house);
+    return e == it->second.facades.end() ? nullptr : &e->second;
+}
+
+bool LotCollection::windowShown(uint32_t lotId, uint32_t house, int index) const {
+    if (const FacadeReport* r = facadeOf(lotId, house)) {
+        for (const FacadeOpening& o : r->openings) {
+            if (o.edited == index) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Ganz auf der Wand halten: nicht über die Ecken, nicht unters Dach, nicht unter den Boden
+FacadeWindow LotCollection::fitOnWall(uint32_t lotId, uint32_t house, FacadeWindow w) const {
+    const FacadeReport* r = facadeOf(lotId, house);
+    if (r == nullptr) {
+        return w;
+    }
+    const glm::vec3 base = openingSizeFor(lotId, house, w.kind);
+    const glm::vec3 size(base.x * w.scale.x, base.y * w.scale.y, base.z * w.scale.y);
+    for (const FacadeWall& wall : r->walls) {
+        const glm::vec2 d = wall.b - wall.a;
+        const float len = glm::length(d);
+        if (len < 0.1f || !sameWall(wall.a, wall.normal, w.pos, w.normal)) {
+            continue;
+        }
+        const glm::vec2 dir = d / len;
+        float along = glm::dot(w.pos - wall.a, dir);
+        if (along < -0.3f || along > len + 0.3f) {
+            continue;
+        }
+        along = len < 2.0f * size.x + 0.1f ? len * 0.5f : std::clamp(along, size.x + 0.05f, len - size.x - 0.05f);
+        w.pos = wall.a + dir * along;
+        const float lo = w.kind == OpeningKind::Door ? 0.0f : 0.05f - size.y;
+        w.y = std::clamp(w.y, lo, std::max(lo, wall.top - size.z - 0.1f));
+        break;
+    }
+    return w;
+}
+
+int LotCollection::setWindow(uint32_t lotId, uint32_t house, const FacadeOpening& from, const FacadeWindow& toWanted) {
+    if (!canEditFacade(lotId, house)) {
+        return -1;
+    }
+    const FacadeWindow to = fitOnWall(lotId, house, toWanted);
+    FacadeEdits& edits = m_lots[lotId].facades[house];
+    const FacadeEdits before = edits;
+    int index = from.edited;
+    if (index >= 0 && static_cast<size_t>(index) < edits.windows.size()) {
+        edits.windows[static_cast<size_t>(index)] = to;
+    } else {
+        edits.removed.push_back(from.window); // das automatische Fenster weicht dem eigenen
+        edits.windows.push_back(to);
+        index = static_cast<int>(edits.windows.size()) - 1;
+    }
+    rebuildMesh();
+    if (!windowShown(lotId, house, index)) {
+        m_lots[lotId].facades[house] = before; // geht so nicht: alles wie vorher
+        rebuildMesh();
+        return -1;
+    }
+    return index;
+}
+
+int LotCollection::addWindow(uint32_t lotId, uint32_t house, const FacadeWindow& w) {
+    if (!canEditFacade(lotId, house)) {
+        return -1;
+    }
+    FacadeEdits& edits = m_lots[lotId].facades[house];
+    edits.windows.push_back(fitOnWall(lotId, house, w));
+    const int index = static_cast<int>(edits.windows.size()) - 1;
+    rebuildMesh();
+    if (!windowShown(lotId, house, index)) {
+        m_lots[lotId].facades[house].windows.pop_back();
+        rebuildMesh();
+        return -1;
+    }
+    return index;
+}
+
+bool LotCollection::removeWindow(uint32_t lotId, uint32_t house, const FacadeOpening& o) {
+    if (!canEditFacade(lotId, house)) {
+        return false;
+    }
+    FacadeEdits& edits = m_lots[lotId].facades[house];
+    if (o.edited >= 0 && static_cast<size_t>(o.edited) < edits.windows.size()) {
+        edits.windows.erase(edits.windows.begin() + o.edited);
+    } else {
+        edits.removed.push_back(o.window);
+    }
+    rebuildMesh();
+    return true;
+}
+
+void LotCollection::resetFacade(uint32_t lotId, uint32_t house) {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end()) {
+        return;
+    }
+    const auto e = it->second.facades.find(house);
+    if (e == it->second.facades.end() || (e->second.windows.empty() && e->second.removed.empty())) {
+        return;
+    }
+    e->second.windows.clear();
+    e->second.removed.clear();
+    if (e->second.empty()) {
+        it->second.facades.erase(e);
+    }
+    rebuildMesh();
+}
+
+bool LotCollection::addDeco(uint32_t lotId, uint32_t house, const std::vector<FacadeDeco>& items) {
+    if (items.empty() || !canEditFacade(lotId, house)) {
+        return false;
+    }
+    std::vector<FacadeDeco>& deco = m_lots[lotId].facades[house].deco;
+    deco.insert(deco.end(), items.begin(), items.end());
+    rebuildMesh();
+    return true;
+}
+
+bool LotCollection::eraseDeco(uint32_t lotId, uint32_t house, const std::vector<FacadeErase>& spots) {
+    if (spots.empty() || !canEditFacade(lotId, house)) {
+        return false;
+    }
+    FacadeEdits& edits = m_lots[lotId].facades[house];
+    for (const FacadeErase& s : spots) {
+        // eigene Deko im Umkreis weg (wie decoErased, Eiszapfen hängen unter ihrer Oberkante)
+        FacadeEdits one;
+        one.erased.push_back(s);
+        std::erase_if(edits.deco, [&](const FacadeDeco& d) {
+            return decoErased(&one, d.pos, d.normal, d.kind == DecoKind::Icicles ? d.y - 0.25f : d.y);
+        });
+        // automatische: Stelle merken (nicht doppelt, wenn eine größere schon fast dort liegt)
+        bool known = false;
+        for (const FacadeErase& e : edits.erased) {
+            known = known || (glm::dot(e.normal, s.normal) > 0.9f && glm::distance(e.pos, s.pos) < 0.3f * s.radius &&
+                              std::abs(e.y - s.y) < 0.3f * s.radius && e.radius >= s.radius * 0.95f);
+        }
+        if (!known) {
+            edits.erased.push_back(s);
+        }
+    }
+    rebuildMesh();
+    return true;
+}
+
+void LotCollection::resetDeco(uint32_t lotId, uint32_t house) {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end()) {
+        return;
+    }
+    const auto e = it->second.facades.find(house);
+    if (e == it->second.facades.end() || (e->second.deco.empty() && e->second.erased.empty())) {
+        return;
+    }
+    e->second.deco.clear();
+    e->second.erased.clear();
+    if (e->second.empty()) {
+        it->second.facades.erase(e);
+    }
+    rebuildMesh();
+}
+
+// ---------------------------------------------------------------------------
+// Dach des Spielers
+// ---------------------------------------------------------------------------
+RoofSettings LotCollection::roofSettings(uint32_t lotId, uint32_t house, int piece) const {
+    const FacadeEdits* e = facadeEdits(lotId, house);
+    if (e == nullptr) {
+        return {};
+    }
+    if (piece < 0) {
+        return e->roof;
+    }
+    const auto it = e->wingRoofs.find(piece);
+    return it == e->wingRoofs.end() ? RoofSettings{} : it->second;
+}
+
+void LotCollection::setRoofSettings(uint32_t lotId, uint32_t house, int piece, const RoofSettings& r) {
+    if (!canEditFacade(lotId, house)) {
+        return;
+    }
+    FacadeEdits& edits = m_lots[lotId].facades[house];
+    if (piece < 0) {
+        edits.roof = r;
+    } else if (r.isAuto()) {
+        edits.wingRoofs.erase(piece);
+    } else {
+        edits.wingRoofs[piece] = r;
+    }
+    if (edits.empty()) {
+        m_lots[lotId].facades.erase(house);
+    }
+    rebuildMesh();
+}
+
+namespace {
+bool roofItemShown(const FacadeReport* r, int index) {
+    if (r != nullptr) {
+        for (const RoofItemInfo& i : r->roofItems) {
+            if (i.edited == index) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
+int LotCollection::addRoofItem(uint32_t lotId, uint32_t house, const RoofItem& item) {
+    if (!canEditFacade(lotId, house)) {
+        return -1;
+    }
+    m_lots[lotId].facades[house].roofItems.push_back(item);
+    const int index = static_cast<int>(m_lots[lotId].facades[house].roofItems.size()) - 1;
+    rebuildMesh();
+    if (!roofItemShown(facadeOf(lotId, house), index)) {
+        FacadeEdits& edits = m_lots[lotId].facades[house];
+        edits.roofItems.pop_back();
+        if (edits.empty()) {
+            m_lots[lotId].facades.erase(house);
+        }
+        rebuildMesh();
+        return -1;
+    }
+    return index;
+}
+
+bool LotCollection::moveRoofItem(uint32_t lotId, uint32_t house, int index, glm::vec2 pos) {
+    if (!canEditFacade(lotId, house)) {
+        return false;
+    }
+    FacadeEdits& edits = m_lots[lotId].facades[house];
+    if (index < 0 || static_cast<size_t>(index) >= edits.roofItems.size()) {
+        return false;
+    }
+    const glm::vec2 before = edits.roofItems[static_cast<size_t>(index)].pos;
+    edits.roofItems[static_cast<size_t>(index)].pos = pos;
+    rebuildMesh();
+    if (!roofItemShown(facadeOf(lotId, house), index)) {
+        m_lots[lotId].facades[house].roofItems[static_cast<size_t>(index)].pos = before;
+        rebuildMesh();
+        return false;
+    }
+    return true;
+}
+
+bool LotCollection::removeRoofItem(uint32_t lotId, uint32_t house, const RoofItemInfo& item) {
+    if (!canEditFacade(lotId, house)) {
+        return false;
+    }
+    FacadeEdits& edits = m_lots[lotId].facades[house];
+    if (item.edited >= 0 && static_cast<size_t>(item.edited) < edits.roofItems.size()) {
+        edits.roofItems.erase(edits.roofItems.begin() + item.edited);
+    } else {
+        edits.roofRemoved.emplace_back(item.pos.x, item.pos.z);
+    }
+    if (edits.empty()) {
+        m_lots[lotId].facades.erase(house);
+    }
+    rebuildMesh();
+    return true;
+}
+
+void LotCollection::resetRoof(uint32_t lotId, uint32_t house) {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end()) {
+        return;
+    }
+    const auto e = it->second.facades.find(house);
+    if (e == it->second.facades.end() || e->second.roofEmpty()) {
+        return;
+    }
+    e->second.roof = RoofSettings{};
+    e->second.wingRoofs.clear();
+    e->second.roofItems.clear();
+    e->second.roofRemoved.clear();
+    if (e->second.empty()) {
+        it->second.facades.erase(e);
+    }
+    rebuildMesh();
+}
+
+glm::vec3 LotCollection::openingSizeFor(uint32_t lotId, uint32_t house, OpeningKind kind) const {
+    const auto it = m_lots.find(lotId);
+    HouseSpec spec;
+    const HouseStyle* style = nullptr;
+    int palette = 0;
+    if (m_kit == nullptr || it == m_lots.end() || !baseSpecFor(lotId, it->second, house, spec, style, palette) ||
+        style == nullptr) {
+        return kind == OpeningKind::Door ? glm::vec3(0.7f, 0.0f, 2.4f) : glm::vec3(0.6f, 0.0f, 1.8f);
+    }
+    return openingSize(*m_kit, *style, kind);
+}
+
+// ---------------------------------------------------------------------------
+// Anbauten im Garten
+// ---------------------------------------------------------------------------
+std::optional<GardenAddon> LotCollection::addonAt(uint32_t lotId, uint32_t slot) const {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || slot >= it->second.layout.gardenSlots.size()) {
+        return std::nullopt;
+    }
+    const auto a = it->second.addons.find(slot);
+    if (a == it->second.addons.end()) {
+        return std::nullopt;
+    }
+    return a->second;
+}
+
+std::vector<AddonKind> LotCollection::addonChoices(uint32_t lotId, uint32_t slot) const {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || slot >= it->second.layout.gardenSlots.size()) {
+        return {};
+    }
+    const Lot& lot = it->second;
+    const LotLayout::GardenSlot& shape = lot.layout.gardenSlots[slot];
+    if (lot.civic != CivicType::None) {
+        return civicAddonChoices(shape, lot.civic); // Hof eines öffentlichen Gebäudes: eigene Anbauten
+    }
+    // Das nächste Haus bestimmt, was passt (kleines Haus: Gemüsegarten; Wohnblock: Fußballplatz ...)
+    uint8_t tier = TierSmall;
+    float best = 1e30f;
+    for (size_t i = 0; i < lot.layout.houses.size(); ++i) {
+        if (lot.absorbed.count(static_cast<uint32_t>(i)) > 0) {
+            continue;
+        }
+        const LotLayout::House h = applyUpgrade(lot, i);
+        const float d = glm::distance(h.center, shape.center);
+        if (d < best) {
+            best = d;
+            tier = addonTierFor(h.type);
+        }
+    }
+    return tt::addonChoices(shape, tier, lotId * 7919u + slot * 104729u + 13u);
+}
+
+bool LotCollection::buildAddon(uint32_t lotId, uint32_t slot, AddonKind kind) {
+    const std::vector<AddonKind> choices = addonChoices(lotId, slot);
+    if (std::find(choices.begin(), choices.end(), kind) == choices.end() || addonAt(lotId, slot)) {
+        return false;
+    }
+    m_lots[lotId].addons[slot] = {kind, 1};
+    rebuildMesh();
+    return true;
+}
+
+bool LotCollection::upgradeAddon(uint32_t lotId, uint32_t slot) {
+    if (!addonAt(lotId, slot)) {
+        return false;
+    }
+    GardenAddon& addon = m_lots[lotId].addons[slot];
+    if (addon.level >= kAddonMaxLevel) {
+        return false;
+    }
+    ++addon.level;
+    rebuildMesh();
+    return true;
+}
+
+bool LotCollection::removeAddon(uint32_t lotId, uint32_t slot) {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || it->second.addons.erase(slot) == 0) {
+        return false;
+    }
+    rebuildMesh();
+    return true;
+}
+
+bool LotCollection::forceAddon(uint32_t lotId, uint32_t slot, AddonKind kind, int level) {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || slot >= it->second.layout.gardenSlots.size()) {
+        return false;
+    }
+    const LotLayout::GardenSlot& g = it->second.layout.gardenSlots[slot];
+    const AddonInfo& info = addonInfo(kind);
+    if (2.0f * std::max(g.halfSize.x, g.halfSize.y) < info.minLong || 2.0f * std::min(g.halfSize.x, g.halfSize.y) < info.minShort) {
+        return false;
+    }
+    it->second.addons[slot] = {kind, std::clamp(level, 1, kAddonMaxLevel)};
+    rebuildMesh();
+    return true;
+}
+
+std::vector<LotCollection::SlotRef> LotCollection::allGardenSlots() const {
+    std::vector<SlotRef> out;
+    for (const auto& [id, lot] : m_lots) {
+        const std::vector<WorldBox> houseAreas = lot.shapes.empty() ? std::vector<WorldBox>{} : houseBoxes(lot, SIZE_MAX);
+        for (size_t i = 0; i < lot.layout.gardenSlots.size(); ++i) {
+            const LotLayout::GardenSlot& g = lot.layout.gardenSlots[i];
+            bool underHouse = false; // ein geformtes Haus ist hierher gewachsen
+            for (const WorldBox& o : houseAreas) {
+                underHouse = underHouse ||
+                             boxesOverlap(g.center, g.axisX, g.axisY, g.halfSize - 0.1f, o.center, o.axisX, o.axisY, o.halfSize);
+            }
+            if (!underHouse) {
+                out.push_back({id, static_cast<uint32_t>(i), g});
+            }
+        }
+    }
+    return out;
+}
+
 void LotCollection::buildHighRise(const LotLayout::House& house, const HouseSpec& base, const HouseStyle& style,
                                   int palette) {
     const bool sky = house.type == BuildingType::Skyscraper;
@@ -372,6 +1775,7 @@ void LotCollection::buildHighRise(const LotLayout::House& house, const HouseSpec
     HouseSpec podium = base;
     podium.floors = podiumFloors;
     podium.attic = false;
+    podium.noRooftop = true; // darauf steht der Schaft
     float y = base.baseY + buildHouse(m_mesh, m_pieces, *m_kit, style, palette, podium);
 
     // Nächster Baukörper: zurückgesetzt; an Seiten ohne Rücksprung bleibt die Wand fensterlos (Nachbar)
@@ -389,6 +1793,7 @@ void LotCollection::buildHighRise(const LotLayout::House& house, const HouseSpec
         s.shopFacade = -1;
         s.door = false;
         s.attic = attic;
+        s.noRooftop = sky && salt == 11u; // auf dem Schaft steht noch die Krone
         y += buildHouse(m_mesh, m_pieces, *m_kit, style, palette, s);
     };
     stacked(0.78f, 2.6f, shaftFloors, 11u, !sky);
@@ -403,6 +1808,9 @@ bool LotCollection::growRandom(uint32_t random) {
     std::vector<std::pair<uint32_t, uint32_t>> candidates;
     std::vector<std::pair<uint32_t, uint32_t>> grown;
     for (const auto& [id, lot] : m_lots) {
+        if (lot.civic != CivicType::None) {
+            continue; // öffentliche Gebäude baut der Spieler selbst aus
+        }
         for (size_t i = 0; i < lot.layout.houses.size(); ++i) {
             if (lot.absorbed.count(static_cast<uint32_t>(i)) > 0) {
                 continue;
@@ -446,6 +1854,22 @@ Polyline LotCollection::computeOutline(const std::vector<glm::vec2>& corners, co
             if (p1.distance > kOnBoundary) {
                 continue;
             }
+            // Liegt eine andere Ecke dazwischen auf demselben Rand (Rand läuft um eine Kurve/Einmündung
+            // und erste/letzte Ecke liegen beide daran), wäre das der Rückweg über die anderen Ecken:
+            // dann gerade Kante, sonst hätte das Grundstück keine Fläche
+            const float s0 = std::min(p0.arcLength, p1.arcLength);
+            const float s1 = std::max(p0.arcLength, p1.arcLength);
+            bool passesCorner = false;
+            for (size_t k = 0; k < n && !passesCorner; ++k) {
+                if (k == i || k == (i + 1) % n) {
+                    continue;
+                }
+                const ClosestPoint pk = closestPointOnPolyline(boundary.line, corners[k]);
+                passesCorner = pk.distance <= kOnBoundary && pk.arcLength > s0 + 1e-3f && pk.arcLength < s1 - 1e-3f;
+            }
+            if (passesCorner) {
+                break;
+            }
             const Polyline between = interiorPointsBetween(boundary.line, p0.arcLength, p1.arcLength);
             outline.insert(outline.end(), between.begin(), between.end());
             break;
@@ -454,19 +1878,124 @@ Polyline LotCollection::computeOutline(const std::vector<glm::vec2>& corners, co
     return removeDuplicatePoints(outline);
 }
 
-uint32_t LotCollection::add(std::vector<glm::vec2> corners, const RoadNetwork& roads) {
+namespace {
+
+glm::vec2 cornerCenter(const std::vector<glm::vec2>& corners) {
+    glm::vec2 c(0.0f);
+    for (glm::vec2 p : corners) {
+        c += p;
+    }
+    return corners.empty() ? c : c / static_cast<float>(corners.size());
+}
+
+uint32_t mixBits(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+} // namespace
+
+int LotCollection::cityStyleFor(glm::vec2 center, uint32_t random) const {
+    // So weit reicht eine Stadt: näher als kJoin -> gehört dazu, sonst entsteht eine neue Stadt
+    constexpr float kJoin = 45.0f;
+    constexpr float kReach = 70.0f;
+    const int count = static_cast<int>(builtinCityStyles().size());
+    std::vector<float> weight(static_cast<size_t>(count), 0.0f);
+    std::vector<bool> used(static_cast<size_t>(count), false);
+    float nearest = 1e30f;
+    for (const auto& [id, lot] : m_lots) {
+        const int s = std::clamp(lot.cityStyle, 0, count - 1);
+        used[static_cast<size_t>(s)] = true;
+        const float d = glm::distance(cornerCenter(lot.corners), center);
+        nearest = std::min(nearest, d);
+        if (d < kReach) {
+            weight[static_cast<size_t>(s)] += std::exp(-d / 20.0f);
+        }
+    }
+    const float r = static_cast<float>(mixBits(random * 2654435761u + 977u) & 0xFFFF) / 65535.0f;
+    if (nearest > kJoin) {
+        // Neue Stadt: möglichst einen Stil, den es noch nirgends gibt
+        std::vector<int> fresh;
+        for (int s = 0; s < count; ++s) {
+            if (!used[static_cast<size_t>(s)]) {
+                fresh.push_back(s);
+            }
+        }
+        if (fresh.empty()) {
+            return static_cast<int>(mixBits(random + 31u) % static_cast<uint32_t>(count));
+        }
+        return fresh[std::min(fresh.size() - 1, static_cast<size_t>(r * static_cast<float>(fresh.size())))];
+    }
+    // Nachbarschaft: meist der Stil, der in der Nähe vorherrscht; an der Grenze zweier
+    // Städte mischt es sich (Wahrscheinlichkeit nach Gewicht zum Quadrat)
+    float total = 0.0f;
+    for (float& w : weight) {
+        w *= w;
+        total += w;
+    }
+    if (total <= 0.0f) {
+        return 0;
+    }
+    float acc = 0.0f;
+    for (int s = 0; s < count; ++s) {
+        acc += weight[static_cast<size_t>(s)] / total;
+        if (r <= acc) {
+            return s;
+        }
+    }
+    return count - 1;
+}
+
+
+bool LotCollection::setCivicLevel(uint32_t lotId, int level, const RoadNetwork& roads) {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || it->second.civic == CivicType::None || level < 1 || level > kCivicMaxLevel ||
+        level == it->second.civicLevel) {
+        return false;
+    }
+    Lot& lot = it->second;
+    if (level > lot.civicLevel) {
+        m_fresh.push_back({lotId, kAllHouses}); // Ausbauen: Bauanimation
+    }
+    lot.civicLevel = level;
+    updateLot(lotId, lot, roads); // größeres Gebäude -> Hof-Bauplätze neu aufteilen
+    for (auto a = lot.addons.begin(); a != lot.addons.end();) {
+        a = a->first >= lot.layout.gardenSlots.size() ? lot.addons.erase(a) : std::next(a);
+    }
+    rebuildMesh();
+    return true;
+}
+const char* LotCollection::cityStyleName(uint32_t lotId) const {
+    const auto it = m_lots.find(lotId);
+    const auto& cities = builtinCityStyles();
+    if (it == m_lots.end()) {
+        return "";
+    }
+    return cities[static_cast<size_t>(std::clamp(it->second.cityStyle, 0, static_cast<int>(cities.size()) - 1))]
+        .name.c_str();
+}
+
+uint32_t LotCollection::add(std::vector<glm::vec2> corners, const RoadNetwork& roads, int cityStyle, CivicType civic) {
     if (corners.size() < 3) {
         return 0;
     }
     const uint32_t id = m_nextId++;
+    const int style = cityStyle >= 0 ? cityStyle : cityStyleFor(cornerCenter(corners), id);
     Lot& lot = m_lots[id];
     lot.corners = std::move(corners);
+    lot.cityStyle = style;
     lot.color = kPlateColors[id % std::size(kPlateColors)];
+    lot.civic = civic;
     updateLot(id, lot, roads);
     if (lot.outline.empty()) {
         m_lots.erase(id); // liegt ganz auf Straßen oder anderen Grundstücken
         return 0;
     }
+    m_fresh.push_back({id, kAllHouses}); // neues Grundstück: alle Häuser mit Bauanimation
     rebuildMesh();
     return id;
 }
@@ -656,6 +2185,7 @@ int LotCollection::cutByRoad(const Polyline& centerline, float halfWidth, const 
             Lot& lot = m_lots[newId];
             lot.corners = piece; // Ecken = Umriss (Kurvenpunkte am Straßenrand bleiben erhalten)
             lot.color = original.color;
+            lot.cityStyle = original.cityStyle;
             updateLot(newId, lot, roads);
         }
     }
@@ -677,37 +2207,403 @@ void LotCollection::setKit(const Kit* kit) {
     rebuildMesh();
 }
 
+
+// ---------------------------------------------------------------------------
+// Terrassen am Hang
+// ---------------------------------------------------------------------------
+namespace {
+
+// Teil des Polygons auf einer Seite der Linie dot(p, axis) = u (keepAbove: dot >= u)
+Polyline clipHalf(const Polyline& poly, glm::vec2 axis, float u, bool keepAbove) {
+    Polyline out;
+    const size_t n = poly.size();
+    for (size_t i = 0; i < n; ++i) {
+        const glm::vec2 a = poly[i];
+        const glm::vec2 b = poly[(i + 1) % n];
+        float da = glm::dot(a, axis) - u;
+        float db = glm::dot(b, axis) - u;
+        if (!keepAbove) {
+            da = -da;
+            db = -db;
+        }
+        if (da >= 0.0f) {
+            out.push_back(a);
+        }
+        if ((da >= 0.0f) != (db >= 0.0f)) {
+            out.push_back(glm::mix(a, b, da / (da - db)));
+        }
+    }
+    return out;
+}
+
+// Streifen k eines Grundstücks (zwischen cuts[k-1] und cuts[k])
+Polyline stripPolygon(const Polyline& poly, const Lot::Terraces& t, size_t k) {
+    Polyline p = poly;
+    if (k > 0) {
+        p = clipHalf(p, t.axis, t.cuts[k - 1], true);
+    }
+    if (k < t.cuts.size() && p.size() >= 3) {
+        p = clipHalf(p, t.axis, t.cuts[k], false);
+    }
+    return p.size() >= 3 ? removeDuplicatePoints(p, 0.01f) : Polyline{};
+}
+
+const glm::vec3 kWallStone(0.60f, 0.57f, 0.52f);
+const glm::vec3 kCopingStone(0.74f, 0.71f, 0.66f);
+
+} // namespace
+
+int LotCollection::stripLevel(const Lot& lot, glm::vec2 p) {
+    const Lot::Terraces& t = lot.terraces;
+    if (t.levels.empty()) {
+        return 0;
+    }
+    const float u = glm::dot(p, t.axis);
+    size_t i = 0;
+    while (i < t.cuts.size() && u > t.cuts[i]) {
+        ++i;
+    }
+    return t.levels[i];
+}
+
+float LotCollection::plateHeight(const Lot& lot, glm::vec2 p) {
+    return static_cast<float>(stripLevel(lot, p)) * Terrain::kStep + kLotHeight;
+}
+
+int LotCollection::minLevel(const Lot& lot) {
+    return lot.terraces.levels.empty() ? 0 : *std::min_element(lot.terraces.levels.begin(), lot.terraces.levels.end());
+}
+
+std::optional<float> LotCollection::surfaceAt(glm::vec2 p) const {
+    for (const auto& [id, lot] : m_lots) {
+        if (pointInPolygon(lot.outline, p)) {
+            return plateHeight(lot, p);
+        }
+    }
+    return std::nullopt;
+}
+
+void LotCollection::retrace() {
+    for (auto& [id, lot] : m_lots) {
+        computeTerraces(lot);
+    }
+    rebuildMesh();
+}
+
+void LotCollection::computeTerraces(Lot& lot) const {
+    lot.terraces = {};
+    lot.terraces.levels = {0};
+    if (m_terrain == nullptr || lot.outline.size() < 3) {
+        return;
+    }
+    // Stufen des Geländes an den Zellmitten im Grundstück
+    glm::vec2 lo(1e9f);
+    glm::vec2 hi(-1e9f);
+    for (glm::vec2 p : lot.outline) {
+        lo = glm::min(lo, p);
+        hi = glm::max(hi, p);
+    }
+    std::vector<glm::vec3> samples; // x, z, Stufe
+    for (float z = (std::floor(lo.y / Terrain::kCell) + 0.5f) * Terrain::kCell; z < hi.y; z += Terrain::kCell) {
+        for (float x = (std::floor(lo.x / Terrain::kCell) + 0.5f) * Terrain::kCell; x < hi.x; x += Terrain::kCell) {
+            if (pointInPolygon(lot.outline, glm::vec2(x, z))) {
+                samples.emplace_back(x, z, static_cast<float>(m_terrain->levelAt(glm::vec2(x, z))));
+            }
+        }
+    }
+    if (samples.empty()) {
+        lot.terraces.levels = {m_terrain->levelAt(cornerCenter(lot.outline))};
+        return;
+    }
+    float lMin = 1e9f;
+    float lMax = -1e9f;
+    glm::vec3 mean(0.0f);
+    for (const glm::vec3& s : samples) {
+        lMin = std::min(lMin, s.z);
+        lMax = std::max(lMax, s.z);
+        mean += s / static_cast<float>(samples.size());
+    }
+    if (lMax - lMin < 0.5f) {
+        lot.terraces.levels = {static_cast<int>(lMin)};
+        return;
+    }
+    // Ebene durch die Stufen (kleinste Quadrate): Richtung bergauf und Steigung
+    float sxx = 0.0f, sxz = 0.0f, szz = 0.0f, sxl = 0.0f, szl = 0.0f;
+    for (const glm::vec3& s : samples) {
+        const float dx = s.x - mean.x;
+        const float dz = s.y - mean.y;
+        const float dl = s.z - mean.z;
+        sxx += dx * dx;
+        sxz += dx * dz;
+        szz += dz * dz;
+        sxl += dx * dl;
+        szl += dz * dl;
+    }
+    const float det = sxx * szz - sxz * sxz;
+    if (std::abs(det) < 1e-6f) {
+        lot.terraces.levels = {static_cast<int>(std::round(mean.z))};
+        return;
+    }
+    const glm::vec2 g((sxl * szz - szl * sxz) / det, (szl * sxx - sxl * sxz) / det);
+    const float slope = glm::length(g);
+    if (slope < 1e-3f) {
+        lot.terraces.levels = {static_cast<int>(std::round(mean.z))};
+        return;
+    }
+    const glm::vec2 axis = g / slope;
+    const float uMean = glm::dot(glm::vec2(mean.x, mean.y), axis);
+    float uMin = 1e9f;
+    float uMax = -1e9f;
+    for (glm::vec2 p : lot.outline) {
+        uMin = std::min(uMin, glm::dot(p, axis));
+        uMax = std::max(uMax, glm::dot(p, axis));
+    }
+    auto levelAtU = [&](float u) { return mean.z + slope * (u - uMean); };
+    const int low = static_cast<int>(std::clamp(std::round(levelAtU(uMin)), lMin, lMax));
+    const int high = static_cast<int>(std::clamp(std::round(levelAtU(uMax)), lMin, lMax));
+    if (low >= high) {
+        lot.terraces.levels = {static_cast<int>(std::round(mean.z))};
+        return;
+    }
+    Lot::Terraces t;
+    t.axis = axis;
+    for (int k = low; k <= high; ++k) {
+        t.levels.push_back(k);
+    }
+    for (int k = low; k < high; ++k) {
+        t.cuts.push_back(std::clamp(uMean + (static_cast<float>(k) + 0.5f - mean.z) / slope, uMin + 1.0f, uMax - 1.0f));
+    }
+    // Grenzen nicht durch Häuser legen: an den nächsten Hausrand schieben (höchstens 2 m; sonst steht das Haus mit Sockel über der Kante)
+    std::vector<glm::vec2> blocked;
+    for (const LotLayout::House& h : lot.layout.houses) {
+        const float uc = glm::dot(h.center, axis);
+        const float ext = std::abs(glm::dot(h.axisX, axis)) * h.halfSize.x + std::abs(glm::dot(h.axisY, axis)) * h.halfSize.y + 0.4f;
+        blocked.emplace_back(uc - ext, uc + ext);
+    }
+    for (float& cut : t.cuts) {
+        for (int round = 0; round < 4; ++round) {
+            bool moved = false;
+            for (glm::vec2 b : blocked) {
+                if (cut > b.x && cut < b.y) {
+                    const float to = (cut - b.x < b.y - cut) ? b.x : b.y;
+                    if (std::abs(to - cut) <= 2.0f) {
+                        cut = to;
+                        moved = true;
+                    }
+                }
+            }
+            if (!moved) {
+                break;
+            }
+        }
+    }
+    std::sort(t.cuts.begin(), t.cuts.end());
+    // Zu schmale Streifen zusammenlegen (die Mauer wird dann zwei Stufen hoch)
+    for (size_t i = 0; i + 1 < t.cuts.size();) {
+        if (t.cuts[i + 1] - t.cuts[i] < 2.5f) {
+            t.cuts.erase(t.cuts.begin() + static_cast<std::ptrdiff_t>(i + 1));
+            t.levels.erase(t.levels.begin() + static_cast<std::ptrdiff_t>(i + 1));
+        } else {
+            ++i;
+        }
+    }
+    while (!t.cuts.empty() && t.cuts.front() - uMin < 2.0f) {
+        t.cuts.erase(t.cuts.begin());
+        t.levels.erase(t.levels.begin());
+    }
+    while (!t.cuts.empty() && uMax - t.cuts.back() < 2.0f) {
+        t.cuts.pop_back();
+        t.levels.pop_back();
+    }
+    lot.terraces = t;
+}
+
+void LotCollection::buildTerraces(const Lot& lot) {
+    const Lot::Terraces& t = lot.terraces;
+    const float stone = materialValue(Material::Stone);
+    const glm::vec2 side(-t.axis.y, t.axis.x);
+    for (size_t k = 0; k < t.cuts.size(); ++k) {
+        const float cut = t.cuts[k];
+        const float lowH = static_cast<float>(t.levels[k]) * Terrain::kStep + kLotHeight;
+        const float upH = static_cast<float>(t.levels[k + 1]) * Terrain::kStep + kLotHeight;
+        // Mauerstücke = Kanten des unteren Streifens, die auf der Grenze liegen
+        const Polyline below = stripPolygon(lot.outline, t, k);
+        for (size_t i = 0; i < below.size(); ++i) {
+            glm::vec2 a = below[i];
+            glm::vec2 b = below[(i + 1) % below.size()];
+            if (std::abs(glm::dot(a, t.axis) - cut) > 0.02f || std::abs(glm::dot(b, t.axis) - cut) > 0.02f) {
+                continue;
+            }
+            if (glm::dot(b - a, side) < 0.0f) {
+                std::swap(a, b);
+            }
+            const float len = glm::distance(a, b);
+            if (len < 0.5f) {
+                continue;
+            }
+            const glm::vec2 dir = (b - a) / len;
+            // Treppe: dort, wo sie am weitesten von Häusern weg ist
+            float stairAt = -1.0f;
+            if (len >= 3.0f) {
+                float best = -1.0f;
+                for (float s = 1.2f; s <= len - 1.2f; s += 0.5f) {
+                    const glm::vec2 p = a + dir * s - t.axis * 0.8f;
+                    float clear = 1e9f;
+                    for (const LotLayout::House& h : lot.layout.houses) {
+                        const glm::vec2 d = p - h.center;
+                        const glm::vec2 q(std::abs(glm::dot(d, h.axisX)) - h.halfSize.x, std::abs(glm::dot(d, h.axisY)) - h.halfSize.y);
+                        clear = std::min(clear, glm::length(glm::max(q, glm::vec2(0.0f))) + std::min(std::max(q.x, q.y), 0.0f));
+                    }
+                    if (clear > best) {
+                        best = clear;
+                        stairAt = s;
+                    }
+                }
+                if (best < 1.0f) {
+                    stairAt = -1.0f; // kein Platz vor der Mauer
+                }
+            }
+            // Brüstung auf der Mauerkrone (mit Lücke an der Treppe) und Abdeckplatte
+            auto piece = [&](float s0, float s1) {
+                if (s1 - s0 < 0.2f) {
+                    return;
+                }
+                const glm::vec2 c = a + dir * (0.5f * (s0 + s1)) + t.axis * 0.18f;
+                size_t mark = m_mesh.vertices.size();
+                appendOrientedBox(m_mesh, c, dir, t.axis, glm::vec2(0.5f * (s1 - s0), 0.18f), upH - 0.05f, upH + 0.38f, kWallStone);
+                appendOrientedBox(m_mesh, c, dir, t.axis, glm::vec2(0.5f * (s1 - s0) + 0.02f, 0.23f), upH + 0.38f, upH + 0.46f,
+                                  kCopingStone);
+                m_mesh.setMaterial(mark, stone);
+            };
+            // Wo ein Haus über der Kante steht (auf seinem Sockel), keine Brüstung
+            auto inHouse = [&](float s) {
+                const glm::vec2 p = a + dir * s;
+                for (const LotLayout::House& h : lot.layout.houses) {
+                    const glm::vec2 d = p - h.center;
+                    if (std::abs(glm::dot(d, h.axisX)) < h.halfSize.x + 0.35f && std::abs(glm::dot(d, h.axisY)) < h.halfSize.y + 0.35f) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto parapet = [&](float s0, float s1) {
+                float run = -1.0f;
+                for (float s = s0; s <= s1 + 1e-4f; s += 0.25f) {
+                    const float at = std::min(s, s1);
+                    if (!inHouse(at)) {
+                        if (run < 0.0f) {
+                            run = at;
+                        }
+                    } else if (run >= 0.0f) {
+                        piece(run, at);
+                        run = -1.0f;
+                    }
+                }
+                if (run >= 0.0f) {
+                    piece(run, s1);
+                }
+            };
+            if (stairAt < 0.0f) {
+                parapet(0.0f, len);
+                continue;
+            }
+            parapet(0.0f, stairAt - 0.75f);
+            parapet(stairAt + 0.75f, len);
+            // Treppe vor der Mauer auf dem unteren Streifen, hinauf bis zur Mauerkrone
+            const float rise = upH - lowH;
+            const int steps = std::max(2, static_cast<int>(std::ceil(rise / 0.19f)));
+            constexpr float kRun = 0.28f;
+            const glm::vec2 foot = a + dir * stairAt;
+            const size_t mark = m_mesh.vertices.size();
+            for (int st = 0; st < steps; ++st) {
+                const float depth = static_cast<float>(steps - st) * kRun;
+                const glm::vec2 c = foot - t.axis * (0.5f * depth);
+                appendOrientedBox(m_mesh, c, dir, t.axis, glm::vec2(0.65f, 0.5f * depth), lowH - 0.02f,
+                                  lowH + rise * static_cast<float>(st + 1) / static_cast<float>(steps), kCopingStone);
+            }
+            // Wangen links und rechts
+            const float total = static_cast<float>(steps) * kRun;
+            for (float sgn : {-1.0f, 1.0f}) {
+                const glm::vec2 c = foot + dir * (sgn * 0.78f) - t.axis * (0.5f * total);
+                appendOrientedBox(m_mesh, c, dir, t.axis, glm::vec2(0.13f, 0.5f * total), lowH - 0.02f, upH + 0.1f, kWallStone);
+            }
+            m_mesh.setMaterial(mark, stone);
+        }
+    }
+}
 void LotCollection::rebuildMesh() {
     ++m_version;
     m_mesh = {};
     m_pieces.clear();
     m_hits.clear();
+    m_facadeReports.clear();
+    m_addonLights.clear();
     for (const auto& [id, lot] : m_lots) {
-        // Bodenplatte über das ganze Grundstück: Gehwegplatten, Rand aus Stein
+        // Bodenplatte je Terrassenstufe: Gehwegplatten, Rand aus Stein bis tief ins Gelände
+        // (am Hang sieht man so Sockel- und Stützmauern statt schwebender Platten)
+        const Lot::Terraces& terr = lot.terraces;
+        const size_t stripCount = std::max<size_t>(1, terr.levels.size());
+        const bool terraced = stripCount > 1;
         size_t mark = m_mesh.vertices.size();
-        appendPolygon(m_mesh, lot.outline, kLotHeight, lot.color);
+        for (size_t k = 0; k < stripCount; ++k) {
+            const Polyline strip = terraced ? stripPolygon(lot.outline, terr, k) : lot.outline;
+            if (strip.size() < 3) {
+                continue;
+            }
+            const float h = terr.levels.empty() ? kLotHeight : static_cast<float>(terr.levels[k]) * Terrain::kStep + kLotHeight;
+            appendPolygon(m_mesh, strip, h, lot.color);
+        }
         m_mesh.setMaterial(mark, materialValue(Material::Slabs));
         mark = m_mesh.vertices.size();
-        appendPolygonWalls(m_mesh, lot.outline, 0.0f, kLotHeight, lot.color * 0.92f);
+        for (size_t k = 0; k < stripCount; ++k) {
+            const Polyline strip = terraced ? stripPolygon(lot.outline, terr, k) : lot.outline;
+            if (strip.size() < 3) {
+                continue;
+            }
+            const float h = terr.levels.empty() ? kLotHeight : static_cast<float>(terr.levels[k]) * Terrain::kStep + kLotHeight;
+            appendPolygonWalls(m_mesh, strip, h - 6.0f, h, (terraced || h > 0.5f) ? kWallStone : lot.color * 0.92f);
+        }
         m_mesh.setMaterial(mark, materialValue(Material::Stone));
+        if (terraced) {
+            buildTerraces(lot);
+        }
 
-        // Gärten und Innenhöfe: Wiese
+        // Gärten und Innenhöfe: Wiese, je Stufe auf deren Höhe
         mark = m_mesh.vertices.size();
         for (const LotLayout::Patch& patch : lot.layout.green) {
-            if (patch.outline.size() >= 3) {
-                appendPolygon(m_mesh, patch.outline, kLotHeight + 0.02f, patch.courtyard ? kCourtyard : kGarden);
-            } else {
-                appendFlatQuad(m_mesh, patch.corners[0], patch.corners[1], patch.corners[2], patch.corners[3],
-                               kLotHeight + 0.02f, patch.courtyard ? kCourtyard : kGarden);
+            const Polyline shape = patch.outline.size() >= 3
+                                       ? patch.outline
+                                       : Polyline{patch.corners[0], patch.corners[1], patch.corners[2], patch.corners[3]};
+            const glm::vec3 color = patch.courtyard ? kCourtyard : kGarden;
+            for (size_t k = 0; k < stripCount; ++k) {
+                const Polyline part = terraced ? stripPolygon(shape, terr, k) : shape;
+                if (part.size() < 3) {
+                    continue;
+                }
+                const float h = terr.levels.empty() ? kLotHeight : static_cast<float>(terr.levels[k]) * Terrain::kStep + kLotHeight;
+                if (!terraced && patch.outline.size() < 3) {
+                    appendFlatQuad(m_mesh, patch.corners[0], patch.corners[1], patch.corners[2], patch.corners[3], h + 0.02f, color);
+                } else {
+                    appendPolygon(m_mesh, part, h + 0.02f, color);
+                }
             }
         }
         m_mesh.setMaterial(mark, materialValue(Material::Grass));
 
-        // Hecken zwischen den Gärten
+        // Hecken zwischen den Gärten (nicht dort, wo ein geformtes Haus hingewachsen ist)
+        const std::vector<WorldBox> houseAreas = houseBoxes(lot, SIZE_MAX);
         mark = m_mesh.vertices.size();
         for (const LotLayout::Hedge& hedge : lot.layout.hedges) {
-            appendOrientedBox(m_mesh, hedge.center, lot.layout.axisX, lot.layout.axisY, hedge.halfSize, kLotHeight,
-                              kLotHeight + 0.9f, kHedge);
+            bool underHouse = false;
+            for (const WorldBox& o : houseAreas) {
+                underHouse = underHouse || boxesOverlap(hedge.center, lot.layout.axisX, lot.layout.axisY, hedge.halfSize - 0.05f,
+                                                        o.center, o.axisX, o.axisY, o.halfSize);
+            }
+            if (underHouse) {
+                continue;
+            }
+            const float h = plateHeight(lot, hedge.center);
+            appendOrientedBox(m_mesh, hedge.center, lot.layout.axisX, lot.layout.axisY, hedge.halfSize, h, h + 0.9f, kHedge);
         }
         m_mesh.setMaterial(mark, materialValue(Material::Hedge));
 
@@ -716,34 +2612,111 @@ void LotCollection::rebuildMesh() {
                 continue; // steckt in einem zusammengewachsenen Haus
             }
             const LotLayout::House house = applyUpgrade(lot, houseIndex);
+            // Vom Spieler geformt: mehrere Flügel statt eines Rechtecks (nicht bei Hochhäusern)
+            const HouseShape* shape = (house.type == BuildingType::Tower || house.type == BuildingType::Skyscraper)
+                                          ? nullptr
+                                          : validShape(lot, houseIndex);
+            // Grundflächen (Welt): Flügel und Blöcke oder das ganze Haus (Mitte, halbe Größe)
+            const std::vector<std::pair<glm::vec2, glm::vec2>> parts = houseFootprints(shape, house);
+            // Haus steht eben auf der höchsten Stufe unter sich; reicht es über eine Terrassenkante,
+            // trägt es ein Natursteinsockel bis hinunter zur unteren Stufe
+            float baseY = plateHeight(lot, house.center);
+            float footY = baseY;
+            for (const auto& [pc, ph] : parts) {
+                for (float sx : {-1.0f, 1.0f}) {
+                    for (float sy : {-1.0f, 1.0f}) {
+                        const float h = plateHeight(lot, pc + house.axisX * (sx * ph.x) + house.axisY * (sy * ph.y));
+                        baseY = std::max(baseY, h);
+                        footY = std::min(footY, h);
+                    }
+                }
+            }
+            if (footY < baseY - 0.05f) {
+                const size_t plinth = m_mesh.vertices.size();
+                if (shape != nullptr && (!shape->blocks.empty() || !shape->cuts.empty())) {
+                    // schräge Teile: Sockel folgt ihrem Grundriss
+                    for (size_t k = 0; k < pieceCount(*shape); ++k) {
+                        for (const std::vector<glm::vec2>& poly : piecePolygons(*shape, k)) {
+                            const Polyline ring = localToWorld(*shape, insetPolygon(poly, -0.12f));
+                            appendPolygonWalls(m_mesh, ring, footY - 0.1f, baseY + 0.05f, kWallStone * 0.95f);
+                            appendPolygon(m_mesh, ring, baseY + 0.05f, kWallStone * 0.95f);
+                        }
+                    }
+                } else {
+                    for (const auto& [pc, ph] : parts) {
+                        appendOrientedBox(m_mesh, pc, house.axisX, house.axisY, ph + 0.12f, footY - 0.1f, baseY + 0.05f,
+                                          kWallStone * 0.95f);
+                    }
+                }
+                m_mesh.setMaterial(plinth, materialValue(Material::Stone));
+            }
             if (m_kit == nullptr || m_kit->pieces().empty()) {
-                appendHouse(m_mesh, house, kLotHeight); // ohne Kit: Boxen in Typfarbe
+                for (const auto& [pc, ph] : parts) { // ohne Kit: Boxen in Typfarbe
+                    LotLayout::House box = house;
+                    box.center = pc;
+                    box.halfSize = ph;
+                    appendHouse(m_mesh, box, baseY);
+                }
+                continue;
+            }
+            if (lot.civic != CivicType::None) {
+                // Öffentliches Gebäude: eigener Aufbau je Typ und Stufe, Fassaden im Stil der Stadt
+                const size_t firstVertex = m_mesh.vertices.size();
+                buildCivic(m_mesh, m_pieces, *m_kit, house, lot.civic, lot.civicLevel, lot.cityStyle, baseY,
+                           id * 2246822519u + 17u, m_addonLights);
+                HouseHit hit;
+                hit.lot = id;
+                hit.house = static_cast<uint32_t>(houseIndex);
+                hit.center = house.center;
+                hit.axisX = house.axisX;
+                hit.axisY = house.axisY;
+                hit.baseY = baseY;
+                glm::vec2 ext = house.halfSize;
+                float top = baseY + 1.0f;
+                for (size_t v = firstVertex; v < m_mesh.vertices.size(); ++v) {
+                    const glm::vec3 p = m_mesh.vertices[v].position;
+                    const glm::vec2 d = glm::vec2(p.x, p.z) - house.center;
+                    ext.x = std::max(ext.x, std::abs(glm::dot(d, house.axisX)));
+                    ext.y = std::max(ext.y, std::abs(glm::dot(d, house.axisY)));
+                    top = std::max(top, p.y);
+                }
+                hit.halfSize = ext;
+                hit.topY = top;
+                hit.type = house.type;
+                hit.floors = house.floors;
+                hit.palette = 0;
+                m_hits.push_back(hit);
                 continue;
             }
             // Echtes Haus aus dem Bauteil-Kit: Stil und Farbvariante je nach Gebäudetyp
-            const TypeLook& look = lookFor(house.type);
-            const uint32_t colorSeed = look.colorPerUnit ? house.seed * 2654435761u : id * 2246822519u + 17u;
-            const int palette = pickPalette(look.families, colorSeed >> 4);
-
             HouseSpec spec;
-            spec.center = house.center;
-            spec.axisX = house.axisX;
-            spec.axisY = house.axisY;
-            spec.halfSize = house.halfSize;
-            spec.floors = house.floors;
-            spec.baseY = kLotHeight;
-            spec.seed = house.seed;
-            spec.attached = house.attached;
-            spec.attic = house.attic;
-            spec.shopFacade = house.shop == LotLayout::Side::None ? -1 : static_cast<int>(house.shop);
-            // Tür nur, wenn die Vorderseite frei ist und das Haus vorne an der Straße/am Weg liegt
-            spec.door = !house.attached[0];
+            const HouseStyle* stylePtr = nullptr;
+            int palette = 0;
+            if (!baseSpecFor(id, lot, houseIndex, spec, stylePtr, palette)) {
+                continue;
+            }
             const size_t firstVertex = m_mesh.vertices.size();
-            const HouseStyle& style = *findStyle(look.style);
+            const HouseStyle& style = *stylePtr;
+            // Fenster des Spielers mitgeben und festhalten, was gebaut wird (nicht bei Hochhäusern)
+            if (house.type != BuildingType::Tower && house.type != BuildingType::Skyscraper) {
+                FacadeReport& report = m_facadeReports[(static_cast<uint64_t>(id) << 32) | houseIndex];
+                report.baseY = spec.baseY;
+                spec.report = &report;
+                const auto edits = lot.facades.find(static_cast<uint32_t>(houseIndex));
+                spec.edits = edits != lot.facades.end() && !edits->second.empty() ? &edits->second : nullptr;
+            }
+            if (shape) {
+                buildShaped(id, lot, houseIndex, house, *shape, spec, style, palette);
+                continue;
+            }
             if (house.type == BuildingType::Tower || house.type == BuildingType::Skyscraper) {
                 buildHighRise(house, spec, style, palette);
             } else {
-                buildHouse(m_mesh, m_pieces, *m_kit, style, palette, spec);
+                // Dach des Spielers
+                const RoofSettings rr = roofOf(spec, -1);
+                applyRoof(spec, rr);
+                std::deque<HouseStyle> styleStore;
+                buildHouse(m_mesh, m_pieces, *m_kit, *roofStyle(style, rr, styleStore), palette, spec);
             }
 
             // Hitbox aus der tatsächlich gebauten Form messen (mit Dach, Erker, Turm)
@@ -753,9 +2726,9 @@ void LotCollection::rebuildMesh() {
             hit.center = house.center;
             hit.axisX = house.axisX;
             hit.axisY = house.axisY;
-            hit.baseY = kLotHeight;
+            hit.baseY = baseY;
             glm::vec2 ext = house.halfSize;
-            float top = kLotHeight + 1.0f;
+            float top = baseY + 1.0f;
             for (size_t v = firstVertex; v < m_mesh.vertices.size(); ++v) {
                 const glm::vec3 p = m_mesh.vertices[v].position;
                 const glm::vec2 d = glm::vec2(p.x, p.z) - house.center;
@@ -769,6 +2742,14 @@ void LotCollection::rebuildMesh() {
             hit.floors = house.floors;
             hit.palette = palette;
             m_hits.push_back(hit);
+        }
+        // Anbauten des Spielers im Garten
+        for (const auto& [slot, addon] : lot.addons) {
+            if (slot >= lot.layout.gardenSlots.size()) {
+                continue; // Grundstück wurde neu aufgeteilt, Platz gibt es nicht mehr
+            }
+            tt::buildAddon(m_mesh, m_pieces, m_kit, lot.layout.gardenSlots[slot], addon.kind, addon.level,
+                           plateHeight(lot, lot.layout.gardenSlots[slot].center) + 0.02f, id * 31u + slot, m_addonLights);
         }
         if (m_kit != nullptr && !m_kit->pieces().empty()) {
             addNature(id, lot);
@@ -844,6 +2825,25 @@ float LotCollection::firstHit(glm::vec3 origin, glm::vec3 dir, float maxT) const
     return best;
 }
 
+bool LotCollection::occluded(glm::vec3 from, glm::vec3 to) const {
+    const float d = glm::distance(from, to);
+    if (d < 1e-3f) {
+        return false;
+    }
+    const glm::vec3 dir = (to - from) / d;
+    for (const HouseHit& h : m_hits) {
+        const glm::vec2 local = glm::vec2(to.x, to.z) - h.center;
+        if (std::abs(glm::dot(local, h.axisX)) <= h.halfSize.x && std::abs(glm::dot(local, h.axisY)) <= h.halfSize.y) {
+            continue; // Punkt liegt in der (groben) Hitbox, z. B. Garten im Winkel einer Villa
+        }
+        const float t = rayVsHouse(h, from, dir);
+        if (t > 0.0f && t < d - 0.5f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 float LotCollection::clearHeightAt(glm::vec2 p, float margin) const {
     float top = 0.0f;
     for (const HouseHit& h : m_hits) {
@@ -891,9 +2891,10 @@ void LotCollection::addNature(uint32_t id, const Lot& lot) {
     };
 
     std::vector<glm::vec2> placed;
+    const std::vector<WorldBox> houseAreas = houseBoxes(lot, SIZE_MAX); // auch Flügel geformter Häuser
     auto houseDistance = [&](glm::vec2 p) {
         float best = 1e30f;
-        for (const LotLayout::House& h : lot.layout.houses) {
+        for (const WorldBox& h : houseAreas) {
             const glm::vec2 d = p - h.center;
             const glm::vec2 q(std::abs(glm::dot(d, h.axisX)) - h.halfSize.x, std::abs(glm::dot(d, h.axisY)) - h.halfSize.y);
             best = std::min(best, glm::length(glm::max(q, glm::vec2(0.0f))) + std::min(std::max(q.x, q.y), 0.0f));
@@ -905,7 +2906,7 @@ void LotCollection::addNature(uint32_t id, const Lot& lot) {
         if (index < 0) {
             return;
         }
-        glm::mat4 m = glm::translate(glm::mat4(1.0f), glm::vec3(p.x, kLotHeight + 0.02f, p.y));
+        glm::mat4 m = glm::translate(glm::mat4(1.0f), glm::vec3(p.x, plateHeight(lot, p) + 0.02f, p.y));
         m = glm::rotate(m, rnd(salt, 91u) * 6.2831853f, glm::vec3(0, 1, 0));
         m = glm::scale(m, glm::vec3(scale, scale * (0.9f + 0.25f * rnd(salt, 92u)), scale));
         m_pieces.push_back({index, m, pickNaturePalette(static_cast<uint32_t>(rnd(salt, 93u) * 1000.0f))});
@@ -914,6 +2915,21 @@ void LotCollection::addNature(uint32_t id, const Lot& lot) {
     auto tooClose = [&](glm::vec2 p, float d) {
         for (glm::vec2 q : placed) {
             if (glm::distance(p, q) < d) return true;
+        }
+        return false;
+    };
+
+    // Auf bebauten Garten-Plätzen keine Bäume
+    auto onAddon = [&](glm::vec2 p) {
+        for (const auto& [slot, addon] : lot.addons) {
+            if (slot >= lot.layout.gardenSlots.size()) {
+                continue;
+            }
+            const LotLayout::GardenSlot& g = lot.layout.gardenSlots[slot];
+            const glm::vec2 d = p - g.center;
+            if (std::abs(glm::dot(d, g.axisX)) < g.halfSize.x + 1.0f && std::abs(glm::dot(d, g.axisY)) < g.halfSize.y + 1.0f) {
+                return true;
+            }
         }
         return false;
     };
@@ -936,7 +2952,7 @@ void LotCollection::addNature(uint32_t id, const Lot& lot) {
             const glm::vec2 p = patch.corners[0] + e1 * rnd(s, 2u) + e2 * rnd(s, 3u);
             const Kind& kind = pickKind(rnd(s, 4u));
             const float scale = 0.75f + 0.5f * rnd(s, 5u);
-            if (houseDistance(p) < kind.clearance * scale || tooClose(p, 2.2f * scale)) {
+            if (houseDistance(p) < kind.clearance * scale || tooClose(p, 2.2f * scale) || onAddon(p)) {
                 continue;
             }
             bool nearHedge = false;

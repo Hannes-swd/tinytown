@@ -115,7 +115,7 @@ float edgeMask(vec3 localPos, vec3 size, float width) {
 // Wie viel Schnee auf einer Fläche liegt: alles, was nach oben zeigt, mit unregelmäßigem Rand.
 // Ng = Flächennormale (ohne Relief).
 float snowCover(vec3 wp, vec3 Ng, int mat) {
-    if (mat == MAT_GLASS || mat == MAT_EMISSIVE || mat == MAT_ICE) {
+    if (mat == MAT_GLASS || mat == MAT_EMISSIVE || mat == MAT_ICE || mat == MAT_WATER) {
         return 0.0;
     }
     if (mat == MAT_SNOW) {
@@ -130,7 +130,9 @@ float snowCover(vec3 wp, vec3 Ng, int mat) {
         float foot = smoothstep(0.55, 0.05, wp.y - 0.16 + (big - 0.5) * 0.5) * (1.0 - abs(Ng.y));
         c = max(c, foot * 0.9);
     }
-    if (mat == MAT_ASPHALT) {
+    if (mat == MAT_TURF) {
+        c *= 0.06 + 0.25 * smoothstep(0.6, 0.85, fbm2(wp.xz * 0.5 + 9.0)); // geräumt, nur Reste am Rand
+    } else if (mat == MAT_ASPHALT) {
         // Fahrbahn: festgefahrener Schnee, stellenweise bis auf den nassen Asphalt freigefahren
         float clear = smoothstep(0.42, 0.60, fbm2(wp.xz * 0.30 + 3.0));
         c *= mix(0.95, 0.12, clear);
@@ -141,6 +143,9 @@ float snowCover(vec3 wp, vec3 Ng, int mat) {
         c *= smoothstep(0.28, 0.55, fbm2(wp.xz * 2.2 + wp.y * 1.7)) * 0.95; // Schnee in Polstern auf den Zweigen
     } else if (mat == MAT_BARK) {
         c *= 0.9;
+    } else if (mat == MAT_STONE) {
+        // steile Felsböschungen: Stein schaut heraus, Schnee nur oben auf Kanten (ohne feines Rauschen -> keine Zacken)
+        c = smoothstep(0.74, 0.93, Ng.y + (big - 0.5) * 0.16);
     }
     return clamp(c, 0.0, 1.0);
 }
@@ -324,13 +329,31 @@ vec3 shadeDream(vec3 albedo, vec3 N, vec3 L, vec3 V, MatOut m, int mat) {
 }
 
 void main() {
+    if (buildClip(vWorldPos) < 0.0) {
+        discard; // Bauanimation: dieser Teil des Hauses ist noch nicht gebaut
+    }
     vec3 N = normalize(vNormal);
     vec3 L = normalize(scene.sunDir.xyz);
     vec3 V = normalize(scene.cameraPos.xyz - vWorldPos);
     vec3 albedo = obj.color.rgb * vColor;
 
     // Prozedurale Oberfläche: Muster, Relief, Glanz (Größe eines Pixels in Metern fürs Ausblenden)
-    int mat = int(vMaterial + 0.5);
+    int matRaw = int(vMaterial + 0.5);
+    bool indoor = matRaw >= 32; // Teile im Inneren (Wintergarten): kein Schnee
+    int mat = matRaw & 31;
+    // Klares Glas (Wintergarten): von vorn fast durchsichtig, schräg spiegelnd. Ohne Sortierung über
+    // ein feines Raster: ein Teil der Pixel wird ausgespart, der Rest wie Glas gezeichnet.
+    if (mat == MAT_CLEARGLASS) {
+        float f = pow(1.0 - abs(dot(N, V)), 2.5);
+        float opacity = 0.2 + 0.7 * f;
+        const float bayer[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0,
+                                          13.0, 5.0);
+        ivec2 px = ivec2(gl_FragCoord.xy) & 3;
+        if ((bayer[px.y * 4 + px.x] + 0.5) / 16.0 > opacity) {
+            discard;
+        }
+        mat = MAT_GLASS;
+    }
     vec3 T;
     vec3 B;
     surfaceFrame(N, T, B);
@@ -342,7 +365,7 @@ void main() {
 
     // ---- Winter: Schnee auf allem, was nach oben zeigt ----
     vec3 Ng = normalize(vNormal);
-    float snow = snowCover(vWorldPos, Ng, mat);
+    float snow = indoor ? 0.0 : snowCover(vWorldPos, Ng, mat);
     if (snow > 0.002) {
         if (mat != MAT_SNOW) { // eigene Schneedecken bringen Farbe und Relief schon mit
             bool packed = mat == MAT_ASPHALT || mat == MAT_COBBLE;
@@ -369,6 +392,89 @@ void main() {
         vec3 skyRef = mix(vec3(0.62, 0.70, 0.82), vec3(0.90, 0.94, 1.0), clamp(reflect(-V, N).y, 0.0, 1.0));
         gEmission += skyRef * scene.ambient.rgb * (0.16 + 0.55 * fr);
         albedo *= 0.55;
+    }
+
+    // ---- Fluss: dunkles, fließendes Wasser, Eis am Ufer, treibende Schollen ----
+    // Ecken-Farbe: r = Abstand zum Ufer (0 Ufer .. 1 Flussmitte), gb = Fließrichtung
+    if (mat == MAT_WATER) {
+        float t = scene.sunColor.w;
+        float mid = vColor.r;
+        vec2 flow = vColor.gb * 2.0 - 1.0;
+        flow = dot(flow, flow) > 1e-4 ? normalize(flow) : vec2(1.0, 0.0);
+        // Flusskarte: das Muster wird mit der Strömung verschoben, zwei versetzte Phasen werden
+        // überblendet, damit es sich in Kurven nicht verzieht
+        float speed = 0.25 + 0.45 * mid; // in der Mitte schneller
+        vec2 gw = vec2(0.0);
+        float floe = 0.0;
+        float floeSnow = 0.0;
+        for (int k = 0; k < 2; ++k) {
+            float phase = fract(t / 24.0 + 0.5 * float(k));
+            float wgt = 1.0 - abs(phase * 2.0 - 1.0);
+            vec2 pf = vWorldPos.xz - flow * (phase * 24.0 * speed) + float(k) * vec2(13.7, 5.3);
+            // Wellen: große Rauschwellen plus feines Kräuseln
+            float h0 = fbm2(pf * 0.6) * 0.08 + n2(pf * 3.0) * 0.012;
+            float hx = fbm2(pf * 0.6 + vec2(0.06, 0.0)) * 0.08 + n2(pf * 3.0 + vec2(0.3, 0.0)) * 0.012;
+            float hz = fbm2(pf * 0.6 + vec2(0.0, 0.06)) * 0.08 + n2(pf * 3.0 + vec2(0.0, 0.3)) * 0.012;
+            gw += vec2(hx - h0, hz - h0) / 0.1 * wgt;
+            // Schollen: zufällige Platten in einem mitströmenden Raster
+            vec2 cell = floor(pf / 3.2);
+            float fl = 0.0;
+            float fs = 0.0;
+            for (int j = -1; j <= 1; ++j) {
+                for (int i = -1; i <= 1; ++i) {
+                    vec2 id = cell + vec2(i, j);
+                    if (h12(id + 9.7 + float(k) * 31.0) > 0.16) {
+                        continue;
+                    }
+                    vec2 c = (id + 0.25 + 0.5 * h22(id)) * 3.2;
+                    float ang = h12(id + 4.1) * 6.2832;
+                    vec2 d = mat2(cos(ang), sin(ang), -sin(ang), cos(ang)) * (pf - c);
+                    float size = 0.45 + 0.85 * h12(id + 3.1);
+                    float r = length(d * vec2(1.0, 1.35)) + (n2(d * 1.6 + id * 7.0) - 0.5) * 0.45 * size;
+                    float f = smoothstep(size, size - 0.05, r);
+                    if (f > fl) {
+                        fl = f;
+                        fs = smoothstep(size * 0.85, size * 0.35, r); // Schnee in der Mitte der Scholle
+                    }
+                }
+            }
+            float vis = smoothstep(0.12, 0.35, wgt); // Schollen tauchen am Phasenwechsel sanft auf und ab
+            floe = max(floe, fl * vis);
+            floeSnow = max(floeSnow, fs * fl * vis);
+        }
+        vec3 Nw = normalize(vec3(-gw.x, 1.0, -gw.y));
+
+        // Eisrand: am Ufer festgefroren, ausgefranste Kante
+        float rag = fbm2(vWorldPos.xz * 0.32) - 0.5 + (n2(vWorldPos.xz * 2.3) - 0.5) * 0.25;
+        float iceLine = mid * 8.0 - 1.5 - rag * 2.2; // in Metern: ~1,5 m Eis am Ufer
+        float ice = smoothstep(0.12, -0.12, iceLine);
+        float iceEdge = smoothstep(0.5, 0.0, abs(iceLine)) * (1.0 - ice); // dunkle Kante am Wasser
+        floe = clamp(floe, 0.0, 1.0);
+        floe *= smoothstep(2.6, 3.4, mid * 8.0) * (1.0 - ice); // Schollen nur im offenen Wasser
+
+        // offenes Wasser: dunkel, spiegelt den Himmel (Fresnel) und die Sonne
+        float ndv = max(dot(Nw, V), 0.0);
+        float fr = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+        vec3 R = reflect(-V, Nw);
+        vec3 sky = mix(scene.skyColor.rgb * 0.9, scene.skyColor.rgb * vec3(0.78, 0.86, 1.0), clamp(R.y, 0.0, 1.0));
+        vec3 deep = mix(vec3(0.030, 0.045, 0.050), vec3(0.010, 0.022, 0.032), mid);
+        vec3 waterCol = deep * (scene.ambient.rgb * 0.6 + scene.sunColor.rgb * 0.25) + sky * fr * 0.85;
+        float sunSpec = pow(max(dot(R, L), 0.0), 220.0) * (1.0 - scene.ambient.w);
+        waterCol += scene.sunColor.rgb * sunSpec * 1.6;
+        waterCol *= 1.0 - iceEdge * 0.35;
+
+        // Eis und Schollen: bläulich-weiß, mit Schnee bestäubt
+        float solid = max(ice, floe);
+        float dust = max(ice * smoothstep(-0.15, -0.9, iceLine), floeSnow);
+        dust = clamp(dust * (0.6 + 0.6 * fbm2(vWorldPos.xz * 1.7)), 0.0, 1.0);
+        vec3 iceCol = mix(vec3(0.55, 0.68, 0.78), vec3(0.84, 0.87, 0.93), dust);
+
+        albedo = mix(vec3(0.0), iceCol, solid);
+        N = normalize(mix(Nw, vec3(0.0, 1.0, 0.0), solid));
+        m.spec = mix(0.0, mix(0.5, 0.1, dust), solid);
+        m.gloss = mix(16.0, mix(60.0, 10.0, dust), solid);
+        gEmission += waterCol * (1.0 - solid);
+        gSnow = dust * solid;
     }
 
     // Lampenglas: tagsüber blass, nachts hell leuchtend
@@ -399,11 +505,12 @@ void main() {
     vec3 color = scene.cameraPos.w > 0.5 ? shadeDream(albedo, N, L, V, m, mat)
                                          : shadeRealistic(albedo, N, L, V, m, mat);
 
-    // ---- Winterdunst: die Ferne und der Rand der Welt verschwimmen im Himmel ----
+    // ---- Winterdunst: die Ferne und der Rand des geladenen Geländes verschwimmen im Himmel ----
     float distCam = length(vWorldPos - scene.cameraPos.xyz);
     float focus = length(scene.weather.xyz - scene.cameraPos.xyz);
     float haze = (1.0 - exp(-max(distCam - focus * 0.6, 0.0) * 0.003)) * 0.45;
-    float worldEdge = smoothstep(100.0, 147.0, max(abs(vWorldPos.x), abs(vWorldPos.z)));
+    // endlose Welt: am Rand der geladenen Chunks (mind. ~290 m um den Blickpunkt) in den Dunst übergehen
+    float worldEdge = smoothstep(200.0, 280.0, length(vWorldPos.xz - scene.weather.xz));
     float fog = clamp(max(haze * scene.skyColor.w, worldEdge), 0.0, 1.0);
     color = mix(color, scene.skyColor.rgb, fog);
     outColor = vec4(max(color, 0.0), 1.0);

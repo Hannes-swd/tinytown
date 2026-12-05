@@ -31,6 +31,7 @@ struct SceneUniforms {
     glm::vec4 camUp;
     glm::vec4 weather;   // xyz = Kameraziel, w = Schneefall-Stärke
     glm::vec4 skyColor;  // rgb = Himmel/Dunst, w = Dunst-Stärke
+    glm::vec4 build[kMaxBuildSites * 2]; // Bauanimation (Anzahl in screen.w), siehe FrameParams::buildSites
 };
 
 // Punktlichter auf der Grafikkarte: Liste + Raster über die Stadt. Jede Rasterzelle kennt
@@ -92,6 +93,8 @@ struct PipelineDesc {
     bool positionOnly = false; // Schattenpass braucht keine Normalen
     bool additive = false;     // Leuchten: Farbe addieren, Tiefe nur testen
     bool alphaBlend = false;   // Partikel: halbtransparent mischen, Tiefe nur testen
+    VkCompareOp depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL; // GREATER: nur verdeckte Stellen (Röntgenblick)
+    const VkSpecializationInfo* fragSpec = nullptr;         // Konstanten für den Fragment-Shader
 };
 
 VkPipeline buildPipeline(VkDevice device, VkPipelineLayout layout, const PipelineDesc& desc,
@@ -108,6 +111,7 @@ VkPipeline buildPipeline(VkDevice device, VkPipelineLayout layout, const Pipelin
         stages[stageCount].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[stageCount].module = desc.frag;
         stages[stageCount].pName = "main";
+        stages[stageCount].pSpecializationInfo = desc.fragSpec;
         ++stageCount;
     }
 
@@ -159,7 +163,7 @@ VkPipeline buildPipeline(VkDevice device, VkPipelineLayout layout, const Pipelin
     VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depthStencil.depthTestEnable = VK_TRUE;
     depthStencil.depthWriteEnable = (desc.additive || desc.alphaBlend) ? VK_FALSE : VK_TRUE;
-    depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    depthStencil.depthCompareOp = desc.depthCompare;
 
     VkPipelineColorBlendAttachmentState blendAttachment{};
     blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
@@ -275,6 +279,8 @@ Renderer::~Renderer() {
     vkDestroyPipeline(device, m_shadowPipeline, nullptr);
     vkDestroyPipeline(device, m_glowPipeline, nullptr);
     vkDestroyPipeline(device, m_particlePipeline, nullptr);
+    vkDestroyPipeline(device, m_ghostPipeline, nullptr);
+    vkDestroyPipeline(device, m_ghostHiddenPipeline, nullptr);
     vkDestroyPipelineLayout(device, m_pipelineLayout, nullptr);
     vkDestroyDescriptorPool(device, m_descriptorPool, nullptr);
     vkDestroyDescriptorSetLayout(device, m_setLayout, nullptr);
@@ -541,6 +547,21 @@ void Renderer::createPipelines() {
     vkDestroyShaderModule(device, partFrag, nullptr);
     vkDestroyShaderModule(device, partVert, nullptr);
 
+    // Formen-Werkzeug: durchsichtiger Kasten (Ecken wie die Szene, eigener einfacher Fragment-Shader)
+    VkShaderModule ghostFrag = loadShader(device, "ghost.frag.spv");
+    PipelineDesc ghostDesc = sceneDesc;
+    ghostDesc.frag = ghostFrag;
+    ghostDesc.alphaBlend = true;
+    m_ghostPipeline = buildPipeline(device, m_pipelineLayout, ghostDesc, m_pipelineCache);
+    // Dieselben Kästen, wo sie hinter Häusern liegen: schwach durchscheinend (Konstante 0 = verdeckt)
+    const VkSpecializationMapEntry hiddenEntry{0, 0, sizeof(VkBool32)};
+    const VkBool32 hiddenValue = VK_TRUE;
+    const VkSpecializationInfo hiddenSpec{1, &hiddenEntry, sizeof(VkBool32), &hiddenValue};
+    ghostDesc.depthCompare = VK_COMPARE_OP_GREATER;
+    ghostDesc.fragSpec = &hiddenSpec;
+    m_ghostHiddenPipeline = buildPipeline(device, m_pipelineLayout, ghostDesc, m_pipelineCache);
+    vkDestroyShaderModule(device, ghostFrag, nullptr);
+
     vkDestroyShaderModule(device, shadowVert, nullptr);
     vkDestroyShaderModule(device, fastFrag, nullptr);
     vkDestroyShaderModule(device, sceneVert, nullptr);
@@ -672,6 +693,11 @@ void Renderer::updateSceneUniforms(FrameData& frame, const FrameParams& params) 
     u.camUp = glm::vec4(view[0][1], view[1][1], view[2][1], 0.0f);
     u.weather = glm::vec4(params.camera.target, params.snowfall);
     u.skyColor = glm::vec4(params.skyColor, params.haze);
+    const size_t sites = std::min(params.buildSites.size() / 2, static_cast<size_t>(kMaxBuildSites));
+    for (size_t i = 0; i < sites * 2; ++i) {
+        u.build[i] = params.buildSites[i];
+    }
+    u.screen.w = static_cast<float>(sites);
     std::memcpy(frame.sceneUniforms.mapped, &u, sizeof(u));
 
     // Punktlichter in die Rasterzellen eintragen, die sie erreichen
@@ -773,7 +799,10 @@ void Renderer::drawFrame(const FrameParams& params, std::span<const SceneObject>
 void Renderer::drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> objects, DrawPass pass) {
     MeshHandle bound = kInvalidMesh;
     for (const SceneObject& object : objects) {
-        const DrawPass objectPass = object.glow ? DrawPass::Glow : (object.particles ? DrawPass::Particles : DrawPass::Solid);
+        const DrawPass objectPass = object.glow        ? DrawPass::Glow
+                                    : object.particles ? DrawPass::Particles
+                                    : object.ghost     ? DrawPass::Ghost
+                                                       : DrawPass::Solid;
         if (objectPass != pass) {
             continue;
         }
@@ -890,6 +919,11 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
     // Rauch und Schneeflocken: nach allem Festen, halbtransparent
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_particlePipeline);
     drawObjects(cmd, objects, DrawPass::Particles);
+    // Durchsichtige Vorschau-Kästen (Formen-Werkzeug): erst die verdeckten Teile schwach, dann die sichtbaren
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ghostHiddenPipeline);
+    drawObjects(cmd, objects, DrawPass::Ghost);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_ghostPipeline);
+    drawObjects(cmd, objects, DrawPass::Ghost);
     // Leuchtsterne der Lampen: zuletzt, Farbe wird addiert
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_glowPipeline);
     drawObjects(cmd, objects, DrawPass::Glow);

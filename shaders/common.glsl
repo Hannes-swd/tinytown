@@ -12,7 +12,23 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 camUp;
     vec4 weather;     // xyz: Kameraziel (Mitte des Schneefalls), w: Schneefall-Stärke 0..1
     vec4 skyColor;    // rgb: Himmel/Dunst (linear), w: Dunst-Stärke
+    vec4 build[48];   // Bauanimation: je Baustelle (Mitte x/z, Achse x), (halbe Größe, Baukante y, Boden y); Anzahl in screen.w
 } scene;
+
+// Bauanimation: das Haus wächst von unten. < 0 = liegt in einer Baustelle über der Baukante (nicht zeichnen)
+float buildClip(vec3 p) {
+    int n = int(scene.screen.w + 0.5);
+    float clip = 1.0;
+    for (int i = 0; i < n; ++i) {
+        vec4 a = scene.build[i * 2];
+        vec4 b = scene.build[i * 2 + 1];
+        vec2 d = p.xz - a.xy;
+        if (abs(dot(d, a.zw)) < b.x && abs(dot(d, vec2(-a.w, a.z))) < b.y) {
+            clip = min(clip, b.z - p.y);
+        }
+    }
+    return clip;
+}
 
 // Leichtes Wiegen im Wind: je höher über dem Fuß des Objekts, desto stärker.
 // worldPos: Position nach Instanz-Transformation, base: Fußpunkt der Instanz, wind: Stärke

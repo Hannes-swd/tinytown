@@ -13,7 +13,6 @@ constexpr float kMinPitch = glm::radians(8.0f);
 constexpr float kMaxPitch = glm::radians(86.0f);
 constexpr float kMinDistance = 4.0f;
 constexpr float kMaxDistance = 160.0f;
-constexpr float kWorldLimit = 120.0f; // Ziel bleibt über dem Spielfeld
 
 constexpr float kMouseRotateSpeed = 0.006f; // Radiant pro Pixel
 constexpr float kMousePanSpeed = 0.0016f;   // Anteil der Entfernung pro Pixel
@@ -58,8 +57,6 @@ glm::vec3 CameraController::groundRight(float yaw) const {
 void CameraController::clampGoal() {
     m_goal.pitch = std::clamp(m_goal.pitch, kMinPitch, kMaxPitch);
     m_goal.distance = std::clamp(m_goal.distance, kMinDistance, kMaxDistance);
-    m_goal.target.x = std::clamp(m_goal.target.x, -kWorldLimit, kWorldLimit);
-    m_goal.target.z = std::clamp(m_goal.target.z, -kWorldLimit, kWorldLimit);
 }
 
 void CameraController::handleEvent(const SDL_Event& event) {
@@ -134,6 +131,12 @@ void CameraController::update(float dt) {
     m_current.pitch = approach(m_current.pitch, m_goal.pitch, t);
     // Zoom logarithmisch interpolieren, damit nah und fern gleich weich wirkt
     m_current.distance = std::exp(approach(std::log(m_current.distance), std::log(m_goal.distance), t));
+    // Blickpunkt auf der Geländehöhe (Hügel)
+    if (m_ground) {
+        const float gy = m_ground(glm::vec2(m_current.target.x, m_current.target.z));
+        m_goal.target.y = gy;
+        m_current.target.y = approach(m_current.target.y, gy, 1.0f - std::exp(-6.0f * dt));
+    }
 
     // Nicht in Häuser fliegen: Steht die Kamera tief neben/über einem Haus, wird sie sanft
     // über das Dach gehoben. Häuser zwischen Kamera und Blickpunkt stören nicht (kein Heranziehen).

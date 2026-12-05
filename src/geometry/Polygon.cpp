@@ -1,6 +1,7 @@
 #include "geometry/Polygon.h"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 
 namespace tt {
@@ -157,6 +158,111 @@ Polyline removeDuplicatePoints(const Polyline& polygon, float epsilon) {
         out.pop_back();
     }
     return out;
+}
+
+namespace {
+
+float pointSegmentDistance(glm::vec2 p, glm::vec2 a, glm::vec2 b) {
+    const glm::vec2 ab = b - a;
+    const float len2 = glm::dot(ab, ab);
+    const float t = len2 > 1e-12f ? std::clamp(glm::dot(p - a, ab) / len2, 0.0f, 1.0f) : 0.0f;
+    return glm::distance(p, a + ab * t);
+}
+
+// Kreuzen sich die Strecken echt (nicht nur an den Enden)?
+bool segmentsCross(glm::vec2 a, glm::vec2 b, glm::vec2 c, glm::vec2 d) {
+    const float d1 = cross2(b - a, c - a);
+    const float d2 = cross2(b - a, d - a);
+    const float d3 = cross2(d - c, a - c);
+    const float d4 = cross2(d - c, b - c);
+    return ((d1 > 0.0f && d2 < 0.0f) || (d1 < 0.0f && d2 > 0.0f)) && ((d3 > 0.0f && d4 < 0.0f) || (d3 < 0.0f && d4 > 0.0f));
+}
+
+} // namespace
+
+float segmentDistance(glm::vec2 a, glm::vec2 b, glm::vec2 c, glm::vec2 d) {
+    if (segmentsCross(a, b, c, d)) {
+        return 0.0f;
+    }
+    return std::min({pointSegmentDistance(a, c, d), pointSegmentDistance(b, c, d), pointSegmentDistance(c, a, b),
+                     pointSegmentDistance(d, a, b)});
+}
+
+bool isSimplePolygon(const Polyline& polygon) {
+    const size_t n = polygon.size();
+    if (n < 3) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1; j < n; ++j) {
+            const bool adjacent = j == i + 1 || (i == 0 && j == n - 1);
+            if (adjacent) {
+                continue;
+            }
+            if (segmentDistance(polygon[i], polygon[(i + 1) % n], polygon[j], polygon[(j + 1) % n]) < 1e-3f) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool polygonsOverlap(const Polyline& a, const Polyline& b) {
+    if (a.size() < 3 || b.size() < 3) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        for (size_t j = 0; j < b.size(); ++j) {
+            if (segmentsCross(a[i], a[(i + 1) % a.size()], b[j], b[(j + 1) % b.size()])) {
+                return true;
+            }
+        }
+    }
+    // Keine Kreuzung: eins liegt ganz im anderen (Mitte einer Kante prüfen, Ecken können auf dem Rand liegen)
+    auto anyInside = [](const Polyline& p, const Polyline& q) {
+        for (size_t i = 0; i < p.size(); ++i) {
+            if (pointInPolygon(q, (p[i] + p[(i + 1) % p.size()]) * 0.5f) || pointInPolygon(q, p[i])) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return anyInside(a, b) || anyInside(b, a);
+}
+
+bool polygonsTouch(const Polyline& a, const Polyline& b, float tol) {
+    if (polygonsOverlap(a, b)) {
+        return true;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        for (size_t j = 0; j < b.size(); ++j) {
+            if (segmentDistance(a[i], a[(i + 1) % a.size()], b[j], b[(j + 1) % b.size()]) <= tol) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+Polyline removeCollinearPoints(const Polyline& polygon, float epsilon) {
+    Polyline p = removeDuplicatePoints(polygon, epsilon);
+    bool changed = true;
+    while (changed && p.size() > 3) {
+        changed = false;
+        for (size_t i = 0; i < p.size(); ++i) {
+            const glm::vec2 a = p[(i + p.size() - 1) % p.size()];
+            const glm::vec2 b = p[i];
+            const glm::vec2 c = p[(i + 1) % p.size()];
+            // Abstand von b zur Geraden a-c
+            const float len = glm::distance(a, c);
+            if (len > 1e-6f && std::abs(cross2(c - a, b - a)) / len < epsilon && glm::dot(b - a, c - b) > 0.0f) {
+                p.erase(p.begin() + static_cast<std::ptrdiff_t>(i));
+                changed = true;
+                break;
+            }
+        }
+    }
+    return p;
 }
 
 } // namespace tt

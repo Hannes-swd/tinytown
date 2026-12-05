@@ -920,6 +920,10 @@ make_evergreen_bush("bush", 4)
 make_berry_bush("bush_berry", 8)
 make_ivy("ivy_patch", 6)
 
+# Garten-Anbauten (eigene Datei, nutzt den Baukasten oben)
+import os
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "garden_kit.py"), encoding="utf-8").read())
+
 bpy.ops.export_scene.gltf(
     filepath=OUT,
     export_format="GLB",

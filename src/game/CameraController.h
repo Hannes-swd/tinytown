@@ -35,6 +35,8 @@ public:
     // (über dem Dach eines Hauses, sonst 0). Die Kamera wird dann sanft angehoben, nie herangezogen.
     using Collider = std::function<float(glm::vec2 groundPos)>;
     void setCollider(Collider collider) { m_collider = std::move(collider); }
+    // Bodenhöhe (Gelände): der Blickpunkt folgt ihr weich
+    void setGround(Collider ground) { m_ground = std::move(ground); }
 
     Camera camera() const;
     float distance() const { return m_current.distance; }
@@ -60,6 +62,7 @@ private:
     bool m_rotating = false;
     bool m_panning = false;
     Collider m_collider;
+    Collider m_ground;
     float m_lift = 0.0f; // aktuelles Anheben über Häuser
 };
 

@@ -24,6 +24,9 @@ const int MAT_ICE = 18;      // Eiszapfen: glasig, glänzend
 const int MAT_SNOW = 19;     // Schneedecke (eigene Geometrie auf Dächern)
 const int MAT_BARK = 20;     // Baumrinde mit Längsfurchen
 const int MAT_NEEDLE = 21;   // Nadeln/Blätter
+const int MAT_TURF = 22;     // geräumter Kunstrasen mit Mähstreifen (kaum Schnee)
+const int MAT_CLEARGLASS = 23; // klares Glas: wird im Raster ausgespart, damit man hineinsieht
+const int MAT_WATER = 24;      // Fluss mit Eisrand
 
 // ---------------------------------------------------------------------------
 // Rauschen und Zellen in 2D
@@ -196,6 +199,14 @@ MatOut evalMaterial(int m, vec2 uv, vec3 wp, vec3 base) {
         o.albedo = c * mix(1.0, 0.82, repair);
         o.height = speck;
         o.relief = 0.001;
+        o.spec = 0.03;
+    } else if (m == MAT_TURF) {
+        float stripe = step(0.5, fract(uv.x / 3.0));
+        float fine = n2(uv * 60.0);
+        float worn = smoothstep(0.55, 0.8, fbm2(uv * 0.25));
+        o.albedo = base * mix(0.9, 1.07, stripe) * (0.88 + 0.24 * fine) * mix(1.0, 0.9, worn);
+        o.height = fine;
+        o.relief = 0.0008;
         o.spec = 0.03;
     } else if (m == MAT_GRASS) {
         float big = fbm2(uv * 0.18);

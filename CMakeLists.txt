@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.25)
+﻿cmake_minimum_required(VERSION 3.25)
 project(TinyTown LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -78,7 +78,8 @@ set(SHADER_SOURCES
     shaders/glow.vert
     shaders/glow.frag
     shaders/particles.vert
-    shaders/particles.frag)
+    shaders/particles.frag
+    shaders/ghost.frag)
 
 set(SHADER_INCLUDES
     shaders/common.glsl
@@ -101,7 +102,7 @@ foreach(src ${SHADER_SOURCES})
     list(APPEND SHADER_BINARIES ${out})
 endforeach()
 
-# Schnelle Variante des Szenen-Shaders (Fenster ohne Zimmer) für den sofortigen Start
+# Schnelle Variante des Szenen-Shaders (Fenster ohne Zimmer) fÃ¼r den sofortigen Start
 set(fast_out ${SHADER_OUT_DIR}/scene_fast.frag.spv)
 add_custom_command(
     OUTPUT  ${fast_out}
@@ -120,6 +121,8 @@ add_executable(TinyTown
     src/game/CameraController.cpp
     src/game/BuildTools.h
     src/game/BuildTools.cpp
+    src/game/Construction.h
+    src/game/Construction.cpp
     src/game/Picking.h
     src/city/RoadNetwork.h
     src/city/RoadNetwork.cpp
@@ -130,19 +133,29 @@ add_executable(TinyTown
     src/city/HouseBuilder.h
     src/city/HouseBuilder.cpp
     src/city/HouseLayout.h
+    src/city/GardenAddons.cpp
     src/city/HouseLayout.cpp
+    src/city/HouseShape.h
+    src/city/HouseShape.cpp
     src/city/Lots.h
     src/city/Lots.cpp
+    src/city/Civic.cpp
+    src/city/Terrain.cpp
+    src/city/Bridges.cpp
     src/geometry/Polyline.h
     src/geometry/Polyline.cpp
     src/geometry/Clipping.h
     src/geometry/Clipping.cpp
     src/geometry/Polygon.h
     src/geometry/Polygon.cpp
+    src/geometry/Skeleton.h
+    src/geometry/Skeleton.cpp
     src/geometry/Mesh.h
     src/geometry/Mesh.cpp
     src/ui/Ui.h
     src/ui/Ui.cpp
+    src/ui/Icons.h
+    src/ui/Icons.cpp
     src/render/VkCheck.h
     src/render/VmaImpl.cpp
     src/render/GpuResources.h

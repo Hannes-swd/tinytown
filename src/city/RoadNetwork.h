@@ -2,6 +2,7 @@
 
 #include "geometry/Mesh.h"
 #include "geometry/Polyline.h"
+#include "city/Terrain.h"
 
 #include <cstdint>
 #include <map>
@@ -90,12 +91,37 @@ public:
     struct Lamp {
         glm::vec2 position{0.0f};
         glm::vec2 facing{1.0f, 0.0f};
+        uint32_t edge = 0;   // Straße, zu der die Laterne gehört
+        float height = 0.0f; // Höhe der Fahrbahn daneben
     };
     const std::vector<Lamp>& lamps() const { return m_lamps; }
     const MeshData& mesh() const { return m_mesh; }
 
+    // --- Höhen ------------------------------------------------------------
+    // Straßen folgen dem Gelände: Stufen werden zu Rampen (höchstens ~10 %), über Flüssen
+    // entstehen Brücken mit Auffahrten. Gelände setzen bzw. nach Änderungen am Gelände aufrufen.
+    void updateHeights(const Terrain* terrain);
+    float nodeHeight(uint32_t node) const;
+    // Höhe der Fahrbahn auf einem Straßenstück (arc = Abstand vom Anfang entlang des Pfads)
+    float heightOnEdge(uint32_t edge, float arc) const;
+    // Boden folgt der Fahrbahn (Damm/Einschnitt), außer unter Brücken
+    std::vector<Terrain::Corridor> corridors() const;
+    // Brücke: Stück einer Straße über einem Fluss (Fahrbahnmitte mit Höhen, inkl. Widerlager)
+    struct Bridge {
+        uint32_t edge = 0;
+        RoadType type = RoadType::Street;
+        float width = 7.0f;
+        Polyline path;
+        std::vector<float> heights;
+        float deck = 0.0f;      // Höhe der Fahrbahn an den Enden des Wasserfelds
+        float waterStart = 0.0f; // Bogenlänge entlang path, ab der Wasser/Ufer darunter liegt
+        float waterEnd = 0.0f;
+    };
+    const std::vector<Bridge>& bridges() const { return m_bridges; }
+
     // Wird bei jeder Änderung erhöht.
     uint32_t version() const { return m_version; }
+    const std::map<uint32_t, Edge>& edges() const { return m_edges; }
 
 private:
     uint32_t addNode(glm::vec2 position);
@@ -119,7 +145,27 @@ private:
     std::vector<Polyline> m_areas;
     std::vector<Lamp> m_lamps;
     void placeLamps();
-    MeshData m_mesh;
+    void applyHeights();
+    MeshData m_mesh;      // mit Höhen
+    MeshData m_flatMesh;  // ohne Höhen (aus rebuild)
+    std::vector<Lamp> m_flatLamps;
+    struct MeshPart {
+        size_t vBegin = 0, vEnd = 0, iBegin = 0, iEnd = 0;
+        uint32_t edge = 0; // Fahrbahn (Höhe entlang der Straße) ...
+        uint32_t node = 0; // ... oder Kreuzungsfläche (Höhe des Knotens)
+        Polyline left, right; // Fahrbahnränder (nur Fahrbahnen): dort hängen die Seitenwände
+    };
+    std::vector<MeshPart> m_parts;
+    struct Profile {
+        Polyline samples;           // Mittellinie, etwa alle 1 m
+        std::vector<float> arcs;
+        std::vector<float> heights;
+        std::vector<uint8_t> bridge; // je Segment
+    };
+    std::map<uint32_t, Profile> m_profiles;
+    std::map<uint32_t, float> m_nodeHeights;
+    std::vector<Bridge> m_bridges;
+    const Terrain* m_terrain = nullptr;
 };
 
 } // namespace tt
