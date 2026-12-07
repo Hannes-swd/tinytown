@@ -77,6 +77,32 @@ public:
 
     Snap snapToRoad(glm::vec2 p, float radius) const;
 
+    // --- Bearbeiten: Punkte verschieben -----------------------------------
+    // Knoten (Ende, Kreuzung, Einmündung) in der Nähe, 0 = keiner
+    uint32_t nodeAt(glm::vec2 p, float radius) const { return nodeNear(p, radius); }
+    glm::vec2 nodePosition(uint32_t node) const { return m_nodes.at(node).position; }
+    // Zustand vor dem Ziehen merken und wiederherstellen
+    struct EditBackup {
+        std::map<uint32_t, Node> nodes;
+        std::map<uint32_t, Edge> edges;
+    };
+    EditBackup backup() const { return {m_nodes, m_edges}; }
+    void restore(const EditBackup& b);
+    // Geplante Änderung (noch nicht übernommen): neue Pfade der betroffenen Straßen, ok = keine Überschneidung
+    struct EditPlan {
+        bool ok = false;
+        std::vector<std::pair<uint32_t, Polyline>> paths;
+        uint32_t node = 0; // verschobener Knoten (0 = keiner)
+        glm::vec2 nodePos{0.0f};
+    };
+    // Knoten verschieben: angeschlossene Straßen biegen sich linear auslaufend mit (Gerade bleibt Gerade)
+    EditPlan planMoveNode(uint32_t node, glm::vec2 to) const;
+    // Straße an der Stelle arc (Bogenlänge) um delta ziehen: wird zum Bogen, die Enden bleiben
+    EditPlan planBend(uint32_t edge, float arc, glm::vec2 delta) const;
+    void applyEdit(const EditPlan& plan);
+    // Verschiebung des Straßenpunkts nahe p zwischen zwei Zuständen (für Grundstücksecken am Rand)
+    glm::vec2 displacement(const EditBackup& before, glm::vec2 p, float radius) const;
+
     // --- Abgeleitete Geometrie (nach jeder Änderung neu berechnet) ---------
     // Ränder der Fahrbahn, an denen Grundstücke einrasten.
     const std::vector<Boundary>& boundaries() const { return m_boundaries; }

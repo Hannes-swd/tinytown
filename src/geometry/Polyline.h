@@ -19,6 +19,10 @@ Polyline sampleCatmullRom(const std::vector<glm::vec2>& points, float step);
 // (die Kurve wird dort in getrennte Stücke geteilt).
 Polyline samplePath(const std::vector<glm::vec2>& points, const std::vector<bool>& sharp, float step);
 
+// Punkte strikt zwischen p1 und p2 auf der Catmull-Rom-Kurve p0-p1-p2-p3 (ca. alle `step` Meter).
+// Für eine gerade Ecke am Anfang p0 = 2*p1 - p2, am Ende p3 = 2*p2 - p1 übergeben.
+Polyline curveInterior(glm::vec2 p0, glm::vec2 p1, glm::vec2 p2, glm::vec2 p3, float step);
+
 float polylineLength(const Polyline& line);
 
 // Kürzt den Linienzug am Anfang bzw. Ende um `distance` Meter.

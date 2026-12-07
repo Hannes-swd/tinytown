@@ -9,7 +9,7 @@ enum class Icon {
     // Kategorien der Leiste
     Select, Road, House, Civic, Tree, Mountain, Water, Demolish, View,
     // Transport
-    Alley, Street, Avenue,
+    Alley, Street, Avenue, CurveMode, CornerMode, Plaza, Roundabout, StarPlaza,
     // Gebäude
     Lot, Grow, Palette,
     // Öffentlich

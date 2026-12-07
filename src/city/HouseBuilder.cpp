@@ -835,6 +835,51 @@ SlopeFrame slopeFrame(glm::vec3 n) {
     return s;
 }
 
+// Nach oben zeigende Normale einer ebenen Fläche (Newell)
+glm::vec3 upNormal(const std::vector<glm::vec3>& pts) {
+    glm::vec3 n(0.0f);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        n += glm::cross(pts[i], pts[(i + 1) % pts.size()]);
+    }
+    n = glm::normalize(n);
+    return n.y < 0.0f ? -n : n;
+}
+
+// Fläche mit Wicklung passend zur gewünschten Außenrichtung
+void orientedPolygon(Builder& b, std::vector<glm::vec3> pts, glm::vec3 outward, Role role) {
+    glm::vec3 n(0.0f);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        n += glm::cross(pts[i], pts[(i + 1) % pts.size()]);
+    }
+    if (glm::dot(n, outward) < 0.0f) {
+        std::reverse(pts.begin(), pts.end());
+    }
+    b.polygon(pts, glm::normalize(outward), role);
+}
+
+// Fuge an einer Außenkante zwischen zwei Dachplatten (First, Grat, Mansard-Knick) von p0 nach p1.
+// Platten (Dicke thA/thB) und ihre Schneedecke sind entlang der eigenen Normale aufgesetzt und klaffen an
+// solchen Kanten V-förmig auseinander: dort sah man dunkle Plattenkanten, die sich fast deckungsgleich
+// schnitten (Flackern). Ein flacher Wulst (Schnee, bei steilen Flächen Deckung) schließt die Fuge.
+void roofSeam(Builder& b, glm::vec3 p0, glm::vec3 p1, glm::vec3 nA, glm::vec3 nB, float thA, float thB) {
+    if (glm::distance(p0, p1) < 0.05f || glm::dot(nA, nB) > 0.9995f) {
+        return;
+    }
+    const bool snowA = nA.y > 0.5f;
+    const bool snowB = nB.y > 0.5f;
+    const glm::vec3 oA = nA * (thA + (snowA ? Builder::kRoofSnow * nA.y : 0.0f));
+    const glm::vec3 oB = nB * (thB + (snowB ? Builder::kRoofSnow * nB.y : 0.0f));
+    const glm::vec3 mid = glm::normalize(nA + nB);
+    const float lift = std::max(glm::dot(oA, mid), glm::dot(oB, mid)) + 0.05f;
+    const glm::vec3 oT = mid * lift;
+    const Role role = snowA && snowB ? Role::Snow : Role::Roof;
+    const glm::vec3 dir = glm::normalize(p1 - p0);
+    orientedPolygon(b, {p0 + oA, p1 + oA, p1 + oT, p0 + oT}, glm::normalize(nA + mid), role);
+    orientedPolygon(b, {p0 + oT, p1 + oT, p1 + oB, p0 + oB}, glm::normalize(nB + mid), role);
+    orientedPolygon(b, {p0, p0 + oA, p0 + oT, p0 + oB}, -dir, role);
+    orientedPolygon(b, {p1, p1 + oA, p1 + oT, p1 + oB}, dir, role);
+}
+
 // Gaube: Vorderwand bei p (auf der Deckung), läuft hangaufwärts in die Dachfläche hinein.
 // Rückgabe: Mitte (lokal) zum Anklicken
 glm::vec3 buildDormer(Builder& b, glm::vec3 p, const SlopeFrame& s, float h, float back) {
@@ -1755,7 +1800,8 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
         float bAl[2]; // Knick entlang
         float r[2];   // Firstenden
         for (int e = 0; e < 2; ++e) {
-            eA[e] = open[e] ? aw[e] : aw[e] + sgn[e] * eo;
+            const bool toNeighbour = !extended[e] && spec.attached[static_cast<size_t>(endFacade[e])];
+            eA[e] = open[e] ? aw[e] : aw[e] + sgn[e] * (toNeighbour ? 0.0f : eo); // kein Überstand zum Nachbarn
             bAl[e] = open[e] ? aw[e] : aw[e] - sgn[e] * d;
             r[e] = open[e] ? aw[e] : bAl[e] - sgn[e] * bC;
         }
@@ -1764,7 +1810,10 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
             r[0] = mid - 0.05f;
             r[1] = mid + 0.05f;
         }
-        auto E = [&](int e, float c) { return L(eA[e], c * (halfAcross + eo), wallTop - 0.05f); };
+        auto E = [&](int e, float c) {
+            const bool toNeighbour = spec.attached[static_cast<size_t>(sideFacade[c > 0.0f ? 1 : 0])];
+            return L(eA[e], c * (halfAcross + (toNeighbour ? 0.0f : eo)), wallTop - 0.05f);
+        };
         auto B = [&](int e, float c) { return L(bAl[e], c * bC, yb); };
         // steiler unterer Teil
         b.slab({E(0, -1), E(1, -1), B(1, -1), B(0, -1)}, th, Role::Roof);
@@ -1786,6 +1835,30 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
         if (!open[1]) {
             b.slab({B(1, -1), B(1, 1), R1}, th * 0.7f, Role::Roof);
         }
+        // Fugen an Knick, Graten und First schließen
+        {
+            const float tu = th * 0.7f;
+            const glm::vec3 nS0 = upNormal({E(0, -1), E(1, -1), B(1, -1), B(0, -1)});
+            const glm::vec3 nS1 = upNormal({E(1, 1), E(0, 1), B(0, 1), B(1, 1)});
+            const glm::vec3 nU0 = upNormal({B(0, -1), B(1, -1), R1, R0});
+            const glm::vec3 nU1 = upNormal({B(1, 1), B(0, 1), R0, R1});
+            roofSeam(b, B(0, -1), B(1, -1), nS0, nU0, th, tu);
+            roofSeam(b, B(0, 1), B(1, 1), nS1, nU1, th, tu);
+            roofSeam(b, R0, R1, nU0, nU1, tu, tu);
+            for (int e = 0; e < 2; ++e) {
+                if (open[e]) {
+                    continue;
+                }
+                const glm::vec3 R = e == 0 ? R0 : R1;
+                const glm::vec3 nE = upNormal({E(e, 1), E(e, -1), B(e, -1), B(e, 1)});
+                const glm::vec3 nUE = upNormal({B(e, 1), B(e, -1), R});
+                roofSeam(b, E(e, -1), B(e, -1), nS0, nE, th, th);
+                roofSeam(b, E(e, 1), B(e, 1), nS1, nE, th, th);
+                roofSeam(b, B(e, -1), B(e, 1), nE, nUE, th, tu);
+                roofSeam(b, B(e, -1), R, nU0, nUE, tu, tu);
+                roofSeam(b, B(e, 1), R, nU1, nUE, tu, tu);
+            }
+        }
         ridgeY = yb + ridgeH2;
         // Eiszapfen an den Traufen
         const float ey = wallTop - 0.07f;
@@ -1805,11 +1878,19 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
         };
     } else {
         const float ridgeH = halfAcross * tanPitch;
-        const float eaveY = wallTop - o * tanPitch;
         ridgeY = wallTop + ridgeH;
-        float ea[2]; // Traufe entlang (geschlossene Enden mit Überstand)
+        // Überstand je Seite: zum angebauten Nachbarn keiner – sonst steckt das Dach in dessen Wand bzw. Dach
+        // (flackert) und zwischen den Häusern bleibt eine schneefreie Fuge
+        float oSide[2]; // Traufseiten quer -/+
+        float eaveYS[2];
+        for (int s = 0; s < 2; ++s) {
+            oSide[s] = spec.attached[static_cast<size_t>(sideFacade[s])] ? 0.0f : o;
+            eaveYS[s] = wallTop - oSide[s] * tanPitch;
+        }
+        float ea[2]; // Traufe entlang (geschlossene Enden mit Überstand, nicht zum Nachbarn)
         for (int e = 0; e < 2; ++e) {
-            ea[e] = open[e] ? aw[e] : aw[e] + sgn[e] * o;
+            const bool toNeighbour = !extended[e] && spec.attached[static_cast<size_t>(endFacade[e])];
+            ea[e] = open[e] ? aw[e] : aw[e] + sgn[e] * (toNeighbour ? 0.0f : o);
         }
         // Beim Treppengiebel endet das Dach vorne hinter der Giebelmauer
         const bool stepped = !alongX && rc.stepped && !extended[0] && !coveredLocal(0, 0.0f, halfAcross);
@@ -1824,7 +1905,10 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
                 r[0] = mid - 0.05f;
                 r[1] = mid + 0.05f;
             }
-            auto E = [&](int e, float c) { return L(ea[e], c * (halfAcross + o), eaveY); };
+            auto E = [&](int e, float c) {
+                const int s = c > 0.0f ? 1 : 0;
+                return L(ea[e], c * (halfAcross + oSide[s]), eaveYS[s]);
+            };
             const glm::vec3 R0 = L(r[0], 0.0f, ridgeY);
             const glm::vec3 R1 = L(r[1], 0.0f, ridgeY);
             b.slab({E(0, -1), E(1, -1), R1, R0}, th, Role::Roof);
@@ -1835,6 +1919,19 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
             if (!open[1]) {
                 b.slab({E(1, -1), E(1, 1), R1}, th, Role::Roof);
             }
+            // Fugen an First und Graten schließen
+            const glm::vec3 nS0 = upNormal({E(0, -1), E(1, -1), R1, R0});
+            const glm::vec3 nS1 = upNormal({E(1, 1), E(0, 1), R0, R1});
+            roofSeam(b, R0, R1, nS0, nS1, th, th);
+            for (int e = 0; e < 2; ++e) {
+                if (open[e]) {
+                    continue;
+                }
+                const glm::vec3 R = e == 0 ? R0 : R1;
+                const glm::vec3 nE = upNormal({E(e, 1), E(e, -1), R});
+                roofSeam(b, E(e, -1), R, nS0, nE, th, th);
+                roofSeam(b, E(e, 1), R, nS1, nE, th, th);
+            }
         } else {
             if (stepped) {
                 a0 = -halfAlong + 0.3f;
@@ -1842,10 +1939,18 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
             const float a1 = ea[1];
             for (int side = -1; side <= 1; side += 2) {
                 const float s = static_cast<float>(side);
-                b.slab({L(a0, s * (halfAcross + o), eaveY), L(a1, s * (halfAcross + o), eaveY),
+                const int si = side > 0 ? 1 : 0;
+                b.slab({L(a0, s * (halfAcross + oSide[si]), eaveYS[si]), L(a1, s * (halfAcross + oSide[si]), eaveYS[si]),
                         L(a1, 0.0f, ridgeY), L(a0, 0.0f, ridgeY)},
                        th, Role::Roof);
             }
+            // Fuge am First schließen
+            roofSeam(b, L(a0, 0.0f, ridgeY), L(a1, 0.0f, ridgeY),
+                     upNormal({L(a0, -(halfAcross + oSide[0]), eaveYS[0]), L(a1, -(halfAcross + oSide[0]), eaveYS[0]),
+                               L(a1, 0.0f, ridgeY)}),
+                     upNormal({L(a0, halfAcross + oSide[1], eaveYS[1]), L(a1, halfAcross + oSide[1], eaveYS[1]),
+                               L(a1, 0.0f, ridgeY)}),
+                     th, th);
             // Giebel: Dreiecke in Wandfarbe (nicht an offenen Enden), vorne evtl. als Treppengiebel
             for (int e = 0; e < 2; ++e) {
                 if (open[e]) {
@@ -1877,17 +1982,66 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
         }
         surfaceY = [=](float across) { return wallTop + ridgeH * (1.0f - std::abs(across) / halfAcross); };
 
-        // Eiszapfen an den Traufen (beim Walmdach auch an den Stirnseiten)
-        const float ey = eaveY - 0.01f;
+        // Eiszapfen an den Traufen (beim Walmdach auch an den Stirnseiten), nicht zum angebauten Nachbarn hin
         for (int s = 0; s < 2; ++s) {
             const float fs = sgn[s];
             const glm::vec3 outAcross = L(0.0f, fs, 0.0f) - L(0.0f, 0.0f, 0.0f);
-            icicleRow(L(a0 + 0.1f, fs * (halfAcross + o - 0.06f), ey), L(ea[1] - 0.1f, fs * (halfAcross + o - 0.06f), ey),
-                      outAcross, 0.6f, 30u + static_cast<uint32_t>(2 * s), sideFacade[s]);
-            if (rc.roof == RoofKind::Hip && !open[s]) {
+            const float ey = eaveYS[s] - 0.01f;
+            if (oSide[s] > 0.0f) {
+                icicleRow(L(a0 + 0.1f, fs * (halfAcross + o - 0.06f), ey), L(ea[1] - 0.1f, fs * (halfAcross + o - 0.06f), ey),
+                          outAcross, 0.6f, 30u + static_cast<uint32_t>(2 * s), sideFacade[s]);
+            }
+            const bool endToNeighbour = !extended[s] && spec.attached[static_cast<size_t>(endFacade[s])];
+            if (rc.roof == RoofKind::Hip && !open[s] && !endToNeighbour) {
+                const float eyEnd = wallTop - o * tanPitch - 0.01f;
                 const glm::vec3 outAlong = L(fs, 0.0f, 0.0f) - L(0.0f, 0.0f, 0.0f);
-                icicleRow(L(ea[s] - fs * 0.06f, -(halfAcross + o) + 0.1f, ey), L(ea[s] - fs * 0.06f, halfAcross + o - 0.1f, ey),
-                          outAlong, 0.6f, 40u + static_cast<uint32_t>(2 * s), extended[s] ? -1 : endFacade[s]);
+                icicleRow(L(ea[s] - fs * 0.06f, -(halfAcross + o) + 0.1f, eyEnd),
+                          L(ea[s] - fs * 0.06f, halfAcross + o - 0.1f, eyEnd), outAlong, 0.6f,
+                          40u + static_cast<uint32_t>(2 * s), extended[s] ? -1 : endFacade[s]);
+            }
+        }
+        // Schneewehe an der Traufe zum angebauten Nachbarn: füllt die Fuge zwischen den Dächern
+        // (gleich hoch: Schneekehle; Nachbar höher: Wehe an seiner Wand; Nachbar tiefer: Schneewulst)
+        const float cosP = std::cos(glm::radians(style.roofPitchDeg));
+        if (rc.roof != RoofKind::Hip && cosP > 0.5f) {
+            auto snowY = [&](float a) { return wallTop + (halfAcross - a) * tanPitch + th / cosP + Builder::kRoofSnow; };
+            auto face = [&](std::vector<glm::vec3> pts, glm::vec3 outward) {
+                glm::vec3 n(0.0f);
+                for (size_t i = 0; i < pts.size(); ++i) {
+                    n += glm::cross(pts[i], pts[(i + 1) % pts.size()]);
+                }
+                if (glm::dot(n, outward) < 0.0f) {
+                    std::reverse(pts.begin(), pts.end());
+                }
+                b.polygon(pts, glm::normalize(outward), Role::Snow);
+            };
+            const float depth = std::min(1.0f, halfAcross * 0.4f);
+            for (int s = 0; s < 2; ++s) {
+                if (oSide[s] > 0.0f) {
+                    continue;
+                }
+                const float fs = sgn[s];
+                const float u0 = a0 + 0.02f;
+                const float u1 = ea[1] - 0.02f;
+                const float yLow = wallTop - 0.05f; // deckt auch die Dachkante ab (wo der Nachbar tiefer liegt)
+                const float yHigh = snowY(halfAcross) + 0.35f;
+                const float yIn = snowY(halfAcross - depth) - 0.03f;
+                const float cIn = fs * (halfAcross - depth);
+                // Dachplatte und Schnee sind entlang der Flächennormale aufgesetzt und stehen dadurch etwas über
+                // die Wand hinaus: Außenseite der Wehe davor, damit keine Plattenkante herausschaut
+                const float sinP = std::sin(glm::radians(style.roofPitchDeg));
+                const float cW = fs * (halfAcross + (th + Builder::kRoofSnow * cosP) * sinP + 0.03f);
+                const glm::vec3 outAcross = L(0.0f, fs, 0.0f) - L(0.0f, 0.0f, 0.0f);
+                const glm::vec3 alongDir = L(1.0f, 0.0f, 0.0f) - L(0.0f, 0.0f, 0.0f);
+                // schräge Oberseite (von der Wandkante zur Dachfläche)
+                const glm::vec3 slopeN = glm::normalize(glm::cross(alongDir, L(0.0f, cIn, yIn) - L(0.0f, cW, yHigh)));
+                face({L(u0, cW, yHigh), L(u1, cW, yHigh), L(u1, cIn, yIn), L(u0, cIn, yIn)},
+                     slopeN.y > 0.0f ? slopeN : -slopeN);
+                // senkrechte Seite an der Hauswand (sichtbar, wo der Nachbar tiefer liegt)
+                face({L(u0, cW, yLow), L(u1, cW, yLow), L(u1, cW, yHigh), L(u0, cW, yHigh)}, outAcross);
+                // Stirnseiten
+                face({L(u0, cW, yLow), L(u0, cW, yHigh), L(u0, cIn, yIn)}, -alongDir);
+                face({L(u1, cW, yLow), L(u1, cW, yHigh), L(u1, cIn, yIn)}, alongDir);
             }
         }
     }
@@ -1971,8 +2125,9 @@ HouseSpec freeRecipeSpec(const FreeSpec& spec) {
     r.extras = false;
     // Freie Teile kennen nur Walm- und Flachdach
     r.roofOverride = spec.roofKind < 0 ? -1
-                                       : static_cast<int>(spec.roofKind == static_cast<int>(RoofKind::Flat) ? RoofKind::Flat
-                                                                                                            : RoofKind::Hip);
+                     : spec.roofKind == static_cast<int>(RoofKind::Flat)    ? static_cast<int>(RoofKind::Flat)
+                     : spec.roofKind == static_cast<int>(RoofKind::Mansard) ? static_cast<int>(RoofKind::Mansard)
+                                                                             : static_cast<int>(RoofKind::Hip);
     r.forceStepped = false;
     if (r.recipeHalf.x <= 0.0f) {
         r.recipeHalf = r.halfSize;
@@ -2038,9 +2193,11 @@ FreeMassing planFree(const HouseStyle& style, const FreeSpec& spec) {
         return m;
     }
     if (!m.flat) {
-        // Walmdach: Traufe um den Überstand nach außen, Dachflächen aus dem geraden Skelett
-        const float tanPitch = std::tan(glm::radians(style.roofPitchDeg));
-        const float o = style.roofOverhang;
+        // Walmdach: Traufe um den Überstand nach außen, Dachflächen aus dem geraden Skelett.
+        // Mansarddach: dieselben Flächen sehr steil (70°), in 2,6 m Höhe abgeschnitten, darüber ein flacher Deckel.
+        m.mansard = rc.roof == RoofKind::Mansard;
+        const float tanPitch = std::tan(glm::radians(m.mansard ? 70.0f : style.roofPitchDeg));
+        const float o = m.mansard ? 0.12f : style.roofOverhang;
         const Polyline eave = insetPolygon(outline, -o);
         std::vector<std::vector<glm::vec3>> faces;
         if (isSimplePolygon(eave) && straightSkeleton(eave, faces)) {
@@ -2050,11 +2207,48 @@ FreeMassing planFree(const HouseStyle& style, const FreeSpec& spec) {
                     p = glm::vec3(p.x, eaveY + p.y * tanPitch, p.z);
                 }
             }
+            if (m.mansard) {
+                const float hb = 2.6f;
+                const float yCut = eaveY + hb;
+                std::vector<std::vector<glm::vec3>> cut;
+                for (const std::vector<glm::vec3>& f : faces) {
+                    // Fläche unterhalb von yCut (Sutherland-Hodgman an der Ebene y = yCut)
+                    std::vector<glm::vec3> out;
+                    for (size_t i = 0; i < f.size(); ++i) {
+                        const glm::vec3 a = f[i];
+                        const glm::vec3 b = f[(i + 1) % f.size()];
+                        const bool ina = a.y <= yCut + 1e-4f;
+                        const bool inb = b.y <= yCut + 1e-4f;
+                        if (ina) {
+                            out.push_back(a);
+                        }
+                        if (ina != inb) {
+                            const float t = (yCut - a.y) / (b.y - a.y);
+                            out.push_back(glm::mix(a, b, t));
+                        }
+                    }
+                    if (out.size() >= 3) {
+                        cut.push_back(std::move(out));
+                    }
+                }
+                const Polyline cap = insetPolygon(eave, hb / tanPitch);
+                if (isSimplePolygon(cap) && signedArea(cap) > 0.5f) {
+                    std::vector<glm::vec3> top;
+                    for (glm::vec2 p : cap) {
+                        top.emplace_back(p.x, yCut, p.y);
+                    }
+                    cut.push_back(std::move(top));
+                    faces = std::move(cut);
+                }
+                // sonst: zu schmal für den Deckel, dann eben ein steiles Walmdach
+            }
             m.roof = std::move(faces);
             m.eave = eave;
+            m.eaveY = eaveY - spec.baseY;
             return m;
         }
         m.flat = true; // zu verwinkelt für ein Walmdach
+        m.mansard = false;
     }
     m.eave = insetPolygon(outline, -0.1f);
     return m;
@@ -2438,15 +2632,51 @@ float buildFreeHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const 
         return wallTop + 0.12f;
     }
     b.recordRoof(&roofFaces);
+    std::vector<std::vector<glm::vec3>> slabs;
     for (const std::vector<glm::vec3>& face : massing.roof) {
         std::vector<glm::vec3> pts;
         for (const glm::vec3& p : face) {
             pts.emplace_back(p.x, p.y - spec.baseY, p.z);
         }
         b.slab(pts, style.roofThickness, Role::Roof);
+        slabs.push_back(std::move(pts));
     }
     b.recordRoof(nullptr);
-    const float eaveY = wallTop - style.roofOverhang * std::tan(glm::radians(style.roofPitchDeg)) - 0.01f;
+    // Fugen an Außenkanten (Grate, First, Mansard-Knick) zwischen benachbarten Dachflächen schließen
+    for (size_t i = 0; i < slabs.size(); ++i) {
+        const std::vector<glm::vec3>& A = slabs[i];
+        if (A.size() < 3) {
+            continue;
+        }
+        const glm::vec3 nA = upNormal(A);
+        for (size_t j = i + 1; j < slabs.size(); ++j) {
+            const std::vector<glm::vec3>& Bf = slabs[j];
+            if (Bf.size() < 3) {
+                continue;
+            }
+            glm::vec3 cB(0.0f);
+            for (const glm::vec3& p : Bf) {
+                cB += p / static_cast<float>(Bf.size());
+            }
+            if (glm::dot(cB - A[0], nA) > -0.01f) {
+                continue; // keine Außenkante (Kehle oder eben): dort überlappen die Platten
+            }
+            for (size_t ka = 0; ka < A.size(); ++ka) {
+                const glm::vec3 a0 = A[ka];
+                const glm::vec3 a1 = A[(ka + 1) % A.size()];
+                for (size_t kb = 0; kb < Bf.size(); ++kb) {
+                    const glm::vec3 b0 = Bf[kb];
+                    const glm::vec3 b1 = Bf[(kb + 1) % Bf.size()];
+                    const bool same = (glm::distance(a0, b1) < 0.05f && glm::distance(a1, b0) < 0.05f) ||
+                                      (glm::distance(a0, b0) < 0.05f && glm::distance(a1, b1) < 0.05f);
+                    if (same) {
+                        roofSeam(b, a0, a1, nA, upNormal(Bf), style.roofThickness, style.roofThickness);
+                    }
+                }
+            }
+        }
+    }
+    const float eaveY = massing.eaveY - 0.01f;
     const Polyline& eave = massing.eave;
     for (size_t i = 0; i < eave.size(); ++i) {
         const glm::vec2 e0 = eave[i];
@@ -2455,6 +2685,79 @@ float buildFreeHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const 
         const glm::vec3 out(d.y, 0.0f, -d.x);
         icicles(P3(e0 + d * 0.1f - glm::vec2(out.x, out.z) * 0.06f, eaveY), P3(e1 - d * 0.1f - glm::vec2(out.x, out.z) * 0.06f, eaveY),
                 out, 0.6f, 40u + static_cast<uint32_t>(i));
+    }
+    // Mansarddach: Gauben in gleichen Abständen entlang der Traufe (auch über viele kurze Kanten einer Kurve),
+    // nicht zu nah an deutlichen Ecken
+    if (massing.mansard && style.dormerChance > 0.0f) {
+        auto turnDeg = [&](size_t k) { // Knick an Punkt k
+            const glm::vec2 d0 = glm::normalize(P[k] - P[(k + n - 1) % n]);
+            const glm::vec2 d1 = glm::normalize(P[(k + 1) % n] - P[k]);
+            return glm::degrees(std::acos(std::clamp(glm::dot(d0, d1), -1.0f, 1.0f)));
+        };
+        const float step = style.windowSpacing * 1.25f;
+        const float cornerGap = 1.5f;
+        float sinceCorner = 0.0f; // Weg seit der letzten Ecke
+        float nextAt = step * 0.5f;
+        uint32_t counter = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const glm::vec2 a = P[i];
+            const glm::vec2 c = P[(i + 1) % n];
+            const float length = glm::distance(a, c);
+            if (length < 1e-3f) {
+                continue;
+            }
+            if (turnDeg(i) > 35.0f) { // neue Wand: Abstände neu beginnen
+                sinceCorner = 0.0f;
+                nextAt = std::max(cornerGap, step * 0.5f);
+            }
+            const bool cornerAhead = turnDeg((i + 1) % n) > 35.0f;
+            const glm::vec2 no = outward2(i);
+            const glm::vec2 along = (c - a) / length;
+            std::vector<float> spots;
+            while (nextAt <= sinceCorner + length) {
+                const float x = nextAt - sinceCorner;
+                nextAt += step;
+                if (cornerAhead && length - x < cornerGap) {
+                    continue;
+                }
+                spots.push_back(x - length * 0.5f); // wie distribute: von der Kantenmitte aus
+            }
+            sinceCorner += length;
+            for (float x : spots) {
+                if (rand01(seed, 600u, counter++) >= style.dormerChance) {
+                    continue;
+                }
+                const glm::vec2 w = (a + c) * 0.5f + along * x;
+                if (hidden(w + no * 0.25f, wallTop + 0.5f) || hidden(w - no * 0.8f, wallTop + 1.5f)) {
+                    continue; // Nachbarhaus steht davor oder darüber
+                }
+                const std::optional<RoofSpot> spot = roofSpotAt(roofFaces, w - no * 0.05f);
+                if (!spot || spot->n.y > 0.92f || spot->n.y < 0.2f) {
+                    continue;
+                }
+                const SlopeFrame s = slopeFrame(spot->n);
+                auto roofAt = [&](float dx, float d) {
+                    const glm::vec3 q = spot->p + s.t * dx - s.out * d;
+                    const std::optional<RoofSpot> r = roofSpotAt(roofFaces, glm::vec2(q.x, q.z));
+                    return r ? r->p.y : -1e9f;
+                };
+                // Gaube bleibt unter dem flachen Deckel des Mansarddachs
+                const float height = std::min(1.9f, roofAt(0.0f, 3.0f) - spot->p.y - 0.75f); // Giebelspitze +0,6 m
+                if (height < 1.0f) {
+                    continue;
+                }
+                const float ry = spot->p.y - 0.05f + height;
+                float back = 0.0f;
+                while (back < 5.0f && roofAt(0.0f, back) < ry + 0.05f) {
+                    back += 0.1f;
+                }
+                back += 0.2f;
+                if (back >= 5.0f || roofAt(-0.95f, back) < ry - 0.1f || roofAt(0.95f, back) < ry - 0.1f) {
+                    continue;
+                }
+                buildDormer(b, spot->p, s, height, back);
+            }
+        }
     }
     // Schornstein: nahe der Mitte, auf der Dachfläche
     if (!style.chimneyPiece.empty()) {

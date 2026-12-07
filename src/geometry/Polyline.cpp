@@ -75,6 +75,15 @@ Polyline samplePath(const std::vector<glm::vec2>& points, const std::vector<bool
     return out;
 }
 
+Polyline curveInterior(glm::vec2 p0, glm::vec2 p1, glm::vec2 p2, glm::vec2 p3, float step) {
+    Polyline out;
+    const int samples = std::max(1, static_cast<int>(std::ceil(glm::distance(p1, p2) / step)));
+    for (int s = 1; s < samples; ++s) {
+        out.push_back(catmullRom(p0, p1, p2, p3, static_cast<float>(s) / static_cast<float>(samples)));
+    }
+    return out;
+}
+
 float polylineLength(const Polyline& line) {
     float len = 0.0f;
     for (size_t i = 0; i + 1 < line.size(); ++i) {

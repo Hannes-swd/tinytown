@@ -451,6 +451,160 @@ RoadNetwork::Snap RoadNetwork::snapToRoad(glm::vec2 p, float radius) const {
 }
 
 // ===========================================================================
+// Bearbeiten: Punkte verschieben
+// ===========================================================================
+
+namespace {
+
+// Kreuzen die geänderten Straßen andere Straßen (oder sich gegenseitig) außerhalb gemeinsamer Knoten?
+// Zu kurze Stücke gelten ebenfalls als ungültig.
+bool editInvalid(const std::map<uint32_t, RoadNetwork::Edge>& edges, const std::vector<uint32_t>& changed) {
+    for (uint32_t c : changed) {
+        const auto ci = edges.find(c);
+        if (ci == edges.end()) {
+            continue;
+        }
+        const RoadNetwork::Edge& ec = ci->second;
+        if (polylineLength(ec.path) < 2.0f) {
+            return true;
+        }
+        for (const auto& [oid, eo] : edges) {
+            if (oid == c) {
+                continue;
+            }
+            const bool otherChanged = std::find(changed.begin(), changed.end(), oid) != changed.end();
+            if (otherChanged && oid < c) {
+                continue; // Paar schon geprüft
+            }
+            const bool shareA = ec.a == eo.a || ec.a == eo.b;
+            const bool shareB = ec.b == eo.a || ec.b == eo.b;
+            const glm::vec2 nodeA = ec.path.front();
+            const glm::vec2 nodeB = ec.path.back();
+            for (size_t i = 0; i + 1 < ec.path.size(); ++i) {
+                for (size_t j = 0; j + 1 < eo.path.size(); ++j) {
+                    float t = 0.0f;
+                    float u = 0.0f;
+                    if (!segmentIntersection(ec.path[i], ec.path[i + 1], eo.path[j], eo.path[j + 1], t, u)) {
+                        continue;
+                    }
+                    const glm::vec2 x = glm::mix(ec.path[i], ec.path[i + 1], t);
+                    if ((shareA && glm::distance(x, nodeA) < 1.5f) || (shareB && glm::distance(x, nodeB) < 1.5f)) {
+                        continue; // Treffen am gemeinsamen Knoten
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+void RoadNetwork::restore(const EditBackup& b) {
+    m_nodes = b.nodes;
+    m_edges = b.edges;
+    rebuild();
+}
+
+RoadNetwork::EditPlan RoadNetwork::planMoveNode(uint32_t node, glm::vec2 to) const {
+    EditPlan plan;
+    const auto nodeIt = m_nodes.find(node);
+    if (nodeIt == m_nodes.end()) {
+        return plan;
+    }
+    plan.node = node;
+    plan.nodePos = to;
+    const glm::vec2 delta = to - nodeIt->second.position;
+    std::map<uint32_t, Edge> edges = m_edges;
+    std::vector<uint32_t> changed;
+    for (uint32_t id : nodeIt->second.edges) {
+        Edge& e = edges.at(id);
+        if (e.a == e.b) {
+            continue;
+        }
+        // Gewicht 1 am verschobenen Ende, läuft entlang der Straße linear auf 0 aus (Gerade bleibt Gerade)
+        const Polyline old = e.path;
+        const float total = std::max(polylineLength(old), 1e-3f);
+        float walked = 0.0f;
+        for (size_t i = 0; i < e.path.size(); ++i) {
+            if (i > 0) {
+                walked += glm::distance(old[i - 1], old[i]);
+            }
+            const float s = walked / total;
+            e.path[i] += delta * (e.a == node ? 1.0f - s : s);
+        }
+        if (e.a == node) {
+            e.path.front() = to;
+        } else {
+            e.path.back() = to;
+        }
+        plan.paths.emplace_back(id, e.path);
+        changed.push_back(id);
+    }
+    plan.ok = !editInvalid(edges, changed);
+    return plan;
+}
+
+RoadNetwork::EditPlan RoadNetwork::planBend(uint32_t edge, float arc, glm::vec2 delta) const {
+    EditPlan plan;
+    const auto it = m_edges.find(edge);
+    if (it == m_edges.end()) {
+        return plan;
+    }
+    std::map<uint32_t, Edge> edges = m_edges;
+    Edge& e = edges.at(edge);
+    e.path = densify(e.path, kCurveStep);
+    std::vector<float> arcs(e.path.size(), 0.0f);
+    for (size_t i = 1; i < e.path.size(); ++i) {
+        arcs[i] = arcs[i - 1] + glm::distance(e.path[i - 1], e.path[i]);
+    }
+    const float total = arcs.back();
+    const float g = std::clamp(arc, total * 0.1f, total * 0.9f);
+    for (size_t i = 1; i + 1 < e.path.size(); ++i) {
+        // Weicher Buckel: 0 an den Enden, 1 an der angefassten Stelle
+        const float s = arcs[i];
+        const float w = s <= g ? 0.5f - 0.5f * std::cos(3.14159265f * s / std::max(g, 1e-3f))
+                               : 0.5f - 0.5f * std::cos(3.14159265f * (total - s) / std::max(total - g, 1e-3f));
+        e.path[i] += delta * std::clamp(w, 0.0f, 1.0f);
+    }
+    plan.paths.emplace_back(edge, e.path);
+    plan.ok = !editInvalid(edges, {edge});
+    return plan;
+}
+
+void RoadNetwork::applyEdit(const EditPlan& plan) {
+    if (plan.node != 0 && m_nodes.count(plan.node) != 0) {
+        m_nodes.at(plan.node).position = plan.nodePos;
+    }
+    for (const auto& [id, path] : plan.paths) {
+        if (auto it = m_edges.find(id); it != m_edges.end()) {
+            it->second.path = path;
+        }
+    }
+    rebuild();
+}
+
+glm::vec2 RoadNetwork::displacement(const EditBackup& before, glm::vec2 p, float radius) const {
+    uint32_t bestId = 0;
+    ClosestPoint best;
+    for (const auto& [id, e] : before.edges) {
+        const ClosestPoint cp = closestPointOnPolyline(e.path, p);
+        if (cp.distance <= radius && cp.distance < best.distance) {
+            best = cp;
+            bestId = id;
+        }
+    }
+    const auto now = m_edges.find(bestId);
+    if (bestId == 0 || now == m_edges.end()) {
+        return glm::vec2(0.0f);
+    }
+    const Polyline& oldPath = before.edges.at(bestId).path;
+    const float t = best.arcLength / std::max(polylineLength(oldPath), 1e-3f);
+    return pointAtArc(now->second.path, t * polylineLength(now->second.path)) - best.point;
+}
+
+// ===========================================================================
 // Abgeleitete Geometrie
 // ===========================================================================
 

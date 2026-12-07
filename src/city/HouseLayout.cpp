@@ -784,6 +784,428 @@ int roadAlongEdge(glm::vec2 a, glm::vec2 b, const RoadNetwork& roads) {
 
 } // namespace
 
+
+// ===========================================================================
+// Blockrand: Häuser als Streifen entlang der Straßen (folgen Kurven, füllen spitze Ecken)
+// ===========================================================================
+namespace {
+
+uint32_t blockHash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+float blockRand(uint32_t seed, uint32_t salt) { return static_cast<float>(blockHash(seed * 7919u + salt) & 0xffffu) / 65535.0f; }
+
+// Knick an Ecke i (Grad, 0 = gerade weiter), Vieleck gegen den Uhrzeigersinn; > 0 = nach innen (konvexe Ecke)
+float turnAt(const Polyline& P, size_t i) {
+    const size_t n = P.size();
+    const glm::vec2 a = glm::normalize(P[i] - P[(i + n - 1) % n]);
+    const glm::vec2 b = glm::normalize(P[(i + 1) % n] - P[i]);
+    const float cross = a.x * b.y - a.y * b.x;
+    return glm::degrees(std::atan2(cross, glm::dot(a, b)));
+}
+
+// Vieleck (gegen den Uhrzeigersinn) um d nach innen versetzen. Kanten, die sich dabei umdrehen würden
+// (spitze Ecken, enge Kurven), fallen zu einem Punkt zusammen. Ergebnis hat so viele Punkte wie P:
+// Punkt i gehört zu P[i] (zusammengefallene Punkte sind gleich). Leer, wenn nichts übrig bleibt.
+Polyline collapseInset(const Polyline& P, float d) {
+    const size_t n = P.size();
+    std::vector<glm::vec2> base(n);
+    std::vector<glm::vec2> dir(n);
+    for (size_t i = 0; i < n; ++i) {
+        const glm::vec2 e = P[(i + 1) % n] - P[i];
+        const float len = glm::length(e);
+        dir[i] = len > 1e-6f ? e / len : glm::vec2(1.0f, 0.0f);
+        base[i] = P[i] + glm::vec2(-dir[i].y, dir[i].x) * d; // links = innen
+    }
+    std::vector<bool> alive(n, true);
+    size_t aliveCount = n;
+    auto prevAlive = [&](size_t i) { // letzte lebende Kante vor i
+        for (size_t k = 1; k <= n; ++k) {
+            const size_t j = (i + n - k) % n;
+            if (alive[j]) {
+                return j;
+            }
+        }
+        return i;
+    };
+    auto nextAlive = [&](size_t i) { // erste lebende Kante ab i
+        for (size_t k = 0; k < n; ++k) {
+            const size_t j = (i + k) % n;
+            if (alive[j]) {
+                return j;
+            }
+        }
+        return i;
+    };
+    // Schnitt der versetzten Kanten a und b (fast parallel: Mitte der beiden Ansatzpunkte)
+    auto meet = [&](size_t a, size_t b) {
+        const float cross = dir[a].x * dir[b].y - dir[a].y * dir[b].x;
+        const glm::vec2 fallback = (base[b] + base[a] + dir[a] * glm::distance(P[a], P[(a + 1) % n])) * 0.5f;
+        if (std::abs(cross) < 0.02f) {
+            return fallback;
+        }
+        const glm::vec2 w = base[b] - base[a];
+        const float t = (w.x * dir[b].y - w.y * dir[b].x) / cross;
+        return base[a] + dir[a] * t;
+    };
+    while (aliveCount >= 3) {
+        size_t worst = n;
+        float worstLen = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            if (!alive[i]) {
+                continue;
+            }
+            const glm::vec2 s = meet(prevAlive(i), i);
+            const glm::vec2 e = meet(i, nextAlive((i + 1) % n));
+            const float len = glm::dot(e - s, dir[i]);
+            if (len < worstLen) {
+                worstLen = len;
+                worst = i;
+            }
+        }
+        if (worst == n) {
+            break;
+        }
+        alive[worst] = false;
+        --aliveCount;
+    }
+    if (aliveCount < 3) {
+        return {};
+    }
+    Polyline out(n);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t a = prevAlive(i);
+        const size_t b = nextAlive(i);
+        out[i] = meet(a, b);
+    }
+    return out;
+}
+
+} // namespace
+
+// Hat das Grundstück runde Kanten (Kurven) oder spitze Ecken? Dann passt der Blockrand besser als Rechteckhäuser.
+bool irregularOutline(const Polyline& outline) {
+    Polyline P = removeDuplicatePoints(outline, 0.05f);
+    if (P.size() < 3 || std::abs(signedArea(P)) < 250.0f) {
+        return false;
+    }
+    if (signedArea(P) < 0.0f) {
+        std::reverse(P.begin(), P.end());
+    }
+    int curvePoints = 0;
+    for (size_t i = 0; i < P.size(); ++i) {
+        const float t = turnAt(P, i);
+        if (std::abs(t) > 2.0f && std::abs(t) < 25.0f) {
+            ++curvePoints;
+        }
+        if (t > 115.0f) {
+            return true; // spitze Ecke (Innenwinkel unter 65°)
+        }
+    }
+    return curvePoints >= 4;
+}
+
+LotLayout layoutPerimeter(const Polyline& outline, const RoadNetwork& roads, uint32_t seed, bool paris) {
+    LotLayout layout;
+    Polyline P = removeDuplicatePoints(outline, 0.05f);
+    if (P.size() < 3) {
+        return layout;
+    }
+    if (signedArea(P) < 0.0f) {
+        std::reverse(P.begin(), P.end());
+    }
+    // Spitze Ecken an der Straße abschrägen (wie die Pariser Eckhäuser), sonst wird die Spitze unbewohnbar
+    {
+        Polyline Q;
+        const size_t n = P.size();
+        for (size_t i = 0; i < n; ++i) {
+            const float t = turnAt(P, i);
+            const glm::vec2 prev = P[(i + n - 1) % n];
+            const glm::vec2 next = P[(i + 1) % n];
+            const float cut = 2.2f;
+            if (t > 105.0f && glm::distance(prev, P[i]) > cut * 2.5f && glm::distance(next, P[i]) > cut * 2.5f) {
+                Q.push_back(P[i] + glm::normalize(prev - P[i]) * cut);
+                Q.push_back(P[i] + glm::normalize(next - P[i]) * cut);
+            } else {
+                Q.push_back(P[i]);
+            }
+        }
+        P = Q;
+    }
+    // Kanten unterteilen (höchstens ~3,2 m), Straßenlage je Teilkante, Hausecken merken
+    struct V {
+        glm::vec2 p;
+        bool street = false; // Kante von hier zum nächsten Punkt liegt an einer Straße
+        bool corner = false; // deutlicher Knick (Hausecke)
+        int roadType = -1;
+    };
+    std::vector<V> vs;
+    for (size_t i = 0; i < P.size(); ++i) {
+        const glm::vec2 a = P[i];
+        const glm::vec2 b = P[(i + 1) % P.size()];
+        const int road = roadAlongEdge(a, b, roads);
+        const int k = std::max(1, static_cast<int>(std::ceil(glm::distance(a, b) / 3.2f)));
+        for (int s = 0; s < k; ++s) {
+            V v;
+            v.p = glm::mix(a, b, static_cast<float>(s) / static_cast<float>(k));
+            v.street = road >= 0;
+            v.roadType = road;
+            v.corner = s == 0 && std::abs(turnAt(P, i)) > 25.0f;
+            vs.push_back(v);
+        }
+    }
+    const size_t n = vs.size();
+    bool anyStreet = false;
+    bool allStreet = true;
+    for (const V& v : vs) {
+        anyStreet = anyStreet || v.street;
+        allStreet = allStreet && v.street;
+    }
+    if (n < 4) {
+        return layout;
+    }
+    if (!anyStreet) { // frei gezeichnet, ohne Straße: Häuser rundum nach außen
+        for (V& v : vs) {
+            v.street = true;
+        }
+        allStreet = true;
+    }
+    Polyline Q(n);
+    for (size_t i = 0; i < n; ++i) {
+        Q[i] = vs[i].p;
+    }
+    // Haustiefe: so tief wie gewünscht, aber der Innenhof muss ein sauberes Vieleck bleiben
+    const float wantDepth = paris ? 12.0f : 10.0f;
+    Polyline inner;
+    float depth = 0.0f;
+    for (float f : {1.0f, 0.85f, 0.7f, 0.58f}) {
+        const float d = wantDepth * f;
+        Polyline I = collapseInset(Q, d);
+        const Polyline clean = I.empty() ? Polyline{} : removeDuplicatePoints(I, 0.05f);
+        bool ok = clean.size() >= 3 && isSimplePolygon(clean) && signedArea(clean) > 25.0f;
+        for (size_t i = 0; ok && i < n; ++i) {
+            ok = pointInPolygon(Q, I[i]) || glm::distance(I[i], Q[i]) < 0.01f;
+        }
+        if (ok) {
+            inner = std::move(I);
+            depth = d;
+            break;
+        }
+    }
+    if (inner.empty()) {
+        return layout; // zu schmal für einen Blockrand: normale Häuser
+    }
+
+    // Läufe entlang der Straße in Häuser schneiden. Start: bei geschlossenem Ring an einer geraden Stelle.
+    size_t start = 0;
+    if (allStreet) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!vs[i].corner && !vs[(i + 1) % n].corner && !vs[(i + n - 1) % n].corner) {
+                start = i;
+                break;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            if (vs[i].street && !vs[(i + n - 1) % n].street) {
+                start = i;
+                break;
+            }
+        }
+    }
+    // Abstand (entlang des Rands) von Punkt i zur nächsten Hausecke
+    auto nearCorner = [&](size_t i) {
+        float best = 1e9f;
+        float walked = 0.0f;
+        for (size_t k = 0; k < n && walked < 6.0f; ++k) { // vorwärts
+            const size_t j = (i + k) % n;
+            if (vs[j].corner) {
+                best = std::min(best, walked);
+                break;
+            }
+            walked += glm::distance(Q[j], Q[(j + 1) % n]);
+        }
+        walked = 0.0f;
+        for (size_t k = 0; k < n && walked < 6.0f; ++k) { // rückwärts
+            const size_t j = (i + n - k) % n;
+            if (vs[j].corner) {
+                best = std::min(best, walked);
+                break;
+            }
+            walked += glm::distance(Q[j], Q[(j + n - 1) % n]);
+        }
+        return best;
+    };
+    std::vector<std::pair<size_t, size_t>> pieces; // Punktindizes (von, bis), entlang des Rands
+    {
+        uint32_t counter = 0;
+        auto target = [&] {
+            const float r = blockRand(seed, 31u + counter++);
+            return paris ? 11.0f + r * 6.0f : 8.0f + r * 6.0f;
+        };
+        size_t pieceStart = start;
+        float acc = 0.0f;
+        float want = target();
+        bool inRun = vs[start].street;
+        for (size_t k = 0; k < n; ++k) {
+            const size_t i = (start + k) % n;
+            const size_t j = (i + 1) % n;
+            if (!inRun) {
+                if (vs[i].street) { // neuer Lauf beginnt
+                    inRun = true;
+                    pieceStart = i;
+                    acc = 0.0f;
+                    want = target();
+                } else {
+                    continue;
+                }
+            }
+            acc += glm::distance(Q[i], Q[j]);
+            const bool runEnds = !vs[j].street || (allStreet && j == start);
+            if (runEnds) {
+                if (acc < 5.0f && !pieces.empty() && pieces.back().second == pieceStart) {
+                    pieces.back().second = j; // kurzer Rest: zum vorigen Haus
+                } else if (acc >= 3.0f) {
+                    pieces.push_back({pieceStart, j});
+                }
+                inRun = false;
+                continue;
+            }
+            if (acc >= want && nearCorner(j) > 4.0f) {
+                pieces.push_back({pieceStart, j});
+                pieceStart = j;
+                acc = 0.0f;
+                want = target();
+            }
+        }
+    }
+    // An spitzen Ecken fällt die Hofkante zu einem Punkt zusammen: solche Stücke wären dünne Keile.
+    // Sie werden mit dem Nachbarn im selben Lauf zu einem keilförmigen Eckhaus vereint.
+    {
+        auto innerLength = [&](std::pair<size_t, size_t> pc) {
+            float len = 0.0f;
+            for (size_t i = pc.first; i != pc.second; i = (i + 1) % n) {
+                len += glm::distance(inner[i], inner[(i + 1) % n]);
+            }
+            return len;
+        };
+        bool merged = true;
+        while (merged && pieces.size() > 1) {
+            merged = false;
+            for (size_t k = 0; k < pieces.size(); ++k) {
+                if (innerLength(pieces[k]) >= 2.5f) {
+                    continue;
+                }
+                const size_t next = (k + 1) % pieces.size();
+                const size_t prev = (k + pieces.size() - 1) % pieces.size();
+                if (next != k && pieces[next].first == pieces[k].second) {
+                    pieces[next].first = pieces[k].first;
+                } else if (prev != k && pieces[prev].second == pieces[k].first) {
+                    pieces[prev].second = pieces[k].second;
+                } else {
+                    continue;
+                }
+                pieces.erase(pieces.begin() + static_cast<std::ptrdiff_t>(k));
+                merged = true;
+                break;
+            }
+        }
+    }
+
+    // Häuser aus den Stücken: außen der Straßenrand, innen die Hofkante
+    for (size_t pi = 0; pi < pieces.size(); ++pi) {
+        const auto [a, b] = pieces[pi];
+        Polyline poly;
+        glm::vec2 street(0.0f);
+        bool corner = false;
+        int roadType = -1;
+        for (size_t i = a;; i = (i + 1) % n) {
+            poly.push_back(Q[i]);
+            if (i != a && i != b && vs[i].corner) {
+                corner = true;
+            }
+            if (i == b) {
+                break;
+            }
+            const glm::vec2 d = Q[(i + 1) % n] - Q[i];
+            street += glm::vec2(d.y, -d.x); // rechts der Kante = außen
+            roadType = std::max(roadType, vs[i].roadType);
+        }
+        for (size_t i = b;; i = (i + n - 1) % n) {
+            poly.push_back(inner[i]);
+            if (i == a) {
+                break;
+            }
+        }
+        poly = removeDuplicatePoints(poly, 0.05f);
+        if (poly.size() < 3 || !isSimplePolygon(poly) || std::abs(signedArea(poly)) < 12.0f) {
+            continue;
+        }
+        LotLayout::Block blk;
+        blk.outline = std::move(poly);
+        blk.street = glm::length(street) > 1e-4f ? glm::normalize(street) : glm::vec2(0.0f, -1.0f);
+        blk.corner = corner;
+        blk.seed = blockHash(seed + static_cast<uint32_t>(pi) * 977u);
+        const float r = blockRand(blk.seed, 5u);
+        blk.type = BuildingType::Apartment;
+        blk.floors = paris ? 5 + (r < 0.35f ? 1 : 0) : 3 + static_cast<int>(r * 2.99f);
+        if (corner) {
+            blk.floors += 1;
+        }
+        blk.shop = roadType >= static_cast<int>(RoadType::Street) && blockRand(blk.seed, 9u) < (paris ? 0.85f : 0.45f);
+        layout.blocks.push_back(std::move(blk));
+    }
+    if (layout.blocks.empty()) {
+        return layout;
+    }
+    // Ausrichtung (für Vorschau und Bäume): erste Straßenkante
+    for (size_t i = 0; i < n; ++i) {
+        if (vs[i].street) {
+            const glm::vec2 d = glm::normalize(Q[(i + 1) % n] - Q[i]);
+            layout.axisX = d;
+            layout.axisY = glm::vec2(-d.y, d.x); // von der Straße weg (nach innen)
+            break;
+        }
+    }
+    // Innenhof: grün, mit einem Bauplatz in der Mitte
+    inner = removeDuplicatePoints(inner, 0.05f); // zusammengefallene Punkte (spitze Ecken) entfernen
+    glm::vec2 c(0.0f);
+    for (glm::vec2 p : inner) {
+        c += p / static_cast<float>(inner.size());
+    }
+    const float area = std::abs(signedArea(inner));
+    LotLayout::Patch court;
+    court.outline = inner;
+    court.courtyard = true;
+    const float h = std::sqrt(area) * 0.22f;
+    court.corners = {c + glm::vec2(-h, -h), c + glm::vec2(h, -h), c + glm::vec2(h, h), c + glm::vec2(-h, h)};
+    layout.green.push_back(court);
+    if (area > 90.0f && pointInPolygon(inner, c)) {
+        LotLayout::GardenSlot slot;
+        slot.center = c;
+        slot.axisX = layout.axisX;
+        slot.axisY = layout.axisY;
+        slot.courtyard = true;
+        for (float s = std::sqrt(area) * 0.3f; s >= 2.3f; s *= 0.85f) {
+            bool fits = true;
+            for (glm::vec2 o : {glm::vec2(-1, -1), glm::vec2(1, -1), glm::vec2(1, 1), glm::vec2(-1, 1)}) {
+                fits = fits && pointInPolygon(inner, c + slot.axisX * (o.x * s) + slot.axisY * (o.y * s));
+            }
+            if (fits) {
+                slot.halfSize = glm::vec2(s);
+                layout.gardenSlots.push_back(slot);
+                break;
+            }
+        }
+    }
+    (void)depth;
+    return layout;
+}
 glm::vec3 buildingTypeColor(BuildingType type) {
     // Eine Farbe pro Gebäudetyp (Reihenfolge wie BuildingType)
     static const glm::vec3 kColors[] = {
@@ -841,6 +1263,13 @@ LotLayout layoutLot(const Polyline& outline, const RoadNetwork& roads, uint32_t 
     const size_t n = outline.size();
     if (n < 3 || std::abs(signedArea(outline)) < 4.0f) {
         return layout;
+    }
+    // Blockrand: im Pariser Stil immer, sonst bei runden Kanten oder spitzen Ecken (Häuser folgen der Form)
+    if (mode == LayoutMode::Perimeter || irregularOutline(outline)) {
+        LotLayout block = layoutPerimeter(outline, roads, seed, mode == LayoutMode::Perimeter);
+        if (!block.blocks.empty()) {
+            return block;
+        }
     }
 
     // --- Straßenseiten bestimmen ----------------------------------------------

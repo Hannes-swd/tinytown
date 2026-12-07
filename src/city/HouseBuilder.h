@@ -211,6 +211,8 @@ struct FreeMassing {
     bool flat = false;
     std::vector<std::vector<glm::vec3>> roof; // Dachflächen (Welt), leer beim Flachdach
     std::vector<glm::vec2> eave;              // Traufe (Welt x/z)
+    float eaveY = 0.0f;                       // Höhe der Traufe über baseY
+    bool mansard = false;                     // Mansarddach: steile Flächen unten, flacher Deckel oben
 };
 // Dachform und Firstrichtung, die buildHouse für diese Angaben wählt (für zusammengesetzte Häuser)
 struct RoofPlan {

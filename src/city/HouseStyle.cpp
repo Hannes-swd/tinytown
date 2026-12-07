@@ -183,6 +183,20 @@ const std::vector<Palette>& builtinPalettes() {
         k3.surface(Role::Wall, Material::Stone);
         list.push_back(k3);
 
+        // --- Boulevard (Pariser Art): heller Kalkstein, graublaue Mansarddächer, schwarze Eisengitter ---
+        const char* pbWall[] = {"#e6d9bf", "#eee4cf", "#dccbaa"};
+        const char* pbAwning[] = {"#8a2a2a", "#2f4a3a", "#26344a"};
+        const char* pbNames[] = {"Boulevard creme", "Boulevard hell", "Boulevard sand"};
+        for (int i = 0; i < 3; ++i) {
+            Palette p = base(pbNames[i], "Boulevard");
+            p.set(Role::Wall, pbWall[i]).set(Role::Plinth, "#b9ab90").set(Role::Frame, "#f4efe4")
+                .set(Role::Accent, "#f1e9d8").set(Role::Roof, "#5f6b7a").set(Role::Metal, "#1b1d22")
+                .set(Role::Chimney, "#c9b9a0").set(Role::Door, "#28313b").set(Role::Shutter, "#3a4048")
+                .set(Role::Awning, pbAwning[i]).set(Role::Quoin, "#efe6d2");
+            p.surface(Role::Wall, Material::Stone).surface(Role::Roof, Material::RoofTiles);
+            list.push_back(p);
+        }
+
         // --- Modern: glatter Putz, dunkle Metallrahmen ---
         const char* moWall[] = {"#eceae6", "#c9cbcc", "#4a4d52", "#d9cbb2"};
         const char* moFrame[] = {"#33363b", "#2a2c30", "#d9d6cf", "#3a3326"};
@@ -448,6 +462,26 @@ const std::vector<HouseStyle>& builtinStyles() {
         stuccoVilla.ivyChance = 0.35f;
         list.push_back(stuccoVilla);
 
+        HouseStyle boulevard = stucco; // Pariser Wohnhaus: Steinfassade, Eisenbalkone, Mansarde mit Gauben
+        boulevard.name = "Boulevard";
+        boulevard.roofs = {RoofKind::Mansard};
+        boulevard.floorHeight = 3.2f;
+        boulevard.floorHeightJitter = 0.0f;
+        boulevard.windowSpacing = 2.4f;
+        boulevard.windowMargin = 1.2f;
+        boulevard.shutterPiece.clear();
+        boulevard.flowerBoxChance = 0.2f;
+        boulevard.balconyChance = 0.9f;
+        boulevard.bayChance = 0.0f;
+        boulevard.archedGroundChance = 0.6f;
+        boulevard.smallTopFloorChance = 0.0f;
+        boulevard.pairedWindowsChance = 0.0f;
+        boulevard.dormerChance = 1.0f;
+        boulevard.quoinChance = 0.0f;
+        boulevard.ivyChance = 0.03f;
+        boulevard.rooftopChance = 0.0f;
+        list.push_back(boulevard);
+
         HouseStyle tenement = commercial; // New Yorker Mietshaus: Flachdach, Wassertank, Gesimse
         tenement.name = "Mietshaus";
         tenement.floorHeight = 3.2f;
@@ -602,6 +636,19 @@ const std::vector<CityStyle>& builtinCityStyles() {
           {B::Tower, "Hochhaus", {"Putz"}, true},
           {B::Skyscraper, "Hochhaus", {"Putz", "Modern"}, true}},
          true}, // dicht: kleine Würfelhäuser, Gassen
+        {"Pariser Boulevard",
+         {{B::Hut, "Boulevard", {"Boulevard"}, false},
+          {B::House, "Boulevard", {"Boulevard"}, false},
+          {B::Villa, "Stuckvilla", {"Boulevard"}, false},
+          {B::RowHouse, "Boulevard", {"Boulevard"}, true},
+          {B::Courtyard, "Boulevard", {"Boulevard"}, false},
+          {B::Apartment, "Boulevard", {"Boulevard"}, true},
+          {B::Mansion, "Stuckvilla", {"Boulevard"}, false},
+          {B::Commercial, "Boulevard", {"Boulevard"}, true},
+          {B::Tower, "Hochhaus", {"Boulevard", "Modern"}, true},
+          {B::Skyscraper, "Hochhaus", {"Boulevard", "Modern"}, true}},
+         false,
+         true}, // Blockrand: Häuser folgen den Straßen, Innenhof
     };
     return cities;
 }
@@ -610,6 +657,9 @@ LayoutMode layoutModeFor(int cityStyle) {
     const auto& cities = builtinCityStyles();
     if (cityStyle < 0 || cityStyle >= static_cast<int>(cities.size())) {
         return LayoutMode::Normal;
+    }
+    if (cities[static_cast<size_t>(cityStyle)].perimeter) {
+        return LayoutMode::Perimeter;
     }
     return cities[static_cast<size_t>(cityStyle)].dense ? LayoutMode::Dense : LayoutMode::Normal;
 }

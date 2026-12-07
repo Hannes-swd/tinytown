@@ -144,6 +144,7 @@ struct CityStyle {
     std::string name;
     std::vector<TypeLook> looks;
     bool dense = false; // dichte Altstadt: viele kleine Häuser mit Gassen (LayoutMode::Dense)
+    bool perimeter = false; // Blockrand: Häuser umlaufend entlang der Straßen (LayoutMode::Perimeter)
 };
 // Haus-Algorithmus passend zum Stadt-Stil
 LayoutMode layoutModeFor(int cityStyle);

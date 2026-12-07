@@ -194,6 +194,37 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
             p.line(x, 0.4f, x, 0.7f);
         }
         break;
+    case Icon::CurveMode: // geschwungene Linie mit runden Punkten
+        p.arc(-0.35f, 0.15f, 0.45f, 180.0f, 360.0f);
+        p.arc(0.55f, 0.15f, 0.45f, 0.0f, 180.0f);
+        p.dot(-0.8f, 0.15f, p.w * 1.1f);
+        p.dot(0.1f, 0.15f, p.w * 1.1f);
+        break;
+    case Icon::CornerMode: // Zickzack mit Ecken
+        p.poly({ImVec2(-0.8f, 0.6f), ImVec2(-0.25f, -0.55f), ImVec2(0.25f, 0.55f), ImVec2(0.8f, -0.6f)}, false);
+        p.dot(-0.25f, -0.55f, p.w * 1.1f);
+        p.dot(0.25f, 0.55f, p.w * 1.1f);
+        break;
+    case Icon::Plaza: // runder Platz
+        p.circle(0.0f, 0.0f, 0.78f);
+        p.fillCircle(0.0f, 0.0f, 0.38f);
+        break;
+    case Icon::Roundabout: // Kreisverkehr mit vier Armen
+        p.circle(0.0f, 0.0f, 0.42f);
+        p.line(0.0f, -0.42f, 0.0f, -0.9f);
+        p.line(0.0f, 0.42f, 0.0f, 0.9f);
+        p.line(-0.42f, 0.0f, -0.9f, 0.0f);
+        p.line(0.42f, 0.0f, 0.9f, 0.0f);
+        p.fillCircle(0.0f, 0.0f, 0.15f);
+        break;
+    case Icon::StarPlaza: // Sternplatz: Ring mit sechs Strahlen
+        p.circle(0.0f, 0.0f, 0.36f);
+        for (int k = 0; k < 6; ++k) {
+            const float a = 6.2831853f * static_cast<float>(k) / 6.0f;
+            p.line(std::cos(a) * 0.36f, std::sin(a) * 0.36f, std::cos(a) * 0.92f, std::sin(a) * 0.92f);
+        }
+        p.fillCircle(0.0f, 0.0f, 0.13f);
+        break;
     // ---- Gebäude -------------------------------------------------------------
     case Icon::Lot: {
         // gestrichelte Fläche mit kleinem Haus

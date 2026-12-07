@@ -21,6 +21,7 @@ const glm::vec3 kMarkerFree(1.00f, 0.98f, 0.92f);
 const glm::vec3 kMarkerSnapped(0.45f, 0.90f, 0.55f);
 const glm::vec3 kMarkerAligned(0.40f, 0.80f, 1.00f);
 const glm::vec3 kMarkerPoint(1.00f, 0.78f, 0.40f);
+const glm::vec3 kMarkerCurve(0.72f, 0.52f, 1.00f);  // runder Punkt (Kurve)
 const glm::vec3 kDemolish(0.95f, 0.32f, 0.30f);
 
 Polyline closed(Polyline line) {
@@ -430,6 +431,20 @@ void BuildTools::plantAt(glm::vec2 p) {
     m_lastPaint = p;
 }
 
+// Punkte-Flags beim Zeichnen (sharp = eckig) -> Kurven-Ecken eines Grundstücks
+static std::vector<bool> curvedCorners(const std::vector<bool>& sharp) {
+    std::vector<bool> out(sharp.size());
+    for (size_t i = 0; i < sharp.size(); ++i) {
+        out[i] = !sharp[i];
+    }
+    return out;
+}
+
+bool BuildTools::nextCurved() const {
+    const bool ctrl = (SDL_GetModState() & SDL_KMOD_CTRL) != 0;
+    return m_curveMode != ctrl;
+}
+
 void BuildTools::setTool(Tool tool) {
     cancel();
     m_tool = tool;
@@ -477,6 +492,10 @@ void BuildTools::cancel() {
     m_points.clear();
     m_sharp.clear();
     m_drag.reset();
+    m_pointGrab.reset();
+    m_roadGrab.reset();
+    m_grabDragging = false;
+    m_roadPlan = {};
 }
 
 // ===========================================================================
@@ -2205,6 +2224,23 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
     }
     m_snap = snap(*ground);
 
+    // Angefassten Punkt ziehen: erst ab 6 Pixeln Mausweg (sonst war es ein Klick)
+    if ((m_pointGrab || m_roadGrab) && !m_grabDragging) {
+        float mx = 0.0f;
+        float my = 0.0f;
+        const SDL_MouseButtonFlags buttons = SDL_GetMouseState(&mx, &my);
+        if ((buttons & SDL_BUTTON_LMASK) != 0 && glm::distance(glm::vec2(mx, my), m_leftDownPos) > 6.0f) {
+            m_grabDragging = true;
+        }
+    }
+    if (m_grabDragging && m_pointGrab && *m_pointGrab < m_points.size()) {
+        m_points[*m_pointGrab] = m_snap.point;
+    }
+    if (m_grabDragging && m_roadGrab) {
+        m_roadPlan = m_roadGrab->node ? m_roads.planMoveNode(m_roadGrab->id, *ground)
+                                      : m_roads.planBend(m_roadGrab->id, m_roadGrab->arc, *ground - m_roadGrab->start);
+    }
+
     // Geplante Straße (bisherige Punkte + Maus) laufend prüfen
     m_roadCheck = {};
     if (m_tool == Tool::Road && drawing()) {
@@ -2217,14 +2253,18 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
     m_riverProblem.reset();
     if (m_tool == Tool::River && drawing()) {
         std::vector<glm::vec2> pts = m_points;
+        std::vector<bool> sharp = m_sharp;
         pts.push_back(m_snap.point);
-        m_riverProblem = riverProblem(samplePath(pts, std::vector<bool>(pts.size(), false), 2.0f));
+        sharp.push_back(false);
+        m_riverProblem = riverProblem(samplePath(pts, sharp, 2.0f));
     }
     m_lotProblem.reset();
     if (m_tool == Tool::Lot && drawing() && m_points.size() >= 2) {
         std::vector<glm::vec2> pts = m_points;
+        std::vector<bool> curved = curvedCorners(m_sharp);
         pts.push_back(m_snap.point);
-        m_lotProblem = lotProblem(pts);
+        curved.push_back(nextCurved());
+        m_lotProblem = lotProblem(pts, curved);
     }
 
     if (m_drag) {
@@ -2266,6 +2306,7 @@ void BuildTools::handleEvent(const SDL_Event& event) {
             break;
         case SDLK_2: setTool(Tool::Lot); break;
         case SDLK_3: setTool(Tool::Demolish); break;
+        case SDLK_K: m_curveMode = !m_curveMode; break; // Kurve <-> Ecke
         case SDLK_RETURN:
         case SDLK_KP_ENTER: finish(); break;
         case SDLK_BACKSPACE:
@@ -2339,6 +2380,22 @@ void BuildTools::handleEvent(const SDL_Event& event) {
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (event.button.button == SDL_BUTTON_LEFT) {
             m_drag.reset();
+            // Angefasster Punkt: gezogen = übernehmen, sonst den Klick nachholen
+            if (m_pointGrab || m_roadGrab) {
+                const bool dragged = m_grabDragging;
+                if (dragged && m_roadGrab) {
+                    commitRoadEdit();
+                }
+                m_pointGrab.reset();
+                m_roadGrab.reset();
+                m_grabDragging = false;
+                m_roadPlan = {};
+                if (!dragged) {
+                    m_replayClick = true;
+                    onLeftDown(false, m_grabShift);
+                    m_replayClick = false;
+                }
+            }
             m_painting = false;
             if (m_decoStroke) {
                 endDecoStroke(); // Pinselstrich fertig
@@ -2430,6 +2487,56 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
     }
     const glm::vec2 point = m_snap.point;
 
+    // Punkte anfassen: erst Ziehen verschiebt, Loslassen ohne Ziehen wird als normaler Klick nachgeholt
+    const bool ctrl = (SDL_GetModState() & SDL_KMOD_CTRL) != 0;
+    if (!m_replayClick && !doubleClick && (m_tool == Tool::Road || m_tool == Tool::Lot || m_tool == Tool::River)) {
+        if (drawing()) {
+            // Punkt der laufenden Zeichnung (beim Grundstück schließt der Startpunkt, den nicht anfassen)
+            const size_t first = (m_tool == Tool::Lot && m_points.size() >= 3) ? 1 : 0;
+            std::optional<size_t> hit;
+            float best = std::max(m_snapRadius, 1.0f);
+            for (size_t i = first; i < m_points.size(); ++i) {
+                const float d = glm::distance(m_points[i], *m_cursor);
+                if (d < best) {
+                    best = d;
+                    hit = i;
+                }
+            }
+            if (hit) {
+                if (ctrl) {
+                    if (*hit < m_sharp.size()) {
+                        m_sharp[*hit] = !m_sharp[*hit]; // Strg+Klick: rund <-> eckig
+                    }
+                    return;
+                }
+                m_pointGrab = hit;
+                m_grabDragging = false;
+                m_grabShift = shift;
+                return;
+            }
+        } else if (m_tool == Tool::Road) {
+            // Bestehende Straße: Knoten verschieben oder Straße zum Bogen ziehen
+            if (const uint32_t node = m_roads.nodeAt(*m_cursor, std::max(m_snapRadius, 2.5f))) {
+                m_roadGrab = RoadGrab{true, node, 0.0f, *m_cursor};
+                m_grabDragging = false;
+                m_grabShift = shift;
+                return;
+            }
+            if (const uint32_t edgeId = m_roads.edgeAt(*m_cursor)) {
+                const RoadNetwork::Edge* e = m_roads.edge(edgeId);
+                m_roadGrab = RoadGrab{false, edgeId, closestPointOnPolyline(e->path, *m_cursor).arcLength, *m_cursor};
+                m_grabDragging = false;
+                m_grabShift = shift;
+                return;
+            }
+        } else if (m_tool == Tool::Lot && ctrl) {
+            if (auto corner = m_lots.cornerNear(*m_cursor, m_snapRadius)) {
+                m_lots.toggleCurved(*corner, m_roads); // Strg+Klick auf Ecke: rund <-> eckig
+                return;
+            }
+        }
+    }
+
     switch (m_tool) {
     case Tool::Road:
         if (doubleClick && m_points.size() >= 2) {
@@ -2439,7 +2546,7 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
         if (m_points.empty() || glm::distance(m_points.back(), point) > 0.5f) {
             m_points.push_back(point);
             // Scharfe Ecke: mit Shift, oder an einer Grundstücksecke bzw. -kante entlang
-            m_sharp.push_back(shift || m_snap.kind == SnapKind::AlignCorner || m_snap.kind == SnapKind::AlignEdge);
+            m_sharp.push_back(!nextCurved() || shift || m_snap.kind == SnapKind::AlignCorner || m_snap.kind == SnapKind::AlignEdge);
         }
         // Auf eine bestehende Straße geklickt: Straße endet dort
         if (m_points.size() >= 2 && (m_snap.kind == SnapKind::Road || m_snap.kind == SnapKind::Node)) {
@@ -2464,7 +2571,7 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
         }
         if (m_points.empty() || glm::distance(m_points.back(), point) > 0.3f) {
             m_points.push_back(point);
-            m_sharp.push_back(true);
+            m_sharp.push_back(!nextCurved());
         }
         break;
 
@@ -2495,7 +2602,7 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
         }
         if (m_points.empty() || glm::distance(m_points.back(), point) > 1.0f) {
             m_points.push_back(point);
-            m_sharp.push_back(false);
+            m_sharp.push_back(!nextCurved());
         }
         break;
 
@@ -2510,9 +2617,55 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
         }
         break;
 
+    case Tool::Circle:
+        if (m_points.empty()) {
+            m_points.push_back(*m_cursor); // Mitte
+            m_sharp.push_back(true);
+        } else if (buildCircle(m_circleKind, m_points[0], glm::distance(m_points[0], *m_cursor))) {
+            m_points.clear();
+            m_sharp.clear();
+        }
+        break;
+
     case Tool::None:
         break;
     }
+}
+
+void BuildTools::commitRoadEdit() {
+    if (!m_roadPlan.ok || m_roadPlan.paths.empty()) {
+        return; // rot: so nicht möglich, Straße bleibt, wie sie war
+    }
+    // Grundstücksecken, die am Rand einer Straße liegen, wandern mit
+    auto onBoundary = [&](glm::vec2 p, float tol) -> std::optional<glm::vec2> {
+        std::optional<glm::vec2> best;
+        float bestD = tol;
+        for (const RoadNetwork::Boundary& b : m_roads.boundaries()) {
+            const ClosestPoint cp = closestPointOnPolyline(b.line, p);
+            if (cp.distance < bestD) {
+                bestD = cp.distance;
+                best = cp.point;
+            }
+        }
+        return best;
+    };
+    std::vector<LotCollection::CornerRef> attached;
+    for (const auto& [id, lot] : m_lots.lots()) {
+        for (size_t i = 0; i < lot.corners.size(); ++i) {
+            if (onBoundary(lot.corners[i], 0.1f)) {
+                attached.push_back({id, i});
+            }
+        }
+    }
+    const RoadNetwork::EditBackup before = m_roads.backup();
+    m_roads.applyEdit(m_roadPlan);
+    for (const LotCollection::CornerRef& ref : attached) {
+        const glm::vec2 c = m_lots.lot(ref.lot)->corners[ref.index];
+        const glm::vec2 moved = c + m_roads.displacement(before, c, 12.0f);
+        const std::optional<glm::vec2> snapped = onBoundary(moved, 2.5f);
+        m_lots.setCornerQuiet(ref, snapped ? *snapped : moved);
+    }
+    m_lots.rebuildOutlines(m_roads);
 }
 
 bool BuildTools::finish() {
@@ -2529,16 +2682,17 @@ bool BuildTools::finish() {
         m_lots.cutByRoad(samplePath(m_points, m_sharp, 2.0f), roadWidth(m_roadType) * 0.5f, m_roads);
         m_lots.rebuildOutlines(m_roads);
     } else if (m_tool == Tool::Lot && m_points.size() >= 3) {
-        if (lotProblem(m_points)) {
+        const std::vector<bool> curved = curvedCorners(m_sharp);
+        if (lotProblem(m_points, curved)) {
             return false; // nicht ins Wasser bauen
         }
-        const uint32_t id = m_lots.add(m_points, m_roads, -1, m_civic);
+        const uint32_t id = m_lots.add(m_points, m_roads, -1, m_civic, curved);
         if (m_civic == CivicType::None) {
             placedLot = id;
         }
     } else if (m_tool == Tool::River && m_points.size() >= 2 && m_terrain) {
         // Fluss: weich durch die Punkte; nicht durch Grundstücke (Straßen werden zu Brücken)
-        const Polyline path = samplePath(m_points, std::vector<bool>(m_points.size(), false), 2.0f);
+        const Polyline path = samplePath(m_points, m_sharp, 2.0f);
         if (riverProblem(path)) {
             return false;
         }
@@ -2589,11 +2743,20 @@ std::string BuildTools::problemText() const {
 // ===========================================================================
 
 std::string BuildTools::statusText() const {
+    std::string text = baseStatusText();
+    if (m_tool == Tool::Road || m_tool == Tool::Lot || m_tool == Tool::River) {
+        text += m_curveMode ? "  |  Modus: KURVE (K wechselt, Strg = eckiger Punkt)"
+                            : "  |  Modus: ECKIG (K wechselt, Strg = runder Punkt)";
+    }
+    return text;
+}
+
+std::string BuildTools::baseStatusText() const {
     switch (m_tool) {
     case Tool::Road: {
         const std::string type = std::string(roadTypeName(m_roadType)) + " (1 = Typ wechseln)";
-        return drawing() ? type + ": weiter klicken, Shift = Ecke  |  Enter / Rechtsklick = fertig  |  Rücktaste = zurück"
-                         : type + ": Linksklick setzt Punkte, rastet an Straßen und Grundstücken ein";
+        return drawing() ? type + ": weiter klicken, Punkt ziehen = verschieben  |  Enter / Rechtsklick = fertig  |  Rücktaste = zurück"
+                         : type + ": Linksklick setzt Punkte  |  Straße oder Kreuzung anfassen und ziehen = verschieben";
     }
     case Tool::Lot:
         if (m_civic != CivicType::None) {
@@ -2602,7 +2765,7 @@ std::string BuildTools::statusText() const {
                               : ": Fläche markieren (Linksklick setzt Ecken)  |  je größer, desto größer das Gebäude");
         }
         return drawing() ? "Grundstück: weitere Ecken  |  Klick auf Startpunkt / Enter = fertig  |  Rücktaste = Ecke zurück"
-                         : "Grundstück: Linksklick setzt Ecken  |  bestehende Ecke ziehen = verschieben";
+                         : "Grundstück: Linksklick setzt Ecken  |  Ecke ziehen = verschieben, Strg+Klick = rund/eckig";
     case Tool::Demolish:
         return "Abreißen: Baum, Grundstück oder Straße anklicken";
     case Tool::Nature:
@@ -2615,6 +2778,19 @@ std::string BuildTools::statusText() const {
     case Tool::River:
         return drawing() ? "Fluss: weiter klicken  |  Enter / Rechtsklick = fertig  |  Rücktaste = zurück"
                          : "Fluss: Linksklick setzt Punkte, der Fluss fließt in Zeichenrichtung  |  Straßen werden zu Brücken";
+    case Tool::Circle: {
+        const char* name = m_circleKind == CircleKind::Roundabout ? "Kreisverkehr"
+                           : m_circleKind == CircleKind::Star     ? "Sternplatz"
+                                                                  : "Runder Platz";
+        if (!drawing()) {
+            return std::string(name) + ": Linksklick setzt die Mitte";
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%s: Maus = Größe (%.0f m)  |  Klick = bauen  |  Esc = abbrechen", name,
+                      m_cursor ? planCircle(m_circleKind, m_points[0], glm::distance(m_points[0], *m_cursor)).radius
+                               : 0.0f);
+        return buf;
+    }
     case Tool::None:
         break;
     }
@@ -2953,6 +3129,21 @@ MeshData BuildTools::buildPreview() const {
 
     switch (m_tool) {
     case Tool::Road: {
+        // Straße wird gerade verschoben: neue Lage zeigen (rot = so nicht möglich)
+        if (m_roadGrab && m_grabDragging) {
+            for (const auto& [id, path] : m_roadPlan.paths) {
+                const RoadNetwork::Edge* e = m_roads.edge(id);
+                appendRibbon(mesh, path, e ? e->width : 7.0f, 0.12f, m_roadPlan.ok ? kPreviewRoad : kDemolish);
+            }
+            marker(*m_cursor, m_roadPlan.ok ? kMarkerSnapped : kDemolish, 1.0f);
+            break;
+        }
+        // Nicht am Zeichnen: anfassbaren Knoten unter der Maus zeigen
+        if (!drawing()) {
+            if (const uint32_t node = m_roads.nodeAt(*m_cursor, std::max(m_snapRadius, 2.5f))) {
+                marker(m_roads.nodePosition(node), kMarkerPoint, 1.1f);
+            }
+        }
         std::vector<glm::vec2> pts = m_points;
         std::vector<bool> sharp = m_sharp;
         pts.push_back(m_snap.point);
@@ -2965,8 +3156,9 @@ MeshData BuildTools::buildPreview() const {
         if (!m_roadCheck.ok) {
             marker(m_roadCheck.problem, kDemolish, 1.4f); // Stelle des Problems
         }
-        for (glm::vec2 p : m_points) {
-            marker(p, kMarkerPoint, 0.6f);
+        for (size_t i = 0; i < m_points.size(); ++i) { // runde Punkte blau, eckige wie bisher
+            const bool round = i < m_sharp.size() && !m_sharp[i];
+            marker(m_points[i], round ? kMarkerCurve : kMarkerPoint, round ? 0.75f : 0.6f);
         }
         marker(m_snap.point, cursorColor, 0.9f);
         break;
@@ -2978,11 +3170,13 @@ MeshData BuildTools::buildPreview() const {
             break;
         }
         std::vector<glm::vec2> pts = m_points;
+        std::vector<bool> curved = curvedCorners(m_sharp);
         if (drawing() && m_snap.kind != SnapKind::Start) {
             pts.push_back(m_snap.point);
+            curved.push_back(nextCurved());
         }
         if (pts.size() >= 3) {
-            const Polyline outline = m_lots.previewOutline(pts, m_roads);
+            const Polyline outline = m_lots.previewOutline(pts, m_roads, curved);
             // Vorschau über dem Gelände (am Hang auf der höchsten Stelle)
             float lift = 0.0f;
             for (glm::vec2 p : outline) {
@@ -3021,6 +3215,11 @@ MeshData BuildTools::buildPreview() const {
                     // Innerer Rand: hier entstehen die Häuser (kräftige dunkle Linie)
                     appendRing(mesh, closed(rect), 0.28f, y + 0.03f, glm::vec3(0.12f, 0.11f, 0.10f));
                 }
+                // Blockrand: Häuser folgen der Form des Grundstücks
+                for (const LotLayout::Block& b : layout.blocks) {
+                    appendPolygon(mesh, b.outline, y + 0.02f, buildingTypeColor(b.type));
+                    appendRing(mesh, closed(b.outline), 0.28f, y + 0.03f, glm::vec3(0.12f, 0.11f, 0.10f));
+                }
                 // Bauplätze im Garten: gestrichelter heller Rand, Symbol zeichnet die Oberfläche (previewSlots)
                 for (const LotLayout::GardenSlot& g : layout.gardenSlots) {
                     const glm::vec2 ex = g.axisX * (g.halfSize.x - 0.15f);
@@ -3040,8 +3239,9 @@ MeshData BuildTools::buildPreview() const {
             const float lift = m_terrain ? std::max(m_terrain->heightAt(pts[0]), m_terrain->heightAt(pts[1])) : 0.0f;
             appendRibbon(mesh, pts, 0.35f * markerScale, lift + LotCollection::kLotHeight + 0.09f, kPreviewLine);
         }
-        for (glm::vec2 p : m_points) {
-            marker(p, kMarkerPoint, 0.6f);
+        for (size_t i = 0; i < m_points.size(); ++i) { // runde Punkte blau, eckige wie bisher
+            const bool round = i < m_sharp.size() && !m_sharp[i];
+            marker(m_points[i], round ? kMarkerCurve : kMarkerPoint, round ? 0.75f : 0.6f);
         }
         if (!drawing()) {
             // Ziehbare Ecke unter der Maus hervorheben
@@ -3096,9 +3296,11 @@ MeshData BuildTools::buildPreview() const {
 
     case Tool::River: {
         std::vector<glm::vec2> pts = m_points;
+        std::vector<bool> sharp = m_sharp;
         pts.push_back(*m_cursor);
+        sharp.push_back(false);
         if (pts.size() >= 2) {
-            const Polyline path = samplePath(pts, std::vector<bool>(pts.size(), false), 2.0f);
+            const Polyline path = samplePath(pts, sharp, 2.0f);
             // Wasserband in Flussbreite über dem Gelände (rot, wenn es ein Grundstück trifft)
             const glm::vec3 col = m_riverProblem ? kDemolish : glm::vec3(0.40f, 0.68f, 0.95f);
             for (size_t i = 0; i + 1 < path.size(); ++i) {
@@ -3117,9 +3319,33 @@ MeshData BuildTools::buildPreview() const {
         if (m_riverProblem) {
             marker(*m_riverProblem, kDemolish, 1.4f);
         }
-        for (glm::vec2 p : m_points) {
-            marker(p, kMarkerPoint, 0.6f);
+        for (size_t i = 0; i < m_points.size(); ++i) { // runde Punkte blau, eckige wie bisher
+            const bool round = i < m_sharp.size() && !m_sharp[i];
+            marker(m_points[i], round ? kMarkerCurve : kMarkerPoint, round ? 0.75f : 0.6f);
         }
+        marker(*m_cursor, kMarkerFree, 0.9f);
+        break;
+    }
+
+    case Tool::Circle: {
+        if (!drawing()) {
+            marker(*m_cursor, kMarkerFree, 0.9f);
+            break;
+        }
+        const glm::vec2 c = m_points[0];
+        const CirclePlan plan = planCircle(m_circleKind, c, glm::distance(c, *m_cursor));
+        const float lift = m_terrain ? m_terrain->heightAt(c) : 0.0f;
+        if (!plan.plaza.empty()) {
+            appendPolygon(mesh, samplePath(plan.plaza, std::vector<bool>(plan.plaza.size(), false), 1.5f),
+                          lift + LotCollection::kLotHeight + 0.06f, plan.ok ? kPreviewLot : kDemolish);
+        }
+        for (const std::vector<glm::vec2>& part : plan.roads) {
+            appendRibbon(mesh, part, roadWidth(m_roadType), lift + 0.09f, plan.ok ? kPreviewRoad : kDemolish);
+        }
+        if (!plan.ok) {
+            marker(plan.problem, kDemolish, 1.4f);
+        }
+        marker(c, kMarkerPoint, 0.8f);
         marker(*m_cursor, kMarkerFree, 0.9f);
         break;
     }
@@ -3182,11 +3408,11 @@ std::optional<glm::vec2> BuildTools::riverProblem(const Polyline& path) const {
 }
 
 // Erste Stelle im Grundstück, die im Fluss oder direkt am Ufer läge
-std::optional<glm::vec2> BuildTools::lotProblem(const std::vector<glm::vec2>& corners) const {
+std::optional<glm::vec2> BuildTools::lotProblem(const std::vector<glm::vec2>& corners, const std::vector<bool>& curved) const {
     if (m_terrain == nullptr || corners.size() < 3) {
         return std::nullopt;
     }
-    const Polyline outline = m_lots.previewOutline(corners, m_roads);
+    const Polyline outline = m_lots.previewOutline(corners, m_roads, curved);
     if (outline.size() < 3) {
         return std::nullopt;
     }
@@ -3224,6 +3450,109 @@ void BuildTools::debugLotPreview(const std::vector<glm::vec2>& corners) {
     m_cursor = corners.back();
     m_snap = snap(corners.back());
     m_lotProblem = lotProblem([&] { auto p = m_points; p.push_back(m_snap.point); return p; }());
+}
+
+} // namespace tt
+
+namespace tt {
+
+bool BuildTools::debugRoadDrag(glm::vec2 from, glm::vec2 to) {
+    if (const uint32_t node = m_roads.nodeAt(from, 2.5f)) {
+        m_roadPlan = m_roads.planMoveNode(node, to);
+    } else if (const uint32_t edgeId = m_roads.edgeAt(from)) {
+        m_roadPlan = m_roads.planBend(edgeId, closestPointOnPolyline(m_roads.edge(edgeId)->path, from).arcLength, to - from);
+    } else {
+        return false;
+    }
+    const bool ok = m_roadPlan.ok;
+    commitRoadEdit();
+    m_roadPlan = {};
+    return ok;
+}
+
+} // namespace tt
+
+namespace tt {
+
+// ---------------------------------------------------------------------------
+// Kreis-Werkzeug: Kreisverkehr, Sternplatz, runder Platz
+// ---------------------------------------------------------------------------
+BuildTools::CirclePlan BuildTools::planCircle(CircleKind kind, glm::vec2 center, float radius) const {
+    CirclePlan plan;
+    const float width = roadWidth(m_roadType);
+    const float minR = kind == CircleKind::Plaza ? 6.0f : width + 5.0f;
+    plan.radius = std::clamp(radius, minR, 45.0f);
+    const float r = plan.radius;
+    constexpr float kTau = 6.28318531f;
+    auto at = [&](float angle, float rad) { return center + glm::vec2(std::cos(angle), std::sin(angle)) * rad; };
+    if (kind != CircleKind::Plaza) {
+        // Ring aus Bögen (Knoten an den Armen); dicht gesetzte Punkte, damit der Bogen rund wird
+        const int arcs = kind == CircleKind::Star ? 6 : 4;
+        const int steps = 96 / arcs; // Punkte je Bogen
+        for (int a = 0; a < arcs; ++a) {
+            std::vector<glm::vec2> arc;
+            for (int s = 0; s <= steps; ++s) {
+                arc.push_back(at(kTau * (static_cast<float>(a) + static_cast<float>(s) / static_cast<float>(steps)) /
+                                     static_cast<float>(arcs),
+                                 r));
+            }
+            plan.roads.push_back(std::move(arc));
+        }
+        if (kind == CircleKind::Star) {
+            const float len = std::max(18.0f, r * 1.2f);
+            for (int a = 0; a < arcs; ++a) {
+                const float angle = kTau * static_cast<float>(a) / static_cast<float>(arcs);
+                plan.roads.push_back({at(angle, r), at(angle, r + len)});
+            }
+        }
+        // Insel in der Mitte: runder Platz bis an den inneren Fahrbahnrand
+        const float island = r - width * 0.5f - 0.05f;
+        if (island >= 5.0f) {
+            for (int k = 0; k < 8; ++k) {
+                plan.plaza.push_back(at(kTau * (static_cast<float>(k) + 0.5f) / 8.0f, island));
+            }
+        }
+        // Prüfen wie beim Straßen-Werkzeug: jeder Teil für sich gegen das bestehende Netz
+        for (const std::vector<glm::vec2>& part : plan.roads) {
+            const std::vector<bool> sharp(part.size(), false);
+            const RoadNetwork::RoadCheck check = m_roads.checkRoad(part, m_roadType, sharp);
+            if (!check.ok) {
+                plan.ok = false;
+                plan.problem = check.problem;
+                return plan;
+            }
+        }
+    } else {
+        for (int k = 0; k < 10; ++k) {
+            plan.plaza.push_back(at(kTau * static_cast<float>(k) / 10.0f, r));
+        }
+    }
+    if (!plan.plaza.empty()) {
+        if (const std::optional<glm::vec2> wet = lotProblem(plan.plaza, std::vector<bool>(plan.plaza.size(), true))) {
+            plan.ok = false;
+            plan.problem = *wet;
+        }
+    }
+    return plan;
+}
+
+bool BuildTools::buildCircle(CircleKind kind, glm::vec2 center, float radius) {
+    const CirclePlan plan = planCircle(kind, center, radius);
+    if (!plan.ok) {
+        return false;
+    }
+    for (const std::vector<glm::vec2>& part : plan.roads) {
+        const std::vector<bool> sharp(part.size(), false);
+        m_roads.addRoad(part, m_roadType, sharp);
+        m_lots.cutByRoad(samplePath(part, sharp, 2.0f), roadWidth(m_roadType) * 0.5f, m_roads);
+    }
+    if (!plan.roads.empty()) {
+        m_lots.rebuildOutlines(m_roads);
+    }
+    if (!plan.plaza.empty()) {
+        m_lots.addPlaza(plan.plaza, m_roads);
+    }
+    return true;
 }
 
 } // namespace tt

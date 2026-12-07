@@ -1,4 +1,4 @@
-// TinyTown – lebendige Miniatur-Stadt
+﻿// TinyTown – lebendige Miniatur-Stadt
 // Schritt 4: Straßen ziehen (Kurven, Kreuzungen) und freie Grundstücke mit Einrasten.
 //
 // Tasten:  1 Straße  |  2 Grundstück  |  3 Abreißen  (Details: game/BuildTools.h)
@@ -18,6 +18,7 @@
 #include "city/RoadNetwork.h"
 #include "city/Terrain.h"
 #include "city/Bridges.h"
+#include "geometry/Polygon.h"
 #include "geometry/Skeleton.h"
 #include "game/BuildTools.h"
 #include "game/Construction.h"
@@ -124,6 +125,10 @@ std::vector<glm::vec3> g_testFills; // --fill x z radius: Fluss auffüllen (Test
 std::vector<std::pair<int, std::vector<glm::vec2>>> g_testRoads; // --road typ(0 Gasse,1 Straße,2 Haupt) x z x z ...: Straße (Test)
 std::vector<std::vector<glm::vec2>> g_testLots; // --lot x z x z x z ...: Grundstück (Test, Ecken)
 std::vector<std::vector<glm::vec2>> g_testLotsLate; // --latelot x z ...: Grundstück erst nach dem Start bauen (wie im Spiel)
+int g_testLotStyle = -1; // --lotstyle N: Stadt-Stil der Test-Grundstücke (-1 = automatisch)
+std::vector<std::vector<glm::vec2>> g_testCurveLots; // --curvelot x z ...: Grundstück mit lauter runden Ecken (Test)
+std::vector<glm::vec4> g_testCircles; // --circle art x z radius: 0 Kreisverkehr, 1 Sternplatz, 2 runder Platz (Test)
+std::vector<glm::vec4> g_testRoadDrags; // --roaddrag fx fz tx tz: Straße anfassen und ziehen (Test)
 struct TestCivic { int type = 1, level = 1, style = -1, addons = 0; std::vector<glm::vec2> pts; };
 std::vector<TestCivic> g_testCivics; // --civic typ stufe stil anbauten x z ...: öffentliches Gebäude (Test)
 int g_gardenKind = -1;      // --gardenkind K STUFE: Anbau K überall bauen, wo er hinpasst (Test), Kamera auf den größten
@@ -446,6 +451,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
         {
             std::vector<glm::vec4> table(tt::Renderer::kPaletteTableEntries, glm::vec4(0.6f));
             const auto& palettes = tt::builtinPalettes();
+            std::fprintf(stderr, "[TinyTown] Farbvarianten: %zu von %d\n", palettes.size(), tt::kMaxPalettes);
             for (size_t p = 0; p < palettes.size() && p < static_cast<size_t>(tt::kMaxPalettes); ++p) {
                 for (int r = 0; r < tt::kRoleCount; ++r) {
                     // rgb = Farbe, a = Oberflächen-Material (für Kit-Bauteile)
@@ -558,7 +564,10 @@ int run(bool testScene, bool noInput, bool styleTest) {
             terrain.fillRiver(glm::vec2(f.x, f.y), f.z);
         }
         for (const auto& pts : g_testLots) { // Test: wie mit dem Grundstücks-Werkzeug gezeichnet
-            lots.add(pts, roads);
+            lots.add(pts, roads, g_testLotStyle);
+        }
+        for (const auto& pts : g_testCurveLots) {
+            lots.add(pts, roads, g_testLotStyle, tt::CivicType::None, std::vector<bool>(pts.size(), true));
         }
         for (const TestCivic& c : g_testCivics) {
             const uint32_t id = lots.add(c.pts, roads, c.style, static_cast<tt::CivicType>(c.type));
@@ -573,6 +582,26 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     }
                 }
             }
+        }
+        if (!g_testLots.empty() || !g_testCurveLots.empty()) { // Test: Aufteilung der Grundstücke ausgeben
+            for (const auto& [id, l] : lots.lots()) {
+                std::fprintf(stderr, "lot %u: stil %d, umriss %zu punkte, flaeche %.0f, haeuser %zu, bloecke %zu\n", id,
+                             l.cityStyle, l.outline.size(), std::abs(tt::signedArea(l.outline)), l.layout.houses.size(),
+                             l.layout.blocks.size());
+                for (const auto& b : l.layout.blocks) {
+                    std::fprintf(stderr, "  block %zu punkte, %d geschosse, laden %d, ecke %d\n", b.outline.size(), b.floors,
+                                 b.shop ? 1 : 0, b.corner ? 1 : 0);
+                }
+            }
+        }
+        for (const glm::vec4& c : g_testCircles) { // Test: Kreis-Werkzeug
+            const bool ok = tools.buildCircle(static_cast<tt::CircleKind>(static_cast<int>(c.x)), glm::vec2(c.y, c.z), c.w);
+            std::fprintf(stderr, "circle %d bei %.1f %.1f r %.1f: %s\n", static_cast<int>(c.x), c.y, c.z, c.w,
+                         ok ? "ok" : "abgelehnt");
+        }
+        for (const glm::vec4& d : g_testRoadDrags) { // Test: Straße anfassen und ziehen
+            const bool ok = tools.debugRoadDrag(glm::vec2(d.x, d.y), glm::vec2(d.z, d.w));
+            std::fprintf(stderr, "roaddrag %.1f %.1f -> %.1f %.1f: %s\n", d.x, d.y, d.z, d.w, ok ? "ok" : "abgelehnt");
         }
         if (g_selectDemo) {
             // Für Screenshots: das Haus, das dem Kameraziel am nächsten ist, auswählen
@@ -1220,7 +1249,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 static int lateFrame = 0; // Test: Grundstücke wie mit dem Werkzeug während des Spiels
                 if (++lateFrame == 30) {
                     for (const auto& pts : g_testLotsLate) {
-                        lots.add(pts, roads);
+                        lots.add(pts, roads, g_testLotStyle);
                     }
                 }
             }
@@ -1414,6 +1443,24 @@ int main(int argc, char* argv[]) {
                 i += 2;
             }
             g_testCivics.push_back(c);
+        } else if (std::strcmp(argv[i], "--roaddrag") == 0 && i + 4 < argc) {
+            glm::vec4 d;
+            for (int k = 0; k < 4; ++k) {
+                d[k] = static_cast<float>(std::atof(argv[++i]));
+            }
+            g_testRoadDrags.push_back(d);
+        } else if (std::strcmp(argv[i], "--circle") == 0 && i + 4 < argc) {
+            g_testCircles.emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr),
+                                       std::strtof(argv[i + 3], nullptr), std::strtof(argv[i + 4], nullptr));
+            i += 4;
+        } else if (std::strcmp(argv[i], "--lotstyle") == 0 && i + 1 < argc) {
+            g_testLotStyle = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--curvelot") == 0) {
+            g_testCurveLots.emplace_back();
+            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
+                g_testCurveLots.back().emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
+                i += 2;
+            }
         } else if (std::strcmp(argv[i], "--lot") == 0) {
             g_testLots.emplace_back();
             while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {

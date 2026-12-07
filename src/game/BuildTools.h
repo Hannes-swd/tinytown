@@ -17,6 +17,13 @@ union SDL_Event;
 
 namespace tt {
 
+// Kreis-Werkzeug: was entsteht
+enum class CircleKind {
+    Roundabout, // Ringstraße, in der Mitte ein runder Platz
+    Star,       // wie Kreisverkehr, dazu sechs Straßen strahlenförmig nach außen
+    Plaza,      // runder Platz ohne Straße (Pflaster, Brunnen, Baumring)
+};
+
 enum class Tool {
     None,     // Auswählen: Klick auf ein Haus wählt es aus
     Road,     // [1] Straße ziehen
@@ -26,6 +33,7 @@ enum class Tool {
     Terrain,  // Gelände um eine Stufe heben/senken (Klick)
     River,    // Fluss zeichnen (Punkte wie bei Straßen)
     RiverFill, // Fluss auffüllen (Pinsel: Klicken oder Ziehen)
+    Circle,    // Kreisverkehr, Sternplatz oder runder Platz (Mitte klicken, Radius ziehen, klicken)
 };
 
 // Bau-Werkzeuge: Eingaben -> Änderungen an Straßen und Grundstücken.
@@ -84,7 +92,21 @@ public:
     // Fluss-Werkzeug: halbe Breite des gezeichneten Flusses in Metern
     float riverHalfWidth() const { return m_riverHalfWidth; }
     void setRiverHalfWidth(float w) { m_riverHalfWidth = w; }
+    // Zeichnen: Kurven-Modus (K schaltet um). Strg gedrückt dreht ihn für den nächsten Punkt um.
+    bool curveMode() const { return m_curveMode; }
+    void setCurveMode(bool on) { m_curveMode = on; }
+    // Kreis-Werkzeug
+    CircleKind circleKind() const { return m_circleKind; }
+    void setCircleKind(CircleKind kind) {
+        setTool(Tool::Circle);
+        m_circleKind = kind;
+    }
+    // Kreis bauen (auch für Tests): false = geht dort nicht
+    bool buildCircle(CircleKind kind, glm::vec2 center, float radius);
+    // Wird der nächste Punkt rund (Kurve) statt eckig?
+    bool nextCurved() const;
     std::string statusText() const;
+    std::string baseStatusText() const;
     // Warum die geplante Straße nicht gebaut werden kann (leer = alles in Ordnung)
     std::string problemText() const;
 
@@ -177,6 +199,8 @@ public:
     float previewLift() const { return m_previewLift; } // Höhe des Geländes unter der Grundstücks-Vorschau
     // Nur für Screenshots: Grundstück "wird gerade gezeichnet" mit diesen Ecken (letzte = Mauszeiger)
     void debugLotPreview(const std::vector<glm::vec2>& corners);
+    // Nur für Tests: Straße bei from anfassen und nach to ziehen (wie mit der Maus)
+    bool debugRoadDrag(glm::vec2 from, glm::vec2 to);
 
 private:
     enum class SnapKind {
@@ -216,8 +240,18 @@ private:
     std::optional<glm::vec2> riverProblem(const Polyline& path) const;
     mutable float m_previewLift = 0.0f;
     CivicType m_civic = CivicType::None;
+    bool m_curveMode = false; // false = eckig zeichnen, true = Kurven
+    CircleKind m_circleKind = CircleKind::Roundabout;
+    struct CirclePlan {
+        std::vector<std::vector<glm::vec2>> roads; // Bögen des Rings und Arme
+        std::vector<glm::vec2> plaza;              // Ecken des Platzes (leer = keiner)
+        float radius = 0.0f;
+        bool ok = true;
+        glm::vec2 problem{0.0f};
+    };
+    CirclePlan planCircle(CircleKind kind, glm::vec2 center, float radius) const;
     std::optional<glm::vec2> m_lotProblem; // Stelle, an der das geplante Grundstück im Wasser läge
-    std::optional<glm::vec2> lotProblem(const std::vector<glm::vec2>& corners) const;
+    std::optional<glm::vec2> lotProblem(const std::vector<glm::vec2>& corners, const std::vector<bool>& curved = {}) const;
     bool m_painting = false;          // linke Maustaste gehalten (Natur verteilen)
     glm::vec2 m_lastPaint{1e9f, 1e9f};
     uint32_t m_plantCounter = 0;
@@ -376,6 +410,21 @@ private:
     std::optional<glm::vec2> selectedHeights() const;
 
     std::optional<LotCollection::CornerRef> m_drag; // Ecke wird gerade verschoben
+    // Punkte verschieben im Zeichen-Werkzeug: Anfassen merkt den Punkt, erst Ziehen (> 6 Pixel) verschiebt ihn,
+    // Loslassen ohne Ziehen ist ein normaler Klick.
+    struct RoadGrab {
+        bool node = false; // true = Knoten (Ende/Kreuzung), false = Straße an Stelle arc biegen
+        uint32_t id = 0;
+        float arc = 0.0f;
+        glm::vec2 start{0.0f}; // Bodenpunkt beim Anfassen
+    };
+    std::optional<RoadGrab> m_roadGrab;
+    RoadNetwork::EditPlan m_roadPlan;         // Vorschau der verschobenen Straße
+    std::optional<size_t> m_pointGrab;        // Punkt der laufenden Zeichnung
+    bool m_grabDragging = false;              // wird gerade gezogen (nicht nur angefasst)
+    bool m_grabShift = false;                 // Shift beim Anfassen (für den nachgeholten Klick)
+    bool m_replayClick = false;               // nachgeholter Klick: nichts anfassen
+    void commitRoadEdit();
     mutable std::vector<LotLayout::GardenSlot> m_previewSlots;
     glm::vec2 m_rightDownPos{0.0f};
     glm::vec2 m_leftDownPos{0.0f};

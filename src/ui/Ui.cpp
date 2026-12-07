@@ -1166,7 +1166,8 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
     // Zu welcher Kategorie gehört das aktive Werkzeug?
     const auto categoryOf = [&](Tool t, Tab& out) {
         switch (t) {
-        case Tool::Road: out = Tab::Transport; return true;
+        case Tool::Road:
+        case Tool::Circle: out = Tab::Transport; return true;
         case Tool::Lot: out = tools.civic() != CivicType::None ? Tab::Civic : Tab::Buildings; return true;
         case Tool::Demolish: out = Tab::Demolish; return true;
         case Tool::Nature: out = Tab::Nature; return true;
@@ -1324,6 +1325,19 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         next();
         return iconButton(id, icon, on, kToolSize, name, detail);
     };
+    // Zeichnen: Kurven oder Ecken (Straßen, Grundstücke, Flüsse)
+    const auto curveToggle = [&] {
+        next();
+        vSeparator(kToolSize);
+        firstTool = true;
+        const bool curve = tools.curveMode();
+        if (tool("##curve", curve ? Icon::CurveMode : Icon::CornerMode, curve,
+                 curve ? "Zeichnen: Kurven (K)" : "Zeichnen: Ecken (K)",
+                 "Klick oder K schaltet um\nStrg gedrückt halten = nächster Punkt andersherum\nVorhandene Punkte "
+                 "anfassen und ziehen = verschieben  ·  Strg+Klick = rund/eckig")) {
+            tools.setCurveMode(!curve);
+        }
+    };
 
     switch (m_tab) {
     case Tab::Transport: {
@@ -1333,12 +1347,36 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         for (int i = 0; i < 3; ++i) {
             ImGui::PushID(i);
             if (tool("##road", icons[i], roadTool && tools.roadType() == types[i], roadTypeName(types[i]),
-                     "Linksklick setzt Punkte  ·  Shift = Ecke\nEnter / Rechtsklick = fertig  ·  rastet an Straßen und "
+                     "Linksklick setzt Punkte\nEnter / Rechtsklick = fertig  ·  rastet an Straßen und "
                      "Grundstücken ein")) {
                 use(Tool::Road);
                 tools.setRoadType(types[i]);
             }
             ImGui::PopID();
+        }
+        curveToggle();
+        // Kreis-Werkzeug: Mitte klicken, Maus zieht den Radius auf, Klick baut
+        next();
+        vSeparator(kToolSize);
+        firstTool = true;
+        {
+            const CircleKind kinds[] = {CircleKind::Roundabout, CircleKind::Star, CircleKind::Plaza};
+            const Icon circleIcons[] = {Icon::Roundabout, Icon::StarPlaza, Icon::Plaza};
+            const char* names[] = {"Kreisverkehr", "Sternplatz", "Runder Platz"};
+            const char* details[] = {
+                "Ringstraße mit rundem Platz in der Mitte\nMitte klicken, Maus = Größe, Klick = bauen  ·  Straßen "
+                "an den Ring anschließen",
+                "Kreisverkehr mit sechs Straßen strahlenförmig nach außen\nMitte klicken, Maus = Größe, Klick = bauen",
+                "Gepflasterter runder Platz mit Brunnen und Bäumen\nMitte klicken, Maus = Größe, Klick = bauen"};
+            for (int i = 0; i < 3; ++i) {
+                ImGui::PushID(10 + i);
+                if (tool("##circle", circleIcons[i], tools.tool() == Tool::Circle && tools.circleKind() == kinds[i],
+                         names[i], details[i])) {
+                    tools.setCircleKind(kinds[i]);
+                    m_lastTool = static_cast<int>(tools.tool());
+                }
+                ImGui::PopID();
+            }
         }
         const std::string problem = tools.problemText();
         if (!problem.empty()) {
@@ -1357,6 +1395,7 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                  "anklicken (Auswählen) = ausbauen")) {
             use(Tool::Lot);
         }
+        curveToggle();
         if (tool("##grow", Icon::Grow, autoGrow, autoGrow ? "Wachsen: an" : "Wachsen: aus",
                  "Häuser stocken mit der Zeit von selbst auf")) {
             autoGrow = !autoGrow;
@@ -1395,6 +1434,7 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
             }
             ImGui::PopID();
         }
+        curveToggle();
         break;
     }
     case Tab::Nature: {
@@ -1470,6 +1510,7 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
             }
             ImGui::PopID();
         }
+        curveToggle();
         next();
         vSeparator(kToolSize);
         firstTool = true;

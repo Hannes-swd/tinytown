@@ -37,6 +37,8 @@ struct GardenAddon {
 
 struct Lot {
     std::vector<glm::vec2> corners;
+    // curved[i] = true: an Ecke i ist der freie Rand rund (Kurve) statt eckig; leer = alle eckig
+    std::vector<bool> curved;
     glm::vec3 color{1.0f};
     Polyline outline;  // berechnet
     LotLayout layout;  // berechnet: Häuser, Gärten, Innenhöfe
@@ -62,6 +64,8 @@ struct Lot {
     std::map<uint32_t, HouseShape> shapes;
     // Index in layout.houses -> Fenster und Türen des Spielers (Fenster-Werkzeug)
     std::map<uint32_t, FacadeEdits> facades;
+    // Runder Platz (Kreis-Werkzeug): gepflastert, Brunnen in der Mitte, Bäume rundum, keine Häuser
+    bool plaza = false;
 };
 
 class LotCollection {
@@ -81,7 +85,9 @@ public:
 
     // cityStyle < 0: aus der Nachbarschaft übernehmen (weit weg: neue Stadt mit eigenem Stil)
     uint32_t add(std::vector<glm::vec2> corners, const RoadNetwork& roads, int cityStyle = -1,
-                 CivicType civic = CivicType::None);
+                 CivicType civic = CivicType::None, std::vector<bool> curved = {});
+    // Runder Platz (lauter runde Ecken): gepflastert, Brunnen, Baumring. 0 = passt nicht hin
+    uint32_t addPlaza(std::vector<glm::vec2> corners, const RoadNetwork& roads);
     // Ausbaustufe eines öffentlichen Gebäudes ändern (1..3); false = geht nicht
     bool setCivicLevel(uint32_t lot, int level, const RoadNetwork& roads);
     // Stadt-Stil, den ein neues Grundstück an dieser Stelle bekommen würde
@@ -97,6 +103,10 @@ public:
     };
     std::optional<CornerRef> cornerNear(glm::vec2 p, float radius) const;
     void moveCorner(CornerRef ref, glm::vec2 position, const RoadNetwork& roads);
+    // Ecke rund <-> eckig umschalten (Strg+Klick)
+    void toggleCurved(CornerRef ref, const RoadNetwork& roads);
+    // Ecken setzen ohne Neuberechnung (danach rebuildOutlines), z. B. wenn eine Straße verschoben wurde
+    void setCornerQuiet(CornerRef ref, glm::vec2 position);
 
     // Einrasten an bestehenden Grundstücken (eine Ecke kann ausgenommen werden).
     std::optional<glm::vec2> snapToCorner(glm::vec2 p, float radius, std::optional<CornerRef> exclude) const;
@@ -278,10 +288,12 @@ public:
     const std::map<uint32_t, Lot>& lots() const { return m_lots; }
 
     // Umriss aus Ecken berechnen (folgt Straßenrändern, noch ohne Beschneiden).
-    static Polyline computeOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads);
+    static Polyline computeOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads,
+                                   const std::vector<bool>& curved = {});
 
     // Umriss für die Vorschau beim Zeichnen: wie ein neues Grundstück beschnitten.
-    Polyline previewOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads) const;
+    Polyline previewOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads,
+                            const std::vector<bool>& curved = {}) const;
 
 private:
     // Schneidet Straßen-/Kreuzungsflächen und alle Grundstücke mit kleinerer ID heraus.

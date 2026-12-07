@@ -99,11 +99,25 @@ struct LotLayout {
         bool courtyard = false;
     };
     std::vector<GardenSlot> gardenSlots;
+
+    // Blockrand (Pariser Art, oder Grundstücke mit runden/spitzen Kanten): Häuser als Streifen entlang der Straße,
+    // die jeder Kurve folgen und spitze Ecken ausfüllen. Grundriss als beliebiges Vieleck (Welt x/z).
+    struct Block {
+        Polyline outline;
+        glm::vec2 street{0.0f, -1.0f}; // Richtung zur Straße (Tür, Läden)
+        BuildingType type = BuildingType::Apartment;
+        int floors = 4;
+        bool shop = false;   // Läden im Erdgeschoss zur Straße
+        bool corner = false; // Eckhaus (etwas höher)
+        uint32_t seed = 0;
+    };
+    std::vector<Block> blocks;
 };
 
 // Normal: Regeln oben. Dense: dichte Altstadt – viele kleine Häuser verschiedener Höhe,
 // dazwischen schmale Gassen und kleine Plätze (keine Gärten).
-enum class LayoutMode { Normal, Dense };
+// Perimeter: Blockrand – Häuser umlaufend entlang der Straßen, Innenhof in der Mitte (Pariser Boulevard).
+enum class LayoutMode { Normal, Dense, Perimeter };
 
 LotLayout layoutLot(const Polyline& outline, const RoadNetwork& roads, uint32_t seed,
                     LayoutMode mode = LayoutMode::Normal);

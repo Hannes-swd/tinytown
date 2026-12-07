@@ -126,13 +126,103 @@ Polyline LotCollection::clipOutline(const Polyline& outline, uint32_t olderThan,
     return best;
 }
 
-Polyline LotCollection::previewOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads) const {
-    return clipOutline(computeOutline(corners, roads), UINT32_MAX, roads);
+Polyline LotCollection::previewOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads,
+                                       const std::vector<bool>& curved) const {
+    return clipOutline(computeOutline(corners, roads, curved), UINT32_MAX, roads);
+}
+
+namespace {
+// Runder Platz: in der Mitte ein Bauplatz (Brunnen), Bäume im Ring am Rand, keine Häuser
+LotLayout layoutPlaza(const Polyline& outline) {
+    LotLayout out;
+    if (outline.size() < 3) {
+        return out;
+    }
+    glm::vec2 c(0.0f);
+    for (glm::vec2 p : outline) {
+        c += p / static_cast<float>(outline.size());
+    }
+    const float r = std::sqrt(std::abs(signedArea(outline)) / 3.14159265f); // Radius eines gleich großen Kreises
+    float slotHalf = 0.0f;
+    if (r >= 6.5f && pointInPolygon(outline, c)) {
+        for (float s = std::min(r * 0.42f, 9.0f); s >= 4.0f; s -= 0.25f) {
+            bool fits = true;
+            for (glm::vec2 o : {glm::vec2(-1, -1), glm::vec2(1, -1), glm::vec2(1, 1), glm::vec2(-1, 1)}) {
+                fits = fits && pointInPolygon(outline, c + o * (s + 0.5f));
+            }
+            if (fits) {
+                slotHalf = s;
+                break;
+            }
+        }
+    }
+    if (slotHalf > 0.0f) {
+        LotLayout::GardenSlot slot;
+        slot.center = c;
+        slot.halfSize = glm::vec2(slotHalf);
+        out.gardenSlots.push_back(slot);
+    }
+    // Baumring: etwa alle 7 m, 2,5 m vom Rand, nicht auf dem Brunnenplatz
+    const Polyline ring = insetPolygon(outline, 2.5f);
+    float walked = 3.5f;
+    for (size_t i = 0; i < ring.size(); ++i) {
+        const glm::vec2 a = ring[i];
+        const glm::vec2 b = ring[(i + 1) % ring.size()];
+        const float len = glm::distance(a, b);
+        while (walked < len) {
+            const glm::vec2 p = glm::mix(a, b, walked / len);
+            const glm::vec2 d = glm::abs(p - c);
+            if (pointInPolygon(outline, p) && (slotHalf <= 0.0f || std::max(d.x, d.y) > slotHalf + 1.5f)) {
+                out.streetTrees.push_back(p);
+            }
+            walked += 7.0f;
+        }
+        walked -= len;
+    }
+    return out;
+}
+} // namespace
+
+uint32_t LotCollection::addPlaza(std::vector<glm::vec2> corners, const RoadNetwork& roads) {
+    if (corners.size() < 3) {
+        return 0;
+    }
+    const uint32_t id = m_nextId++;
+    Lot& lot = m_lots[id];
+    lot.curved.assign(corners.size(), true);
+    lot.corners = std::move(corners);
+    glm::vec2 mid(0.0f);
+    for (glm::vec2 p : lot.corners) {
+        mid += p / static_cast<float>(lot.corners.size());
+    }
+    lot.cityStyle = cityStyleFor(mid, id);
+    lot.color = glm::vec3(0.70f, 0.66f, 0.60f); // Pflaster
+    lot.plaza = true;
+    updateLot(id, lot, roads);
+    if (lot.outline.empty()) {
+        m_lots.erase(id);
+        return 0;
+    }
+    if (!lot.layout.gardenSlots.empty()) {
+        lot.addons[0] = {AddonKind::TownSquare, 2}; // Brunnen und Laternen
+    }
+    m_fresh.push_back({id, kAllHouses});
+    rebuildMesh();
+    return id;
 }
 
 void LotCollection::updateLot(uint32_t id, Lot& lot, const RoadNetwork& roads) {
-    lot.outline = clipOutline(computeOutline(lot.corners, roads), id, roads);
-    lot.layout = layoutLot(lot.outline, roads, id, layoutModeFor(lot.cityStyle));
+    lot.outline = clipOutline(computeOutline(lot.corners, roads, lot.curved), id, roads);
+    lot.layout = lot.plaza ? layoutPlaza(lot.outline) : layoutLot(lot.outline, roads, id, layoutModeFor(lot.cityStyle));
+    if (lot.plaza) {
+        lot.civic = CivicType::None;
+        lot.upgrades.clear();
+        lot.absorbed.clear();
+        lot.shapes.clear();
+        if (lot.layout.gardenSlots.empty()) {
+            lot.addons.clear();
+        }
+    }
     if (lot.civic != CivicType::None) {
         // Öffentliches Gebäude: ein Hauptgebäude (wächst mit der Fläche), Rest wird Hof
         lot.layout = layoutCivic(lot.outline, lot.layout, lot.civic, lot.civicLevel, id * 2654435761u + 7u);
@@ -1836,7 +1926,8 @@ bool LotCollection::growRandom(uint32_t random) {
     return changeFloors(pick.first, pick.second, 1);
 }
 
-Polyline LotCollection::computeOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads) {
+Polyline LotCollection::computeOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads,
+                                       const std::vector<bool>& curved) {
     Polyline outline;
     const size_t n = corners.size();
     for (size_t i = 0; i < n; ++i) {
@@ -1845,6 +1936,7 @@ Polyline LotCollection::computeOutline(const std::vector<glm::vec2>& corners, co
         outline.push_back(c0);
 
         // Liegen beide Ecken auf demselben Straßenrand, folgt die Kante dem Rand
+        bool followed = false;
         for (const RoadNetwork::Boundary& boundary : roads.boundaries()) {
             const ClosestPoint p0 = closestPointOnPolyline(boundary.line, c0);
             if (p0.distance > kOnBoundary) {
@@ -1872,7 +1964,18 @@ Polyline LotCollection::computeOutline(const std::vector<glm::vec2>& corners, co
             }
             const Polyline between = interiorPointsBetween(boundary.line, p0.arcLength, p1.arcLength);
             outline.insert(outline.end(), between.begin(), between.end());
+            followed = true;
             break;
+        }
+        // Freier Rand: rund, wenn eine der beiden Ecken eine Kurven-Ecke ist (Catmull-Rom durch die Nachbarecken;
+        // an einer eckigen Ecke läuft die Kurve gerade heraus)
+        const auto isCurved = [&](size_t k) { return k < curved.size() && curved[k]; };
+        const size_t i1 = (i + 1) % n;
+        if (!followed && n >= 3 && (isCurved(i) || isCurved(i1))) {
+            const glm::vec2 q0 = isCurved(i) ? corners[(i + n - 1) % n] : c0 * 2.0f - c1;
+            const glm::vec2 q3 = isCurved(i1) ? corners[(i + 2) % n] : c1 * 2.0f - c0;
+            const Polyline curve = curveInterior(q0, c0, c1, q3, 2.0f);
+            outline.insert(outline.end(), curve.begin(), curve.end());
         }
     }
     return removeDuplicatePoints(outline);
@@ -1979,7 +2082,8 @@ const char* LotCollection::cityStyleName(uint32_t lotId) const {
         .name.c_str();
 }
 
-uint32_t LotCollection::add(std::vector<glm::vec2> corners, const RoadNetwork& roads, int cityStyle, CivicType civic) {
+uint32_t LotCollection::add(std::vector<glm::vec2> corners, const RoadNetwork& roads, int cityStyle, CivicType civic,
+                            std::vector<bool> curved) {
     if (corners.size() < 3) {
         return 0;
     }
@@ -1987,6 +2091,7 @@ uint32_t LotCollection::add(std::vector<glm::vec2> corners, const RoadNetwork& r
     const int style = cityStyle >= 0 ? cityStyle : cityStyleFor(cornerCenter(corners), id);
     Lot& lot = m_lots[id];
     lot.corners = std::move(corners);
+    lot.curved = std::move(curved);
     lot.cityStyle = style;
     lot.color = kPlateColors[id % std::size(kPlateColors)];
     lot.civic = civic;
@@ -2049,6 +2154,27 @@ void LotCollection::moveCorner(CornerRef ref, glm::vec2 position, const RoadNetw
         updateLot(later->first, later->second, roads);
     }
     rebuildMesh();
+}
+
+void LotCollection::toggleCurved(CornerRef ref, const RoadNetwork& roads) {
+    auto it = m_lots.find(ref.lot);
+    if (it == m_lots.end() || ref.index >= it->second.corners.size()) {
+        return;
+    }
+    Lot& lot = it->second;
+    lot.curved.resize(lot.corners.size(), false);
+    lot.curved[ref.index] = !lot.curved[ref.index];
+    for (auto later = it; later != m_lots.end(); ++later) {
+        updateLot(later->first, later->second, roads);
+    }
+    rebuildMesh();
+}
+
+void LotCollection::setCornerQuiet(CornerRef ref, glm::vec2 position) {
+    auto it = m_lots.find(ref.lot);
+    if (it != m_lots.end() && ref.index < it->second.corners.size()) {
+        it->second.corners[ref.index] = position;
+    }
 }
 
 std::optional<glm::vec2> LotCollection::snapToCorner(glm::vec2 p, float radius,
@@ -2186,6 +2312,7 @@ int LotCollection::cutByRoad(const Polyline& centerline, float halfWidth, const 
             lot.corners = piece; // Ecken = Umriss (Kurvenpunkte am Straßenrand bleiben erhalten)
             lot.color = original.color;
             lot.cityStyle = original.cityStyle;
+            lot.plaza = original.plaza;
             updateLot(newId, lot, roads);
         }
     }
@@ -2742,6 +2869,89 @@ void LotCollection::rebuildMesh() {
             hit.floors = house.floors;
             hit.palette = palette;
             m_hits.push_back(hit);
+        }
+        // Blockrand: Häuser folgen dem Straßenrand (runde Kanten, spitze Ecken), innen ein Hof
+        if (!lot.layout.blocks.empty() && m_kit != nullptr && !m_kit->pieces().empty()) {
+            struct BlockPart {
+                FreeSpec spec;
+                const HouseStyle* style = nullptr;
+                int palette = 0;
+                float footY = 0.0f;
+            };
+            std::vector<BlockPart> parts;
+            for (const LotLayout::Block& blk : lot.layout.blocks) {
+                const TypeLook& look = lookFor(blk.type, lot.cityStyle);
+                const HouseStyle* bs = findStyle(look.style);
+                if (bs == nullptr || blk.outline.size() < 3) {
+                    continue;
+                }
+                BlockPart p;
+                p.style = bs;
+                p.palette = pickPalette(look.families, (blk.seed * 2654435761u) >> 4);
+                // eben auf der höchsten Stufe unter dem Block; tiefer liegende Ecken trägt ein Sockel
+                float top = -1e9f;
+                float low = 1e9f;
+                for (glm::vec2 q : blk.outline) {
+                    const float h = plateHeight(lot, q);
+                    top = std::max(top, h);
+                    low = std::min(low, h);
+                }
+                p.footY = low;
+                // Rahmen: x entlang der Straße, y von der Straße weg
+                const glm::vec2 ay = -blk.street;
+                const glm::vec2 ax(-ay.y, ay.x);
+                glm::vec2 lo(1e9f);
+                glm::vec2 hi(-1e9f);
+                for (glm::vec2 q : blk.outline) {
+                    const glm::vec2 l(glm::dot(q, ax), glm::dot(q, ay));
+                    lo = glm::min(lo, l);
+                    hi = glm::max(hi, l);
+                }
+                HouseSpec r;
+                r.center = ax * ((lo.x + hi.x) * 0.5f) + ay * ((lo.y + hi.y) * 0.5f);
+                r.axisX = ax;
+                r.axisY = ay;
+                r.halfSize = glm::max((hi - lo) * 0.5f, glm::vec2(2.0f));
+                r.floors = std::max(1, blk.floors + look.extraFloors);
+                r.baseY = top;
+                r.seed = blk.seed;
+                r.attached = {false, false, true, true};
+                r.recipeHalf = r.halfSize;
+                r.recipeAttached = r.attached;
+                r.recipeFloors = r.floors;
+                r.tallGround = blk.shop;
+                p.spec.outline = blk.outline;
+                p.spec.floors = r.floors;
+                p.spec.baseY = top;
+                p.spec.recipe = r;
+                p.spec.street = blk.street;
+                p.spec.door = true;
+                p.spec.shop = blk.shop;
+                parts.push_back(std::move(p));
+            }
+            // Nachbarblöcke verdecken einander: an den Brandwänden keine Fenster
+            std::vector<Occluder> occ;
+            occ.reserve(parts.size());
+            for (const BlockPart& p : parts) {
+                occ.push_back(freeOccluder(*p.style, p.spec));
+            }
+            for (size_t i = 0; i < parts.size(); ++i) {
+                for (size_t j = 0; j < parts.size(); ++j) {
+                    if (j != i) {
+                        parts[i].spec.occluders.push_back(occ[j]);
+                    }
+                }
+            }
+            for (BlockPart& p : parts) {
+                if (p.footY < p.spec.baseY - 0.05f) {
+                    const size_t plinth = m_mesh.vertices.size();
+                    const Polyline ring = insetPolygon(p.spec.outline, -0.12f);
+                    appendPolygonWalls(m_mesh, ring, p.footY - 0.1f, p.spec.baseY + 0.05f, kWallStone * 0.95f);
+                    appendPolygon(m_mesh, ring, p.spec.baseY + 0.05f, kWallStone * 0.95f);
+                    m_mesh.setMaterial(plinth, materialValue(Material::Stone));
+                }
+                buildFreeHouse(m_mesh, m_pieces, *m_kit, *p.style, p.palette, p.spec);
+            }
         }
         // Anbauten des Spielers im Garten
         for (const auto& [slot, addon] : lot.addons) {
