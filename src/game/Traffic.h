@@ -1,0 +1,358 @@
+#pragma once
+
+#include "geometry/Mesh.h"
+#include "geometry/Polyline.h"
+
+#include <glm/glm.hpp>
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace tt {
+
+class RoadNetwork;
+class LotCollection;
+
+// ===========================================================================
+// Straßenverkehr: Fahrzeuge fahren von Haus zu Haus über ein Spurnetz.
+//
+// Aufbau (aus dem Straßennetz berechnet, nach jeder Änderung neu):
+//  - Spur:      ein Fahrstreifen einer Straße in einer Richtung (Rechtsverkehr: rechts der
+//               Mittellinie). Reicht von Kreuzung zu Kreuzung (ohne die Kreuzungsfläche).
+//               Mehrspurige Straßen haben je Richtung mehrere nebeneinander liegende Spuren
+//               ("Geschwister"); dazwischen wird die Spur gewechselt (Einordnen, Überholen).
+//  - Verbinder: Weg durch eine Kreuzung von einer ankommenden zu einer abgehenden Spur
+//               (geradeaus, rechts, links; an Sackgassen wenden).
+// Kreuzende Verbinder sind "Konflikte": dort darf immer nur ein Fahrzeug gleichzeitig sein.
+// Wer zuerst darf, entscheidet die Regel der Kreuzung (JunctionRule).
+// ===========================================================================
+
+enum class VehicleKind : uint8_t { Car, Van, Bus };
+
+enum class TurnKind : uint8_t { Straight, Right, Left, UTurn };
+
+// Vorfahrtsregel an einer Kreuzung
+enum class JunctionRule : uint8_t {
+    RightBeforeLeft = 0, // rechts vor links; Linksabbieger lassen den Gegenverkehr durch
+    PriorityRoad = 1,    // Vorfahrtstraße: gewählte Straßen haben Vorfahrt, die anderen "Vorfahrt achten"/"Stop"
+    TrafficLight = 2,    // Ampel mit Phasen
+    AllWayStop = 3,      // Stop an jeder Zufahrt, wer zuerst hält, fährt zuerst
+};
+const char* junctionRuleName(JunctionRule rule);
+
+// Fahrbeziehung: von Fahrstreifen (Straße, Index; 0 = innen an der Mittellinie) zu Fahrstreifen
+struct Movement {
+    uint32_t fromEdge = 0;
+    int fromLane = 0;
+    uint32_t toEdge = 0;
+    int toLane = 0;
+    bool operator==(const Movement&) const = default;
+};
+
+// Ampelphase: diese Fahrwege haben gleichzeitig Grün
+struct SignalPhase {
+    float duration = 12.0f; // Grünzeit (s)
+    std::vector<Movement> green;
+};
+
+// Einstellungen einer Kreuzung (Knoten des Straßennetzes)
+struct JunctionSettings {
+    JunctionRule rule = JunctionRule::RightBeforeLeft;
+    std::vector<uint32_t> priority;  // Vorfahrtstraße: Straßen mit Vorfahrt (leer = automatisch)
+    bool stopSigns = false;          // Vorfahrtstraße: Nebenstraßen haben "Stop" statt "Vorfahrt achten"
+    std::vector<Movement> forbidden; // gesperrte Standard-Fahrwege
+    std::vector<Movement> added;     // zusätzlich (von Hand) angelegte Fahrwege
+    std::vector<SignalPhase> phases; // Ampel: eigene Phasen (leer = automatisch)
+};
+
+// Ein Fahrzeug, wie es gezeichnet wird
+struct VehicleView {
+    VehicleKind kind = VehicleKind::Car;
+    int model = 0;   // Variante innerhalb der Art (z. B. Kleinwagen, Limousine, Kombi)
+    int palette = 0; // Farbvariante (Index in builtinPalettes)
+    glm::mat4 transform{1.0f}; // Ursprung Mitte unten, vorne = +Z, oben = +Y
+    glm::vec3 forward{0.0f, 0.0f, 1.0f};
+    glm::vec3 right{1.0f, 0.0f, 0.0f}; // rechts aus Sicht des Fahrers
+    float length = 4.2f;
+    float width = 1.8f;
+    bool braking = false;
+    int indicator = 0; // -1 Blinker links, +1 rechts, 0 aus
+};
+
+// Verkehrsschilder und Ampeln, die an den Kreuzungen stehen
+enum class PropKind : uint8_t {
+    LightPole,     // Ampelmast (Ursprung am Boden)
+    LightArm,      // Ausleger über der Fahrbahn (Länge über Skalierung in x)
+    LightHead,     // Signalgeber (3 Lampen), schaut zum ankommenden Fahrer
+    SignYield,     // Vorfahrt achten
+    SignStop,      // Stop
+    SignPriority,  // Vorfahrtstraße
+    SignNoLeft,    // Linksabbiegen verboten
+    SignNoRight,   // Rechtsabbiegen verboten
+    SignNoStraight, // Geradeaus verboten
+    Count
+};
+struct TrafficProp {
+    PropKind kind = PropKind::SignYield;
+    glm::mat4 transform{1.0f}; // vorne = +Z (Schildseite zum Fahrer)
+    uint32_t node = 0;
+    int lane = -1; // Signalgeber: Spur, deren Ampel er zeigt
+};
+// Lampe eines Signalgebers, die gerade leuchtet
+struct SignalLamp {
+    glm::vec3 position{0.0f};
+    glm::vec3 color{1.0f};
+};
+
+// Fahrweg einer Kreuzung für den Editor (farbige Pfeile)
+struct JunctionArrow {
+    Polyline path;    // vom Ende der ankommenden Spur bis in die abgehende Spur
+    float height = 0.0f;
+    Movement movement;
+    TurnKind turn = TurnKind::Straight;
+    int approach = 0; // laufende Nummer der ankommenden Spur (Farbe)
+    bool enabled = true;
+    bool custom = false; // von Hand angelegt
+    bool green = false;  // in der gezeigten Ampelphase grün
+    float tail = 0.0f;   // Länge des Stücks auf der ankommenden Spur (am Anfang von path)
+    float head = 0.0f;   // Länge des Stücks auf der abgehenden Spur (am Ende)
+};
+// Anfasser am Spurende (Ziehen von hier) bzw. Spuranfang (Loslassen dort)
+struct LaneHandle {
+    glm::vec2 position{0.0f};
+    float height = 0.0f;
+    uint32_t edge = 0;
+    int lane = 0;
+    bool incoming = true;
+    int approach = 0;
+};
+
+class Traffic {
+public:
+    // Spurnetz aus dem Straßennetz neu aufbauen. Fahrzeuge auf unveränderten Straßen bleiben.
+    void rebuild(const RoadNetwork& roads);
+    // Ziele (Häuser, Läden, öffentliche Gebäude) neu bestimmen, nachdem sich Grundstücke geändert haben.
+    void updatePlaces(const LotCollection& lots, const RoadNetwork& roads);
+    // Nur die Höhen neu (Gelände geändert, Rampen/Brücken), Fahrzeuge bleiben
+    void refreshHeights(const RoadNetwork& roads);
+    // Simulation; hour = Tageszeit (Berufsverkehr morgens/abends, nachts wenig)
+    void update(float dt, float hour);
+
+    // Test: feste Anzahl Fahrzeuge (statt automatisch nach Größe der Stadt), -1 = automatisch
+    void setFixedCount(int count) { m_fixedCount = count; }
+    // Test: Fahrzeuge sofort verteilen (ohne langsames Einsetzen)
+    void prefill(int steps);
+
+    std::vector<VehicleView> views() const;
+    // Kurzer Zustandsbericht (Test): Anzahl, wartend, feststeckend
+    std::string stats() const;
+    size_t vehicleCount() const { return m_vehicles.size(); }
+    size_t laneCount() const;
+    size_t connectorCount() const;
+
+    // --- Kreuzungen ------------------------------------------------------
+    // Kreuzung (mindestens 3 Straßen) nahe p, 0 = keine
+    uint32_t junctionAt(glm::vec2 p, float radius) const;
+    bool isJunction(uint32_t node) const;
+    // Einstellungen lesen / ändern (Änderung danach mit applyJunction übernehmen)
+    const JunctionSettings& junction(uint32_t node) const;
+    JunctionSettings& editJunction(uint32_t node) { return m_junctions[node]; }
+    // Spielstand: alle Kreuzungs-Einstellungen; setzen entfernt auch alle Fahrzeuge (neue Stadt)
+    const std::map<uint32_t, JunctionSettings>& junctions() const { return m_junctions; }
+    void resetCity(std::map<uint32_t, JunctionSettings> junctions) {
+        m_vehicles.clear();
+        m_signals.clear();
+        for (auto& e : m_entries) {
+            e.clear();
+        }
+        m_junctions = std::move(junctions);
+    }
+    // Spurnetz der Kreuzung neu (nach Änderung der Einstellungen); Fahrzeuge bleiben
+    void applyJunction(uint32_t node);
+    // Ampel: Phasen, wie sie gerade gelten (eigene oder automatische)
+    const std::vector<SignalPhase>& phases(uint32_t node) const;
+    // Eigene Phasen anlegen (Kopie der automatischen), damit sie bearbeitet werden können
+    std::vector<SignalPhase>& editPhases(uint32_t node);
+    int currentPhase(uint32_t node) const;
+    // Vorfahrtstraße: Straßen mit Vorfahrt (eigene oder automatische)
+    std::vector<uint32_t> priorityEdges(uint32_t node) const;
+    // Arme der Kreuzung: Straße und Richtung vom Knoten weg
+    std::vector<std::pair<uint32_t, glm::vec2>> arms(uint32_t node) const;
+    // Fahrwege und Anfasser einer Kreuzung (Editor). phase >= 0: grün/rot dieser Ampelphase
+    std::vector<JunctionArrow> arrows(uint32_t node, int phase) const;
+    std::vector<LaneHandle> handles(uint32_t node) const;
+    // Fahrweg sperren/freigeben (Standard) bzw. löschen (eigener); true = geändert
+    bool toggleMovement(uint32_t node, const Movement& m);
+    // Neuen Fahrweg von Spur zu Spur anlegen; true = angelegt
+    bool addMovement(uint32_t node, const Movement& m);
+    // In einer Ampelphase grün schalten / rot; true = geändert
+    bool togglePhaseMovement(uint32_t node, int phase, const Movement& m);
+    // Alle Fahrwege der Kreuzung zurück auf Standard
+    void resetMovements(uint32_t node);
+
+    // --- Schilder, Ampeln, Markierungen ----------------------------------
+    const std::vector<TrafficProp>& props() const { return m_props; }
+    uint32_t propsVersion() const { return m_propsVersion; }
+    // Leuchtende Lampen der Ampeln (jedes Bild)
+    std::vector<SignalLamp> signalLamps() const;
+    // Fahrbahnpfeile vor den Kreuzungen
+    const MeshData& markings() const { return m_markings; }
+
+    // Debug-Linien (Spuren und Verbinder) für Tests
+    std::vector<Polyline> debugLines() const;
+
+private:
+    struct Seg {
+        bool connector = false;
+        Polyline pts;
+        std::vector<float> arcs;
+        std::vector<float> heights;
+        std::vector<float> edgeArcs; // Spur: Lage entlang der Straße je Punkt (für die Höhe)
+        float length = 0.0f;
+        float limit = 7.0f; // erlaubte Geschwindigkeit (m/s)
+        // Spur
+        uint32_t edge = 0;
+        bool forward = true;
+        int laneIndex = 0;   // 0 = innen an der Mittellinie
+        int group = -1;      // Spuren derselben Straße und Richtung
+        float offset = 0.0f; // Abstand zur Mittellinie
+        uint32_t startNode = 0;
+        uint32_t endNode = 0;
+        float curbRoom = 0.0f; // Platz zwischen Spur und Bordstein (Ein-/Ausparken)
+        bool alley = false;
+        std::vector<int> out; // Spur: abgehende Verbinder; Verbinder: {Zielspur}
+        // Verbinder
+        uint32_t node = 0;
+        int from = -1;
+        int to = -1;
+        TurnKind turn = TurnKind::Straight;
+        glm::vec2 inDir{1.0f, 0.0f}; // Richtung, in der man in die Kreuzung einfährt
+        Movement movement;
+        bool enabled = true; // gesperrte Standard-Wege gibt es nur für den Editor
+        bool custom = false;
+        std::vector<int> conflicts;
+        std::vector<uint32_t> claims; // Fahrzeuge, die den Verbinder gerade benutzen dürfen
+    };
+    struct Entry {
+        int vehicle = 0;
+        float front = 0.0f; // Lage der Fahrzeugfront, bezogen auf dieses Stück
+    };
+    struct Vehicle {
+        uint32_t id = 0;
+        VehicleKind kind = VehicleKind::Car;
+        int model = 0;
+        int palette = 0;
+        float length = 4.2f;
+        float width = 1.8f;
+        float speedFactor = 1.0f;
+        float accel = 2.0f;
+        float decel = 3.0f;
+        std::vector<int> route; // Stücke, die befahren werden (Spurwechsel ersetzen route[ri])
+        size_t ri = 0;          // aktuelles Stück in route
+        float s = 0.0f;         // Front auf dem aktuellen Stück
+        float v = 0.0f;
+        float acc = 0.0f;
+        int destLane = -1;  // Parkspur am Ziel
+        float destS = 0.0f; // Halteplatz auf destLane
+        int startLane = -1; // Spur beim Ausparken (Bordstein-Abstand)
+        float traveled = 0.0f;
+        float wait = 0.0f;   // wie lange schon an der Haltelinie
+        float parked = 0.0f; // Zeit seit Ankunft
+        float stuck = 0.0f;  // Zeit im Stillstand
+        int blockedBy = 0;   // warum zuletzt nicht in die Kreuzung: 1 besetzt, 2 kein Platz, 3 Vorfahrt, 4 Rücksicht, 5 Rot, 6 Stop
+        std::vector<int> granted; // Verbinder, die befahren werden dürfen
+        // Spurwechsel
+        float shift = 0.0f;     // seitlicher Versatz zur Spur (m, + = rechts), läuft gegen 0
+        float shift0 = 0.0f;
+        int ghostLane = -1;     // alte Spur, solange das Fahrzeug noch hineinragt
+        float changeWait = 0.0f; // wartet am Spurende auf eine Lücke
+        float overtakeCool = 0.0f;
+        int changeDir = 0;      // Blinker beim Einordnen
+        // Stop / Ampel
+        float lineStop = 0.0f;  // wie lange schon an der Haltelinie gestanden
+        float arrival = -1.0f;  // wann an der Haltelinie angekommen (Stop an allen Zufahrten)
+        bool done = false;
+    };
+    struct Place {
+        glm::vec2 pos{0.0f};
+        int kind = 0; // 0 Haus, 1 Laden, 2 öffentlich
+        int lane = -1;
+        float s = 0.0f;
+    };
+    struct SignalState {
+        int phase = 0;
+        float t = 0.0f;
+        int stage = 0; // 0 Grün, 1 Gelb, 2 Alles rot
+    };
+    // Schlüssel, mit denen Fahrzeuge einen Umbau überleben
+    struct LaneKey {
+        uint32_t edge = 0;
+        bool forward = true;
+        int lane = 0;
+    };
+
+    void buildLanes(const RoadNetwork& roads);
+    void buildConnectors(const RoadNetwork& roads);
+    void buildConflicts();
+    void buildAutoPhases();
+    void buildProps();
+    void buildMarkings();
+    void rebuildKeepVehicles();
+
+    glm::vec3 pointOn(const Seg& seg, float s, glm::vec2* tangent = nullptr) const;
+    glm::vec3 vehiclePoint(const Vehicle& v, float back, glm::vec2* tangent) const;
+    float lateralOffset(const Vehicle& v, float back) const;
+    void buildEntries();
+    bool mayEnter(const Vehicle& v, int connector, int* reason = nullptr, uint32_t* blocker = nullptr) const;
+    bool yieldsTo(const Seg& mine, const Seg& other) const;
+    bool firstInLane(int vehicle) const; // vorderstes Fahrzeug seiner Spur (Front noch auf der Spur)
+    bool findRoute(int fromLane, float fromS, int toLane, float toS, bool bus, std::vector<int>& route) const;
+    bool replan(Vehicle& v);
+    bool access(glm::vec2 p, int& lane, float& s) const;
+    void trySpawn();
+    void step(float dt);
+    void updateSignals(float dt);
+    int targetCount(float hour) const;
+    // Spurwechsel
+    bool siblings(int a, int b) const;
+    int sibling(int lane, int dir) const; // Nachbarspur (dir -1 innen, +1 außen), -1 = keine
+    float mapS(int from, float s, int to) const;
+    bool gapOk(const Vehicle& v, int target, float sT, bool urgent) const;
+    void changeLane(Vehicle& v, int target);
+    int requiredLane(const Vehicle& v) const;
+    // Kreuzungsregeln
+    int signalState(const Seg& connector) const; // 0 grün, 1 gelb, 2 rot
+    bool isPriority(uint32_t node, uint32_t edge) const;
+    int laneSignal(int lane) const; // Ampel einer ankommenden Spur: -1 keine, 0 grün, 1 gelb, 2 rot
+
+    std::vector<Seg> m_segs;
+    std::vector<std::vector<int>> m_groups;           // Gruppe -> Spuren (nach laneIndex)
+    std::map<std::pair<uint32_t, bool>, int> m_groupOf; // (Straße, vorwärts) -> Gruppe
+    std::map<uint32_t, std::pair<int, int>> m_edgeLanes; // Straße -> (äußere Spur a->b, äußere Spur b->a)
+    std::map<uint32_t, std::vector<int>> m_nodeConnectors;
+    std::vector<std::vector<Entry>> m_entries; // je Stück: Fahrzeuge darauf (auch Hecks)
+    std::vector<Vehicle> m_vehicles;
+    std::vector<Place> m_places;
+    std::map<uint32_t, JunctionSettings> m_junctions;
+    std::map<uint32_t, std::vector<SignalPhase>> m_autoPhases;
+    std::map<uint32_t, SignalState> m_signals;
+    std::vector<TrafficProp> m_props;
+    uint32_t m_propsVersion = 0;
+    MeshData m_markings;
+    const RoadNetwork* m_roads = nullptr;
+    const LotCollection* m_lots = nullptr;
+    uint32_t m_nextId = 1;
+    uint32_t m_random = 0x9E3779B9u;
+    float m_spawnTimer = 0.0f;
+    float m_hour = 12.0f;
+    float m_time = 0.0f;
+    int m_fixedCount = -1;
+
+    uint32_t rnd();
+    float rndf() { return static_cast<float>(rnd() & 0xFFFFFF) / 16777216.0f; }
+};
+
+} // namespace tt

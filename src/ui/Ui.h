@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <string>
 
 struct SDL_Window;
 union SDL_Event;
@@ -47,13 +48,32 @@ public:
     // Werkzeugreihe einer Kategorie aufklappen (Screenshots): 0 Straßen, 1 Wohnhäuser, 2 Öffentlich,
     // 3 Natur, 4 Gelände, 5 Wasser, 6 Abreißen, 7 Ansicht
     void openCategory(int index);
+    // Blickrichtung der Kamera am Boden (für die Skizze der Kreuzung im Kreuzungsfenster)
+    void setViewForward(float x, float z) { m_viewX = x; m_viewZ = z; }
     ImDrawData* endFrame();
+
+    // Spielstände: das Fenster stellt Anfragen, main führt sie aus und meldet das Ergebnis
+    struct SaveRequest {
+        enum class Kind { None, Save, Load, Delete, NewCity };
+        Kind kind = Kind::None;
+        std::string name;
+    };
+    SaveRequest takeSaveRequest();
+    void setSaveResult(const std::string& text, bool error);
+    void setCurrentSave(const std::string& name);
+    const std::string& currentSave() const { return m_currentSave; }
+    void openSaves() { m_savesOpen = true; }
+    // Strg+S: unter dem aktuellen Namen speichern, ohne Namen das Fenster öffnen
+    void quickSave();
 
 private:
     enum class Tab { Transport, Buildings, Civic, Nature, Terrain, Water, Demolish, View };
 
     void applyStyle();
     void buildSelectionPanel(BuildTools& tools, LotCollection& lots);
+    // Ausgewählte Kreuzung (Regel, Vorfahrt, Ampelphasen, Fahrwege) oder Straße (Spuren)
+    void buildTrafficPanel(BuildTools& tools);
+    void buildSavePanel();
 
     VulkanContext& m_ctx;
     VkDescriptorPool m_pool = VK_NULL_HANDLE;
@@ -65,6 +85,16 @@ private:
     uint32_t m_gardenSlot = 0;
     float m_gardenX = 0.0f;
     float m_gardenY = 0.0f;
+    float m_viewX = 0.0f;
+    float m_viewZ = -1.0f;
+    bool m_savesOpen = false;
+    char m_saveName[64] = "";
+    std::string m_currentSave;      // zuletzt gespeichert oder geladen
+    std::string m_saveStatus;
+    bool m_saveError = false;
+    double m_saveStatusTime = -100.0;
+    std::string m_confirm;          // Rückfrage: "load:Name", "delete:Name", "new"
+    SaveRequest m_saveRequest;
 };
 
 } // namespace tt

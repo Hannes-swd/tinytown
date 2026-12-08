@@ -126,6 +126,8 @@ public:
 
     // Nach Straßenänderungen aufrufen: Umrisse neu an die Ränder anpassen.
     void rebuildOutlines(const RoadNetwork& roads);
+    // Spielstand: alle Grundstücke ersetzen (Umrisse, Häuser, Terrassen werden neu berechnet)
+    void restoreAll(std::map<uint32_t, Lot> lots, const RoadNetwork& roads);
 
     // Neu Gebautes seit dem letzten Abholen (für die Bauanimation): neue Grundstücke, Ausbau, Aufstocken,
     // Zusammenwachsen, öffentliche Gebäude. house = kAllHouses: alle Häuser des Grundstücks.

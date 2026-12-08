@@ -1,6 +1,7 @@
 #include "game/BuildTools.h"
 
 #include "city/RoadNetwork.h"
+#include "game/Traffic.h"
 #include "geometry/Polygon.h"
 
 #include <SDL3/SDL.h>
@@ -447,6 +448,7 @@ bool BuildTools::nextCurved() const {
 
 void BuildTools::setTool(Tool tool) {
     cancel();
+    clearTrafficSelection();
     m_tool = tool;
     m_civic = CivicType::None;
     m_wing.reset();
@@ -511,7 +513,7 @@ BuildTools::SnapResult BuildTools::snap(glm::vec2 p) const {
             return {s.point, s.isNode ? SnapKind::Node : SnapKind::Road};
         }
         // Bündig an Grundstücken entlang (Straßenrand = Grundstückskante)
-        if (auto align = m_lots.snapRoadAlong(p, r, roadWidth(m_roadType) * 0.5f)) {
+        if (auto align = m_lots.snapRoadAlong(p, r, roadWidth(m_roadType, roadLanes()) * 0.5f)) {
             return {align->point, align->corner ? SnapKind::AlignCorner : SnapKind::AlignEdge};
         }
         return {p, SnapKind::None};
@@ -2248,7 +2250,7 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
         std::vector<bool> sharp = m_sharp;
         pts.push_back(m_snap.point);
         sharp.push_back(false);
-        m_roadCheck = m_roads.checkRoad(pts, m_roadType, sharp);
+        m_roadCheck = m_roads.checkRoad(pts, m_roadType, sharp, roadLanes());
     }
     m_riverProblem.reset();
     if (m_tool == Tool::River && drawing()) {
@@ -2283,6 +2285,8 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
         plantAt(*ground + glm::vec2(std::cos(a), std::sin(a)) * 1.2f);
         m_lastPaint = *ground;
     }
+
+    updateJunctionHover();
 }
 
 // ===========================================================================
@@ -2356,6 +2360,10 @@ void BuildTools::handleEvent(const SDL_Event& event) {
                 m_shapeProblem.clear();
             } else if (drawing() || m_drag) {
                 cancel();
+            } else if (m_tool == Tool::None && m_laneDrag >= 0) {
+                m_laneDrag = -1; // Ziehen abbrechen
+            } else if (m_tool == Tool::None && (m_junction != 0 || m_roadSel != 0)) {
+                clearTrafficSelection();
             } else if (m_tool == Tool::None && selectedWing()) {
                 m_wing.reset(); // erst den Teil abwählen, das Haus bleibt
             } else if (m_tool == Tool::None) {
@@ -2380,6 +2388,9 @@ void BuildTools::handleEvent(const SDL_Event& event) {
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (event.button.button == SDL_BUTTON_LEFT) {
             m_drag.reset();
+            if (m_laneDrag >= 0) {
+                finishLaneDrag(); // neuer Fahrweg, wenn über einem Spuranfang losgelassen
+            }
             // Angefasster Punkt: gezogen = übernehmen, sonst den Klick nachholen
             if (m_pointGrab || m_roadGrab) {
                 const bool dragged = m_grabDragging;
@@ -2426,6 +2437,8 @@ void BuildTools::handleEvent(const SDL_Event& event) {
                     m_addGhost.reset();
                 } else if (m_block && m_block->grab >= 0) {
                     restoreGrab(); // aufgenommenen Griff zurücklegen
+                } else if (m_laneDrag >= 0) {
+                    m_laneDrag = -1;
                 } else if (drawing()) {
                     finish();
                 }
@@ -2478,6 +2491,25 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
                 return;
             }
         }
+        // Verkehr: Fahrwege der ausgewählten Kreuzung, sonst Kreuzung oder Straße auswählen
+        if (m_traffic && !m_hovered) {
+            if (onJunctionLeftDown()) {
+                return;
+            }
+            if (m_cursor) {
+                if (const uint32_t node = m_traffic->junctionAt(*m_cursor, 2.0f)) {
+                    setSelected(std::nullopt);
+                    selectJunction(node);
+                    return;
+                }
+                if (const uint32_t edge = m_roads.edgeAt(*m_cursor)) {
+                    setSelected(std::nullopt);
+                    selectRoad(edge);
+                    return;
+                }
+            }
+        }
+        clearTrafficSelection();
         // Auswählen: Haus unter der Maus (oder nichts -> Auswahl aufheben)
         setSelected(m_hovered);
         return;
@@ -2672,14 +2704,14 @@ bool BuildTools::finish() {
     uint32_t placedLot = 0; // neues Grundstück mit normalen Häusern: danach gleich formen
     if (m_tool == Tool::Road && m_points.size() >= 2) {
         // Nur gültige Straßen bauen (keine Überlagerung ohne Kreuzung)
-        const RoadNetwork::RoadCheck check = m_roads.checkRoad(m_points, m_roadType, m_sharp);
+        const RoadNetwork::RoadCheck check = m_roads.checkRoad(m_points, m_roadType, m_sharp, roadLanes());
         if (!check.ok) {
             m_roadCheck = check;
             return false;
         }
-        m_roads.addRoad(m_points, m_roadType, m_sharp);
+        m_roads.addRoad(m_points, m_roadType, m_sharp, roadLanes());
         // Grundstücke, durch die die Straße läuft, in Teile schneiden
-        m_lots.cutByRoad(samplePath(m_points, m_sharp, 2.0f), roadWidth(m_roadType) * 0.5f, m_roads);
+        m_lots.cutByRoad(samplePath(m_points, m_sharp, 2.0f), roadWidth(m_roadType, roadLanes()) * 0.5f, m_roads);
         m_lots.rebuildOutlines(m_roads);
     } else if (m_tool == Tool::Lot && m_points.size() >= 3) {
         const std::vector<bool> curved = curvedCorners(m_sharp);
@@ -3113,6 +3145,116 @@ MeshData BuildTools::buildPreview() const {
         }
     }
 
+    // Verkehr: ausgewählte Straße umranden, an der ausgewählten Kreuzung die Fahrwege als farbige Pfeile
+    if (m_traffic && m_tool == Tool::None && m_roadSel != 0) {
+        if (const RoadNetwork::Edge* e = m_roads.edge(m_roadSel)) {
+            // in kurzen Stücken, jedes in der Höhe der Fahrbahn an seiner Stelle
+            Polyline center;
+            for (size_t i = 0; i + 1 < e->path.size(); ++i) {
+                const float len = glm::distance(e->path[i], e->path[i + 1]);
+                const int n = std::max(1, static_cast<int>(std::ceil(len / 2.0f)));
+                for (int k = 0; k < n; ++k) {
+                    center.push_back(glm::mix(e->path[i], e->path[i + 1], static_cast<float>(k) / static_cast<float>(n)));
+                }
+            }
+            center.push_back(e->path.back());
+            for (float side : {-1.0f, 1.0f}) {
+                const Polyline rim = offsetPolyline(center, side * (e->width * 0.5f - 0.45f));
+                float arc = 0.0f;
+                for (size_t i = 0; i + 1 < rim.size() && i + 1 < center.size(); ++i) {
+                    const float y = m_roads.heightOnEdge(m_roadSel, arc) + RoadNetwork::kRoadHeight + 0.12f;
+                    appendRibbon(mesh, Polyline{rim[i], rim[i + 1]}, 0.45f, y, glm::vec3(0.95f, 0.50f, 0.36f));
+                    arc += glm::distance(center[i], center[i + 1]);
+                }
+            }
+        }
+    }
+    if (m_traffic && m_tool == Tool::None && m_junction != 0) {
+        static const glm::vec3 kApproach[8] = {
+            {0.93f, 0.33f, 0.28f}, {0.22f, 0.52f, 0.95f}, {0.28f, 0.78f, 0.38f}, {0.98f, 0.72f, 0.16f},
+            {0.66f, 0.38f, 0.90f}, {0.18f, 0.78f, 0.82f}, {0.95f, 0.47f, 0.72f}, {0.58f, 0.72f, 0.22f}};
+        const auto arrows = m_traffic->arrows(m_junction, m_phase);
+        const auto handles = m_traffic->handles(m_junction);
+        const auto lighten = [](glm::vec3 c) { return glm::mix(c, glm::vec3(1.0f), 0.45f); };
+        // Pfeil entlang eines Wegs: Band und flache Spitze am Ende
+        const auto pathArrow = [&](const Polyline& path, float y, float w, glm::vec3 col) {
+            const float len = polylineLength(path);
+            const float headLen = w * kHeadLength;
+            if (len < headLen + 0.2f) {
+                return;
+            }
+            const Polyline body = trimEnd(path, headLen);
+            appendRibbon(mesh, body, w, y, col);
+            const glm::vec2 base = body.back();
+            const glm::vec2 dir = glm::normalize(path.back() - base);
+            appendHead(mesh, base, dir, y, w, col);
+        };
+        // Gesperrte und rote zuerst (unten), dann die freien, zuletzt der unter der Maus
+        for (int pass = 0; pass < 3; ++pass) {
+            for (size_t i = 0; i < arrows.size(); ++i) {
+                const JunctionArrow& a = arrows[i];
+                const bool hover = static_cast<int>(i) == m_arrowHover;
+                const bool active = m_phase >= 0 ? (a.enabled && a.green) : a.enabled;
+                const int want = hover ? 2 : active ? 1 : 0;
+                if (want != pass) {
+                    continue;
+                }
+                glm::vec3 col;
+                float w = 0.34f;
+                if (m_phase >= 0) {
+                    col = !a.enabled ? glm::vec3(0.55f) : a.green ? glm::vec3(0.22f, 0.82f, 0.32f) : glm::vec3(0.86f, 0.22f, 0.2f);
+                    w = a.green ? 0.36f : 0.2f;
+                } else if (a.enabled) {
+                    col = kApproach[a.approach % 8];
+                } else {
+                    col = glm::vec3(0.55f, 0.55f, 0.58f);
+                    w = 0.2f;
+                }
+                if (hover) {
+                    col = lighten(col);
+                    w *= 1.45f;
+                }
+                const float y = a.height + 0.12f + 0.006f * static_cast<float>(pass * 8 + (a.approach % 8));
+                pathArrow(a.path, y, w, col);
+                if (!a.enabled && m_phase < 0) {
+                    // gesperrt: rotes Kreuz in der Mitte
+                    const Polyline mid = trimEnd(trimStart(a.path, a.tail), a.head);
+                    const glm::vec2 p = mid.empty() ? a.path[a.path.size() / 2] : mid[mid.size() / 2];
+                    const float s = hover ? 0.75f : 0.55f;
+                    const glm::vec3 red(0.86f, 0.2f, 0.18f);
+                    appendRibbon(mesh, Polyline{p + glm::vec2(-s, -s), p + glm::vec2(s, s)}, 0.18f, y + 0.02f, red);
+                    appendRibbon(mesh, Polyline{p + glm::vec2(-s, s), p + glm::vec2(s, -s)}, 0.18f, y + 0.02f, red);
+                }
+            }
+        }
+        // Anfasser: Spurenden (Farbe der Zufahrt) und beim Ziehen die Spuranfänge
+        if (m_phase < 0) {
+            for (size_t i = 0; i < handles.size(); ++i) {
+                const LaneHandle& h = handles[i];
+                const bool hover = static_cast<int>(i) == m_handleHover;
+                const bool dragFrom = static_cast<int>(i) == m_laneDrag;
+                if (!h.incoming && m_laneDrag < 0) {
+                    continue;
+                }
+                glm::vec3 col = h.incoming ? kApproach[h.approach % 8] : glm::vec3(0.95f);
+                float s = h.incoming ? 0.75f : 0.65f;
+                if (hover || dragFrom) {
+                    col = h.incoming ? lighten(col) : glm::vec3(1.0f, 0.85f, 0.25f);
+                    s *= 1.35f;
+                }
+                appendBox(mesh, toWorld(h.position, h.height + 0.12f + s * 0.5f), glm::vec3(s, s, s), col);
+            }
+            if (m_laneDrag >= 0 && m_laneDrag < static_cast<int>(handles.size())) {
+                const LaneHandle& from = handles[static_cast<size_t>(m_laneDrag)];
+                glm::vec2 end = m_cursor ? *m_cursor : from.position;
+                if (m_handleHover >= 0 && m_handleHover < static_cast<int>(handles.size())) {
+                    end = handles[static_cast<size_t>(m_handleHover)].position;
+                }
+                pathArrow(Polyline{from.position, end}, from.height + 0.3f, 0.3f, glm::vec3(1.0f, 0.85f, 0.25f));
+            }
+        }
+    }
+
     if (!m_cursor) {
         return noSnow(std::move(mesh));
     }
@@ -3150,7 +3292,7 @@ MeshData BuildTools::buildPreview() const {
         sharp.push_back(false);
         if (pts.size() >= 2) {
             // Rot, wenn die Straße so nicht gebaut werden kann
-            appendRibbon(mesh, samplePath(pts, sharp, 2.0f), roadWidth(m_roadType), 0.09f,
+            appendRibbon(mesh, samplePath(pts, sharp, 2.0f), roadWidth(m_roadType, roadLanes()), 0.09f,
                          m_roadCheck.ok ? kPreviewRoad : kDemolish);
         }
         if (!m_roadCheck.ok) {
@@ -3340,7 +3482,7 @@ MeshData BuildTools::buildPreview() const {
                           lift + LotCollection::kLotHeight + 0.06f, plan.ok ? kPreviewLot : kDemolish);
         }
         for (const std::vector<glm::vec2>& part : plan.roads) {
-            appendRibbon(mesh, part, roadWidth(m_roadType), lift + 0.09f, plan.ok ? kPreviewRoad : kDemolish);
+            appendRibbon(mesh, part, roadWidth(m_roadType, roadLanes()), lift + 0.09f, plan.ok ? kPreviewRoad : kDemolish);
         }
         if (!plan.ok) {
             marker(plan.problem, kDemolish, 1.4f);
@@ -3479,7 +3621,7 @@ namespace tt {
 // ---------------------------------------------------------------------------
 BuildTools::CirclePlan BuildTools::planCircle(CircleKind kind, glm::vec2 center, float radius) const {
     CirclePlan plan;
-    const float width = roadWidth(m_roadType);
+    const float width = roadWidth(m_roadType, roadLanes());
     const float minR = kind == CircleKind::Plaza ? 6.0f : width + 5.0f;
     plan.radius = std::clamp(radius, minR, 45.0f);
     const float r = plan.radius;
@@ -3515,7 +3657,7 @@ BuildTools::CirclePlan BuildTools::planCircle(CircleKind kind, glm::vec2 center,
         // Prüfen wie beim Straßen-Werkzeug: jeder Teil für sich gegen das bestehende Netz
         for (const std::vector<glm::vec2>& part : plan.roads) {
             const std::vector<bool> sharp(part.size(), false);
-            const RoadNetwork::RoadCheck check = m_roads.checkRoad(part, m_roadType, sharp);
+            const RoadNetwork::RoadCheck check = m_roads.checkRoad(part, m_roadType, sharp, roadLanes());
             if (!check.ok) {
                 plan.ok = false;
                 plan.problem = check.problem;
@@ -3543,8 +3685,8 @@ bool BuildTools::buildCircle(CircleKind kind, glm::vec2 center, float radius) {
     }
     for (const std::vector<glm::vec2>& part : plan.roads) {
         const std::vector<bool> sharp(part.size(), false);
-        m_roads.addRoad(part, m_roadType, sharp);
-        m_lots.cutByRoad(samplePath(part, sharp, 2.0f), roadWidth(m_roadType) * 0.5f, m_roads);
+        m_roads.addRoad(part, m_roadType, sharp, roadLanes());
+        m_lots.cutByRoad(samplePath(part, sharp, 2.0f), roadWidth(m_roadType, roadLanes()) * 0.5f, m_roads);
     }
     if (!plan.roads.empty()) {
         m_lots.rebuildOutlines(m_roads);
@@ -3553,6 +3695,166 @@ bool BuildTools::buildCircle(CircleKind kind, glm::vec2 center, float radius) {
         m_lots.addPlaza(plan.plaza, m_roads);
     }
     return true;
+}
+
+// ===========================================================================
+// Verkehr: Kreuzungen und Straßen bearbeiten
+// ===========================================================================
+
+void BuildTools::selectJunction(uint32_t node) {
+    if (node != m_junction) {
+        m_phase = -1;
+    }
+    m_junction = node;
+    m_roadSel = 0;
+    m_laneDrag = -1;
+    m_arrowHover = -1;
+    m_handleHover = -1;
+}
+
+void BuildTools::selectRoad(uint32_t edge) {
+    m_junction = 0;
+    m_roadSel = edge;
+    m_phase = -1;
+    m_laneDrag = -1;
+    m_arrowHover = -1;
+    m_handleHover = -1;
+}
+
+void BuildTools::clearTrafficSelection() {
+    m_junction = 0;
+    m_roadSel = 0;
+    m_phase = -1;
+    m_laneDrag = -1;
+    m_arrowHover = -1;
+    m_handleHover = -1;
+    m_junctionDebug = false;
+}
+
+bool BuildTools::setSelectedRoadLanes(int lanes) {
+    if (m_roadSel == 0 || !m_roads.setLanes(m_roadSel, lanes)) {
+        return false;
+    }
+    // Breitere Straße: Grundstücke daneben zurückschneiden
+    if (const RoadNetwork::Edge* e = m_roads.edge(m_roadSel)) {
+        m_lots.cutByRoad(e->path, e->width * 0.5f, m_roads);
+    }
+    return true;
+}
+
+void BuildTools::debugJunction(int hoverArrow, int drag, int dragTo) {
+    m_junctionDebug = true;
+    m_arrowHover = hoverArrow;
+    m_laneDrag = drag;
+    m_handleHover = dragTo;
+}
+
+void BuildTools::updateJunctionHover() {
+    if (!m_traffic) {
+        return;
+    }
+    // Gibt es die Auswahl noch (Straßen geändert)?
+    if (m_junction != 0 && !m_traffic->isJunction(m_junction)) {
+        clearTrafficSelection();
+    }
+    if (m_roadSel != 0 && m_roads.edge(m_roadSel) == nullptr) {
+        clearTrafficSelection();
+    }
+    if (m_junctionDebug) {
+        return;
+    }
+    m_arrowHover = -1;
+    m_handleHover = -1;
+    if (m_junction == 0 || !m_cursor || m_tool != Tool::None) {
+        return;
+    }
+    const glm::vec2 c = *m_cursor;
+    const float pick = std::clamp(m_snapRadius * 0.6f, 0.8f, 2.5f);
+    // Anfasser: ohne Ziehen die Spurenden (Start), beim Ziehen die Spuranfänge (Ziel)
+    if (m_phase < 0) {
+        const auto handles = m_traffic->handles(m_junction);
+        float best = m_laneDrag >= 0 ? pick * 1.6f : pick;
+        for (size_t i = 0; i < handles.size(); ++i) {
+            if (handles[i].incoming == (m_laneDrag >= 0)) {
+                continue;
+            }
+            const float d = glm::distance(handles[i].position, c);
+            if (d < best) {
+                best = d;
+                m_handleHover = static_cast<int>(i);
+            }
+        }
+        if (m_handleHover >= 0 || m_laneDrag >= 0) {
+            return;
+        }
+    }
+    // Fahrwege: nur das Stück durch die Kreuzung zählt (die Enden teilen sich viele Pfeile)
+    const auto arrows = m_traffic->arrows(m_junction, m_phase);
+    float best = pick;
+    for (size_t i = 0; i < arrows.size(); ++i) {
+        const JunctionArrow& a = arrows[i];
+        if (m_phase >= 0 && !a.enabled) {
+            continue;
+        }
+        const Polyline mid = trimEnd(trimStart(a.path, a.tail), a.head);
+        if (mid.size() < 2) {
+            continue;
+        }
+        const float d = closestPointOnPolyline(mid, c).distance;
+        if (d < best) {
+            best = d;
+            m_arrowHover = static_cast<int>(i);
+        }
+    }
+}
+
+bool BuildTools::onJunctionLeftDown() {
+    if (!m_traffic || m_junction == 0 || !m_cursor) {
+        return false;
+    }
+    m_junctionDebug = false;
+    updateJunctionHover();
+    if (m_handleHover >= 0) {
+        m_laneDrag = m_handleHover; // Ziehen beginnt: zu einem Spuranfang loslassen
+        m_laneDragPixel = m_leftDownPos;
+        updateJunctionHover();
+        return true;
+    }
+    if (m_arrowHover >= 0) {
+        const auto arrows = m_traffic->arrows(m_junction, m_phase);
+        if (m_arrowHover < static_cast<int>(arrows.size())) {
+            const Movement mv = arrows[static_cast<size_t>(m_arrowHover)].movement;
+            if (m_phase >= 0) {
+                m_traffic->togglePhaseMovement(m_junction, m_phase, mv);
+            } else {
+                m_traffic->toggleMovement(m_junction, mv);
+            }
+        }
+        updateJunctionHover();
+        return true;
+    }
+    return false;
+}
+
+void BuildTools::finishLaneDrag() {
+    const int from = m_laneDrag;
+    const int to = m_handleHover;
+    m_laneDrag = -1;
+    m_handleHover = -1;
+    if (!m_traffic || m_junction == 0 || from < 0 || to < 0) {
+        return;
+    }
+    const auto handles = m_traffic->handles(m_junction);
+    if (from >= static_cast<int>(handles.size()) || to >= static_cast<int>(handles.size())) {
+        return;
+    }
+    const LaneHandle& a = handles[static_cast<size_t>(from)];
+    const LaneHandle& b = handles[static_cast<size_t>(to)];
+    if (!a.incoming || b.incoming) {
+        return;
+    }
+    m_traffic->addMovement(m_junction, Movement{a.edge, a.lane, b.edge, b.lane});
+    updateJunctionHover();
 }
 
 } // namespace tt

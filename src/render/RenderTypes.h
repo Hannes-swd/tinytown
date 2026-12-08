@@ -54,6 +54,9 @@ struct PointLight {
     float radius = 10.0f;
     glm::vec3 color{1.0f};
     float intensity = 1.0f;
+    // Scheinwerfer: Lichtkegel in Richtung direction; cone = cos(halber Öffnungswinkel), < -1 = Rundumlicht
+    glm::vec3 direction{0.0f, -1.0f, 0.0f};
+    float cone = -2.0f;
 };
 
 struct Camera {

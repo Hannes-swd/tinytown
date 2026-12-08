@@ -40,6 +40,13 @@ public:
 
     Camera camera() const;
     float distance() const { return m_current.distance; }
+    // Ziel-Ansicht (für den Spielstand)
+    void view(glm::vec3& target, float& yaw, float& pitch, float& distance) const {
+        target = m_goal.target;
+        yaw = m_goal.yaw;
+        pitch = m_goal.pitch;
+        distance = m_goal.distance;
+    }
 
 private:
     struct State {

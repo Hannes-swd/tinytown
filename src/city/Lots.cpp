@@ -2322,6 +2322,16 @@ int LotCollection::cutByRoad(const Polyline& centerline, float halfWidth, const 
     return cut;
 }
 
+void LotCollection::restoreAll(std::map<uint32_t, Lot> lots, const RoadNetwork& roads) {
+    m_lots = std::move(lots);
+    m_nextId = 1;
+    for (const auto& [id, lot] : m_lots) {
+        m_nextId = std::max(m_nextId, id + 1);
+    }
+    m_fresh.clear();
+    rebuildOutlines(roads); // in der Reihenfolge der Nummern: ältere Grundstücke haben Vorrang wie beim Bauen
+}
+
 void LotCollection::rebuildOutlines(const RoadNetwork& roads) {
     for (auto& [id, lot] : m_lots) {
         updateLot(id, lot, roads);

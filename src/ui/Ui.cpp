@@ -6,6 +6,8 @@
 #include "city/RoadNetwork.h"
 #include "game/BuildTools.h"
 #include "game/DayNight.h"
+#include "game/SaveGame.h"
+#include "game/Traffic.h"
 #include "render/RenderTypes.h"
 #include "render/VkCheck.h"
 #include "render/VulkanContext.h"
@@ -21,6 +23,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace tt {
 
@@ -289,6 +293,9 @@ bool Ui::processEvent(const SDL_Event& event) {
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_WHEEL:
         return io.WantCaptureMouse;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_TEXT_INPUT:
+        return io.WantTextInput; // Tippen im Namensfeld: keine Tastenkürzel im Spiel
     default:
         return false;
     }
@@ -351,8 +358,9 @@ int stepperRow(const char* id, const char* text, const char* value, bool canDown
     if (iconButton("##down", Icon::Minus, false, kStepBtn, downTip, nullptr, false, canDown, true)) {
         result = -1;
     }
-    ImGui::SameLine(0.0f, 0.0f);
-    const ImVec2 v = ImGui::GetCursorScreenPos();
+    // Feste Lage statt SameLine: SameLine richtet an der Grundlinie der Beschriftung aus und rutscht nach unten
+    const ImVec2 v(p.x + kStepBtn, p.y);
+    ImGui::SetCursorScreenPos(v);
     ImGui::Dummy(ImVec2(valueW, kStepBtn));
     if (g_fontBold) {
         ImGui::PushFont(g_fontBold);
@@ -363,7 +371,7 @@ int stepperRow(const char* id, const char* text, const char* value, bool canDown
     if (g_fontBold) {
         ImGui::PopFont();
     }
-    ImGui::SameLine(0.0f, 0.0f);
+    ImGui::SetCursorScreenPos(ImVec2(p.x + kStepBtn + valueW, p.y));
     if (iconButton("##up", Icon::Plus, false, kStepBtn, upTip, nullptr, false, canUp, true)) {
         result = 1;
     }
@@ -1150,6 +1158,485 @@ void Ui::buildSelectionPanel(BuildTools& tools, LotCollection& lots) {
     ImGui::End();
 }
 
+namespace {
+
+// Knopf mit Text (abgerundet); on = gewählt (Akzent)
+bool pillButton(const char* id, const char* text, bool on, float w, float h, const char* tip = nullptr,
+                bool dot = false) {
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool hov = ImGui::IsItemHovered();
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    d->AddRectFilled(p, ImVec2(p.x + w, p.y + h), ImGui::GetColorU32(on ? kAccent : hov ? kHover : kPaperDark), 10.0f);
+    const ImVec2 ts = ImGui::CalcTextSize(text);
+    d->AddText(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f),
+               on ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(kInk), text);
+    if (dot) { // läuft gerade (Ampelphase)
+        d->AddCircleFilled(ImVec2(p.x + w - 8.0f, p.y + 8.0f), 3.5f, IM_COL32(60, 200, 90, 255), 10);
+    }
+    if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+        tooltip(tip);
+    }
+    return pressed;
+}
+
+} // namespace
+
+void Ui::buildTrafficPanel(BuildTools& tools) {
+    Traffic* traffic = tools.traffic();
+    const uint32_t node = tools.selectedJunction();
+    const uint32_t road = tools.selectedRoad();
+    if (traffic == nullptr || (node == 0 && road == 0) || tools.selected()) {
+        return;
+    }
+    const RoadNetwork::Edge* edge = road != 0 ? tools.roads().edge(road) : nullptr;
+    if (node == 0 && edge == nullptr) {
+        return;
+    }
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float width = 350.0f;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - width - 16.0f, vp->WorkPos.y + 16.0f));
+    const float maxHeight = std::max(200.0f, vp->WorkSize.y - kBarHeight - 48.0f);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, maxHeight));
+    ImGui::Begin("Verkehr", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        softShadow(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), ImGui::GetStyle().WindowRounding);
+    }
+    const float right = ImGui::GetWindowContentRegionMax().x;
+    const auto header = [&](const char* name) {
+        const float y = ImGui::GetCursorPosY();
+        ImGui::SetCursorPosY(y + 3.0f);
+        title(name);
+        ImGui::SetCursorPos(ImVec2(right - 30.0f, y));
+        if (iconButton("##close", Icon::Close, false, 30.0f, "Abwählen", "Esc")) {
+            tools.clearTrafficSelection();
+        }
+    };
+    char buf[96];
+
+    // ---- Straße: Spuren je Richtung ----------------------------------------------
+    if (node == 0) {
+        header(roadTypeName(edge->type));
+        std::snprintf(buf, sizeof(buf), "%.1f m breit", edge->width);
+        hint(buf);
+        ImGui::Spacing();
+        if (maxLanes(edge->type) <= 1) {
+            hint("Gassen haben in jeder Richtung genau eine Spur.");
+        } else {
+            std::snprintf(buf, sizeof(buf), "%d", edge->lanes);
+            const int step = stepperRow("lanes", "Spuren je Richtung", buf, edge->lanes > 1,
+                                        edge->lanes < maxLanes(edge->type), "Eine Spur weniger", "Eine Spur mehr");
+            if (step != 0) {
+                tools.setSelectedRoadLanes(edge->lanes + step);
+            }
+            hint("Mehr Spuren machen die Straße breiter; Grundstücke daneben werden zurückgeschnitten. "
+                 "Langsame Fahrzeuge werden links überholt.");
+        }
+        ImGui::End();
+        return;
+    }
+
+    // ---- Kreuzung ---------------------------------------------------------------
+    header("Kreuzung");
+    const JunctionSettings& settings = traffic->junction(node);
+    const JunctionRule rule = settings.rule;
+    {
+        const JunctionRule rules[4] = {JunctionRule::RightBeforeLeft, JunctionRule::PriorityRoad,
+                                       JunctionRule::TrafficLight, JunctionRule::AllWayStop};
+        const char* names[4] = {"Rechts vor links", "Vorfahrtstraße", "Ampel", "Alle halten (Stop)"};
+        const char* tips[4] = {"Wer von rechts kommt, hat Vorfahrt",
+                               "Eine Straße hat Vorfahrt, die anderen \"Vorfahrt achten\" oder \"Stop\"",
+                               "Ampeln mit Phasen", "Stoppschild an jeder Zufahrt: wer zuerst hält, fährt zuerst"};
+        const float w = (right - ImGui::GetCursorPosX() - 6.0f) * 0.5f;
+        for (int i = 0; i < 4; ++i) {
+            if (i % 2 == 1) {
+                ImGui::SameLine(0.0f, 6.0f);
+            }
+            ImGui::PushID(i);
+            if (pillButton("##rule", names[i], rule == rules[i], w, 34.0f, tips[i]) && rule != rules[i]) {
+                traffic->editJunction(node).rule = rules[i];
+                traffic->applyJunction(node);
+                tools.setJunctionPhase(-1);
+            }
+            ImGui::PopID();
+        }
+    }
+    ImGui::Spacing();
+
+    if (rule == JunctionRule::RightBeforeLeft) {
+        hint("Wer von rechts kommt, fährt zuerst. Linksabbieger lassen den Gegenverkehr durch.");
+    } else if (rule == JunctionRule::AllWayStop) {
+        hint("An jeder Zufahrt steht ein Stoppschild. Alle halten, wer zuerst gehalten hat, fährt zuerst.");
+    } else if (rule == JunctionRule::PriorityRoad) {
+        // Skizze der Kreuzung, gedreht wie die Kamera: Arme anklicken = Vorfahrt an/aus
+        label("Vorfahrt (gelb) - Arm anklicken:");
+        const auto armList = traffic->arms(node);
+        const std::vector<uint32_t> prio = traffic->priorityEdges(node);
+        const float size = 120.0f;
+        const ImVec2 p0(ImGui::GetCursorScreenPos().x + (right - ImGui::GetCursorPosX() - size) * 0.5f,
+                        ImGui::GetCursorScreenPos().y + 4.0f);
+        const ImVec2 c(p0.x + size * 0.5f, p0.y + size * 0.5f);
+        ImDrawList* d = ImGui::GetWindowDrawList();
+        d->AddRectFilled(p0, ImVec2(p0.x + size, p0.y + size), ImGui::GetColorU32(kPaperDark), 14.0f);
+        float fx = m_viewX;
+        float fz = m_viewZ;
+        const float fl = std::sqrt(fx * fx + fz * fz);
+        if (fl > 1e-4f) {
+            fx /= fl;
+            fz /= fl;
+        } else {
+            fx = 0.0f;
+            fz = -1.0f;
+        }
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        for (size_t i = 0; i < armList.size(); ++i) {
+            const glm::vec2 dir = armList[i].second;
+            // Bildschirm: rechts = Kamera-rechts, oben = Blickrichtung
+            const float sx = dir.x * -fz + dir.y * fx;
+            const float sy = -(dir.x * fx + dir.y * fz);
+            const ImVec2 tip(c.x + sx * size * 0.4f, c.y + sy * size * 0.4f);
+            const bool isPrio = std::find(prio.begin(), prio.end(), armList[i].first) != prio.end();
+            const float dx = mouse.x - tip.x;
+            const float dy = mouse.y - tip.y;
+            const bool hov = dx * dx + dy * dy < 16.0f * 16.0f && ImGui::IsWindowHovered();
+            const ImU32 col = isPrio ? IM_COL32(240, 180, 0, 255) : ImGui::GetColorU32(kMuted);
+            d->AddLine(c, tip, col, isPrio ? 12.0f : 9.0f);
+            d->AddCircleFilled(tip, hov ? 14.0f : 11.0f, hov ? ImGui::GetColorU32(kAccent) : col, 20);
+            if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                std::vector<uint32_t> next = prio;
+                if (isPrio) {
+                    next.erase(std::remove(next.begin(), next.end(), armList[i].first), next.end());
+                } else {
+                    next.push_back(armList[i].first);
+                }
+                traffic->editJunction(node).priority = next;
+                traffic->applyJunction(node);
+            }
+            if (hov) {
+                tooltip(isPrio ? "Vorfahrt wegnehmen" : "Vorfahrt geben");
+            }
+        }
+        d->AddCircleFilled(c, 9.0f, ImGui::GetColorU32(kInk), 16);
+        ImGui::Dummy(ImVec2(right - ImGui::GetCursorPosX(), size + 8.0f));
+        hint(settings.priority.empty() ? "Automatisch: die breiteste Straße hat Vorfahrt."
+                                       : "Eigene Wahl. Alle Arme abwählen = wieder automatisch.");
+        bool stop = settings.stopSigns;
+        if (ImGui::Checkbox("Nebenstraßen: Stop statt Vorfahrt achten", &stop)) {
+            traffic->editJunction(node).stopSigns = stop;
+            traffic->applyJunction(node);
+        }
+    } else if (rule == JunctionRule::TrafficLight) {
+        const std::vector<SignalPhase>& list = traffic->phases(node);
+        const int count = static_cast<int>(list.size());
+        const int running = traffic->currentPhase(node);
+        int phase = tools.junctionPhase();
+        if (phase >= count) {
+            phase = count - 1;
+            tools.setJunctionPhase(phase);
+        }
+        label("Ampelphasen");
+        Row row;
+        row.gap = 6.0f;
+        row.next();
+        if (pillButton("##moves", "Fahrwege", phase < 0, 84.0f, 34.0f, "Fahrwege sperren oder neu anlegen")) {
+            tools.setJunctionPhase(-1);
+        }
+        for (int i = 0; i < count; ++i) {
+            row.next();
+            if (ImGui::GetCursorPosX() + 40.0f > right) {
+                ImGui::NewLine();
+            }
+            char tip[64];
+            std::snprintf(tip, sizeof(tip), "Phase %d: %.0f s grün%s", i + 1, list[static_cast<size_t>(i)].duration,
+                          i == running ? " (läuft gerade)" : "");
+            ImGui::PushID(i);
+            std::snprintf(buf, sizeof(buf), "%d", i + 1);
+            if (pillButton("##phase", buf, phase == i, 40.0f, 34.0f, tip, i == running)) {
+                tools.setJunctionPhase(i);
+            }
+            ImGui::PopID();
+        }
+        row.next();
+        if (ImGui::GetCursorPosX() + 34.0f > right) {
+            ImGui::NewLine();
+        }
+        if (panelButton("##addphase", Icon::Plus, false, "Neue Phase", "Danach Pfeile anklicken, die grün haben",
+                        count < 8, 34.0f)) {
+            traffic->editPhases(node).push_back(SignalPhase{10.0f, {}});
+            tools.setJunctionPhase(static_cast<int>(traffic->phases(node).size()) - 1);
+        }
+        ImGui::Spacing();
+        if (phase >= 0) {
+            const float dur = list[static_cast<size_t>(phase)].duration;
+            std::snprintf(buf, sizeof(buf), "%.0f s", dur);
+            const int step = stepperRow("dur", "Grünzeit", buf, dur > 3.0f, dur < 90.0f, "1 s kürzer", "1 s länger");
+            if (step != 0) {
+                auto& edit = traffic->editPhases(node);
+                edit[static_cast<size_t>(phase)].duration = std::clamp(dur + static_cast<float>(step), 3.0f, 90.0f);
+            }
+            hint("Pfeile anklicken = in dieser Phase grün oder rot. Gesperrte Fahrwege sind grau.");
+            Row prow;
+            prow.next();
+            if (panelButton("##delphase", Icon::Trash, false, "Phase löschen", nullptr, count > 1)) {
+                auto& edit = traffic->editPhases(node);
+                edit.erase(edit.begin() + phase);
+                tools.setJunctionPhase(std::min(phase, static_cast<int>(edit.size()) - 1));
+            }
+            prow.next();
+            if (panelButton("##autophase", Icon::Auto, false, "Phasen automatisch",
+                            "Gegenüberliegende Zufahrten haben gemeinsam grün", !settings.phases.empty())) {
+                traffic->editJunction(node).phases.clear();
+                tools.setJunctionPhase(-1);
+            }
+        } else {
+            hint(settings.phases.empty() ? "Phasen: automatisch. Eine Nummer anklicken, um sie zu ändern."
+                                         : "Phasen: eigene. Eine Nummer anklicken, um sie zu ändern.");
+        }
+        // Freie Fahrwege, die in keiner Phase grün sind: dort käme nie jemand durch
+        int never = 0;
+        const auto all = traffic->arrows(node, -1);
+        for (const JunctionArrow& a : all) {
+            if (!a.enabled) {
+                continue;
+            }
+            bool green = false;
+            for (const SignalPhase& ph : traffic->phases(node)) {
+                green = green || std::find(ph.green.begin(), ph.green.end(), a.movement) != ph.green.end();
+            }
+            never += green ? 0 : 1;
+        }
+        if (never > 0) {
+            std::snprintf(buf, sizeof(buf), "%d Fahrweg%s in keiner Phase grün - dort fährt niemand.", never,
+                          never == 1 ? " ist" : "e sind");
+            problemText(buf);
+        }
+    }
+
+    // ---- Fahrwege ---------------------------------------------------------------
+    if (tools.junctionPhase() < 0) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        label("Fahrwege");
+        hint("Pfeil anklicken = sperren/freigeben. Vom Würfel am Spurende zu einer anderen Spur ziehen = neuer "
+             "Fahrweg.");
+        Row row;
+        row.next();
+        const bool changed = !settings.forbidden.empty() || !settings.added.empty();
+        if (panelButton("##resetmoves", Icon::Reset, false, "Fahrwege zurücksetzen", "Alle wie automatisch", changed)) {
+            traffic->resetMovements(node);
+        }
+    }
+    ImGui::End();
+}
+
+// ---------------------------------------------------------------------------
+// Spielstände
+// ---------------------------------------------------------------------------
+namespace {
+std::vector<SaveInfo> g_saveList;
+bool g_saveListDirty = true;
+} // namespace
+
+Ui::SaveRequest Ui::takeSaveRequest() { return std::exchange(m_saveRequest, {}); }
+
+void Ui::setSaveResult(const std::string& text, bool error) {
+    m_saveStatus = text;
+    m_saveError = error;
+    m_saveStatusTime = ImGui::GetTime();
+    g_saveListDirty = true;
+}
+
+void Ui::setCurrentSave(const std::string& name) {
+    m_currentSave = name;
+    std::snprintf(m_saveName, sizeof(m_saveName), "%s", name.c_str());
+}
+
+void Ui::quickSave() {
+    if (m_currentSave.empty()) {
+        m_savesOpen = true; // noch kein Name: Fenster zum Benennen
+        return;
+    }
+    m_saveRequest = {SaveRequest::Kind::Save, m_currentSave};
+}
+
+void Ui::buildSavePanel() {
+    if (!m_savesOpen) {
+        g_saveListDirty = true; // beim nächsten Öffnen frisch einlesen
+        m_confirm.clear();
+        return;
+    }
+    if (g_saveListDirty) {
+        g_saveList = listSaves();
+        g_saveListDirty = false;
+    }
+    if (m_saveName[0] == '\0') {
+        std::snprintf(m_saveName, sizeof(m_saveName), "%s", m_currentSave.empty() ? "Meine Stadt" : m_currentSave.c_str());
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float width = 490.0f;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.42f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, vp->WorkSize.y - kBarHeight - 32.0f));
+    ImGui::Begin("Spielstände", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        softShadow(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), ImGui::GetStyle().WindowRounding);
+    }
+    const float right = ImGui::GetWindowContentRegionMax().x;
+    {
+        const float y = ImGui::GetCursorPosY();
+        ImGui::SetCursorPosY(y + 3.0f);
+        title("Spielstände");
+        ImGui::SetCursorPos(ImVec2(right - 30.0f, y));
+        if (iconButton("##close", Icon::Close, false, 30.0f, "Schließen")) {
+            m_savesOpen = false;
+        }
+    }
+    hint(m_currentSave.empty() ? "Diese Stadt ist noch nicht gespeichert." : ("Aktuelle Stadt: " + m_currentSave).c_str());
+    ImGui::Spacing();
+
+    // ---- Speichern unter einem Namen ---------------------------------------------
+    label("Speichern unter");
+    const std::string wanted = sanitizeSaveName(m_saveName);
+    bool exists = false;
+    for (const SaveInfo& s : g_saveList) {
+        exists = exists || s.name == wanted;
+    }
+    const bool confirmSave = m_confirm == "save:" + wanted;
+    const char* saveText = confirmSave ? "Überschreiben!" : exists ? "Überschreiben" : "Speichern";
+    const float btnW = ImGui::CalcTextSize(saveText).x + 30.0f;
+    ImGui::SetNextItemWidth(right - ImGui::GetCursorPosX() - btnW - 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
+    const bool enter = ImGui::InputText("##savename", m_saveName, sizeof(m_saveName), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::PopStyleVar();
+    ImGui::SameLine(0.0f, 8.0f);
+    const bool click = pillButton("##save", saveText, confirmSave, btnW, ImGui::GetFrameHeight() + 4.0f,
+                                  exists ? "Es gibt schon einen Spielstand mit diesem Namen" : nullptr);
+    if (click || enter) {
+        if (exists && !confirmSave && wanted != m_currentSave) {
+            m_confirm = "save:" + wanted; // fremden Spielstand erst nach zweitem Klick überschreiben
+        } else {
+            m_saveRequest = {SaveRequest::Kind::Save, wanted};
+            m_confirm.clear();
+        }
+    }
+    if (ImGui::GetTime() - m_saveStatusTime < 5.0 && !m_saveStatus.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, m_saveError ? kProblem : rgb(0.20f, 0.55f, 0.28f));
+        ImGui::TextWrapped("%s", m_saveStatus.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // ---- Liste ---------------------------------------------------------------------
+    label("Gespeicherte Städte");
+    if (g_saveList.empty()) {
+        hint("Noch keine.");
+    }
+    const float rowH = 54.0f;
+    const float listH = std::min(static_cast<float>(g_saveList.size()) * (rowH + 6.0f), 330.0f);
+    if (!g_saveList.empty()) {
+        ImGui::BeginChild("##list", ImVec2(right - ImGui::GetCursorPosX(), listH), ImGuiChildFlags_None);
+    }
+    for (size_t i = 0; i < g_saveList.size(); ++i) {
+        const SaveInfo& s = g_saveList[i];
+        ImGui::PushID(static_cast<int>(i));
+        const float w = ImGui::GetContentRegionAvail().x;
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImDrawList* d = ImGui::GetWindowDrawList();
+        const bool current = s.name == m_currentSave;
+        d->AddRectFilled(p, ImVec2(p.x + w, p.y + rowH), ImGui::GetColorU32(current ? kAccentSoft : kPaperDark), 11.0f);
+        // Text nicht unter die Knöpfe laufen lassen
+        d->PushClipRect(p, ImVec2(p.x + w - 34.0f - 8.0f - 70.0f - 12.0f, p.y + rowH), true);
+        if (g_fontBold) {
+            ImGui::PushFont(g_fontBold);
+        }
+        d->AddText(ImVec2(p.x + 12.0f, p.y + 7.0f), ImGui::GetColorU32(kInk), s.name.c_str());
+        if (g_fontBold) {
+            ImGui::PopFont();
+        }
+        char info[128];
+        if (s.valid) {
+            std::snprintf(info, sizeof(info), "%s  ·  %u Grundstücke  ·  %u Straßen", formatSaveTime(s.time).c_str(), s.lots,
+                          s.roads);
+        } else {
+            std::snprintf(info, sizeof(info), "nicht lesbar (andere Version?)");
+        }
+        d->AddText(ImVec2(p.x + 12.0f, p.y + 29.0f), ImGui::GetColorU32(s.valid ? kMuted : kProblem), info);
+        d->PopClipRect();
+
+        const std::string loadKey = "load:" + s.name;
+        const std::string delKey = "delete:" + s.name;
+        const float by = p.y + (rowH - 34.0f) * 0.5f;
+        if (m_confirm == loadKey || m_confirm == delKey) {
+            // Rückfrage in der Zeile: Ja / Nein
+            const bool load = m_confirm == loadKey;
+            const char* yes = load ? "Ja, laden" : "Ja, löschen";
+            const float yw = ImGui::CalcTextSize(yes).x + 24.0f;
+            ImGui::SetCursorScreenPos(ImVec2(p.x + w - yw - 44.0f - 6.0f - 8.0f, by));
+            if (pillButton("##yes", yes, true, yw, 34.0f,
+                           load ? "Die aktuelle Stadt wird ersetzt (nicht Gespeichertes geht verloren)" : "Kann nicht rückgängig gemacht werden")) {
+                m_saveRequest = {load ? SaveRequest::Kind::Load : SaveRequest::Kind::Delete, s.name};
+                m_confirm.clear();
+            }
+            ImGui::SetCursorScreenPos(ImVec2(p.x + w - 44.0f - 8.0f, by));
+            if (pillButton("##no", "Nein", false, 44.0f, 34.0f)) {
+                m_confirm.clear();
+            }
+        } else {
+            ImGui::SetCursorScreenPos(ImVec2(p.x + w - 34.0f - 8.0f - 70.0f - 6.0f, by));
+            if (s.valid && pillButton("##load", "Laden", false, 70.0f, 34.0f, "Diese Stadt laden")) {
+                m_confirm = loadKey;
+            }
+            ImGui::SetCursorScreenPos(ImVec2(p.x + w - 34.0f - 8.0f, by));
+            if (panelButton("##del", Icon::Trash, false, "Spielstand löschen", nullptr, true, 34.0f)) {
+                m_confirm = delKey;
+            }
+        }
+        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rowH + 6.0f));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+        ImGui::PopID();
+    }
+    if (!g_saveList.empty()) {
+        ImGui::EndChild();
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // ---- Neue Stadt ------------------------------------------------------------------
+    if (m_confirm == "new") {
+        hint("Leere Landschaft beginnen? Nicht Gespeichertes geht verloren.");
+        Row row;
+        row.next();
+        if (pillButton("##newyes", "Ja, neue Stadt", true, 150.0f, 34.0f)) {
+            m_saveRequest = {SaveRequest::Kind::NewCity, {}};
+            m_confirm.clear();
+        }
+        row.next();
+        if (pillButton("##newno", "Abbrechen", false, 100.0f, 34.0f)) {
+            m_confirm.clear();
+        }
+    } else if (pillButton("##new", "Neue Stadt", false, 120.0f, 34.0f, "Leere Landschaft ohne Straßen und Häuser")) {
+        m_confirm = "new";
+    }
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(right - 150.0f);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 8.0f);
+    label("Strg+S = speichern");
+    ImGui::End();
+}
+
 void Ui::openCategory(int index) {
     if (index < 0 || index > static_cast<int>(Tab::View)) {
         return;
@@ -1162,6 +1649,8 @@ void Ui::openCategory(int index) {
 void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, TimeOfDay& time, bool& autoGrow,
                    float& snowfall) {
     buildSelectionPanel(tools, lots);
+    buildTrafficPanel(tools);
+    buildSavePanel();
 
     // Zu welcher Kategorie gehört das aktive Werkzeug?
     const auto categoryOf = [&](Tool t, Tab& out) {
@@ -1284,6 +1773,10 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
             m_tab = Tab::View;
             m_trayOpen = !on;
         }
+        ImGui::SameLine();
+        if (iconButton("##saves", Icon::Save, m_savesOpen, kCatSize, "Spielstände", "Speichern, Laden, neue Stadt  ·  Strg+S")) {
+            m_savesOpen = !m_savesOpen;
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(3);
@@ -1353,6 +1846,23 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                 tools.setRoadType(types[i]);
             }
             ImGui::PopID();
+        }
+        // Spuren je Richtung für neue Straßen (Gasse immer eine)
+        if (roadTool && maxLanes(tools.roadType()) > 1) {
+            next();
+            vSeparator(kToolSize);
+            firstTool = true;
+            const char* laneNames[3] = {"1 Spur", "2 Spuren", "3 Spuren"};
+            for (int n = 1; n <= 3; ++n) {
+                next();
+                ImGui::PushID(20 + n);
+                const float w = ImGui::CalcTextSize(laneNames[n - 1]).x + 22.0f;
+                if (pillButton("##lanes", laneNames[n - 1], tools.roadLanes() == n, w, kToolSize,
+                               "Fahrstreifen je Richtung (auch später: Straße anklicken)")) {
+                    tools.setRoadLanes(n);
+                }
+                ImGui::PopID();
+            }
         }
         curveToggle();
         // Kreis-Werkzeug: Mitte klicken, Maus zieht den Radius auf, Klick baut

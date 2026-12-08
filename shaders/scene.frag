@@ -115,7 +115,7 @@ float edgeMask(vec3 localPos, vec3 size, float width) {
 // Wie viel Schnee auf einer Fläche liegt: alles, was nach oben zeigt, mit unregelmäßigem Rand.
 // Ng = Flächennormale (ohne Relief).
 float snowCover(vec3 wp, vec3 Ng, int mat) {
-    if (mat == MAT_GLASS || mat == MAT_EMISSIVE || mat == MAT_ICE || mat == MAT_WATER) {
+    if (mat == MAT_GLASS || mat == MAT_EMISSIVE || mat == MAT_ICE || mat == MAT_WATER || mat == MAT_CARPAINT) {
         return 0.0;
     }
     if (mat == MAT_SNOW) {

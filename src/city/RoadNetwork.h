@@ -16,8 +16,13 @@ enum class RoadType : uint8_t {
     Avenue = 2, // Hauptstraße: breit, Mittellinie
 };
 
-float roadWidth(RoadType type);
+// Breite der Fahrbahn (Bordstein bis Bordstein); lanes = Fahrstreifen je Richtung
+float roadWidth(RoadType type, int lanes = 1);
 const char* roadTypeName(RoadType type);
+// Höchste Zahl Fahrstreifen je Richtung (Gasse: 1)
+int maxLanes(RoadType type);
+// Breite eines Fahrstreifens bei mehrspurigen Straßen
+constexpr float kLaneWidth = 3.2f;
 
 // Straßennetz als Graph: Knoten (Enden, Kreuzungen, Einmündungen) und
 // Kanten (Straßenstücke als Linienzug zwischen zwei Knoten).
@@ -37,7 +42,10 @@ public:
         Polyline path; // Mittellinie von a nach b
         RoadType type = RoadType::Street;
         float width = 7.0f;
+        int lanes = 1; // Fahrstreifen je Richtung
     };
+    // Abstand der Mitte von Fahrstreifen k (0 = innen an der Mittellinie) zur Mittellinie
+    static float laneOffset(const Edge& e, int k);
 
     // Straßenrand mit dem Typ der Straße, zu der er gehört
     struct Boundary {
@@ -56,7 +64,9 @@ public:
     // bestehende Straßen an, Kreuzungen mit bestehenden Straßen entstehen automatisch.
     // sharp[i] = true: an diesem Punkt scharfe Ecke statt Kurve.
     void addRoad(const std::vector<glm::vec2>& clickPoints, RoadType type = RoadType::Street,
-                 const std::vector<bool>& sharp = {});
+                 const std::vector<bool>& sharp = {}, int lanes = 1);
+    // Fahrstreifen je Richtung einer bestehenden Straße ändern (Breite wächst mit). false = keine Änderung
+    bool setLanes(uint32_t edge, int lanes);
 
     // Prüft eine geplante Straße: Sie darf bestehende Straßen nur an echten Kreuzungen
     // und an ihren Enden (Einmündung) berühren, und nicht zu spitz kreuzen.
@@ -66,7 +76,7 @@ public:
         const char* reason = "";
     };
     RoadCheck checkRoad(const std::vector<glm::vec2>& clickPoints, RoadType type,
-                        const std::vector<bool>& sharp = {}) const;
+                        const std::vector<bool>& sharp = {}, int lanes = 1) const;
 
     // Entfernt das Straßenstück unter p. true, wenn etwas entfernt wurde.
     bool removeRoadAt(glm::vec2 p);
@@ -88,6 +98,8 @@ public:
     };
     EditBackup backup() const { return {m_nodes, m_edges}; }
     void restore(const EditBackup& b);
+    // Spielstand: ganzes Netz ersetzen (Nummern der Knoten und Straßen bleiben wie gespeichert)
+    void restoreAll(std::map<uint32_t, Node> nodes, std::map<uint32_t, Edge> edges);
     // Geplante Änderung (noch nicht übernommen): neue Pfade der betroffenen Straßen, ok = keine Überschneidung
     struct EditPlan {
         bool ok = false;
@@ -148,10 +160,13 @@ public:
     // Wird bei jeder Änderung erhöht.
     uint32_t version() const { return m_version; }
     const std::map<uint32_t, Edge>& edges() const { return m_edges; }
+    const std::map<uint32_t, Node>& nodes() const { return m_nodes; }
+    // Wie weit die Fahrbahn vor dem Knoten endet (dort beginnt die Kreuzungsfläche), atStart = Knoten a
+    float edgeTrim(uint32_t edge, bool atStart) const;
 
 private:
     uint32_t addNode(glm::vec2 position);
-    uint32_t addEdge(uint32_t a, uint32_t b, Polyline path, RoadType type);
+    uint32_t addEdge(uint32_t a, uint32_t b, Polyline path, RoadType type, int lanes = 1);
     void removeEdge(uint32_t id);
     uint32_t nodeNear(glm::vec2 p, float radius) const;
     // Teilt ein Straßenstück am Punkt und liefert den neuen (oder einen nahen) Knoten.
@@ -169,6 +184,7 @@ private:
     std::vector<Boundary> m_boundaries;
     std::vector<glm::vec2> m_corners;
     std::vector<Polyline> m_areas;
+    std::map<std::pair<uint32_t, bool>, float> m_trims; // (Straße, am Anfang?) -> Kürzung an der Kreuzung
     std::vector<Lamp> m_lamps;
     void placeLamps();
     void applyHeights();

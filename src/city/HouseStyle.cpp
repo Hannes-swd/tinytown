@@ -10,7 +10,7 @@ namespace {
 const char* kRoleNames[kRoleCount] = {"Wand", "Sockel", "Rahmen", "Glas", "Laden", "Tuer", "Akzent", "Metall",
                                       "Dach", "Schornstein", "Kasten", "Pflanze", "Bluete", "Markise",
                                       "Markise2", "Schild", "Fachwerk", "Stein", "Stamm", "Laub", "Laub2",
-                                      "Ranke", "Ranke2", "Leuchte", "Schnee", "Eis"};
+                                      "Ranke", "Ranke2", "Leuchte", "Schnee", "Eis", "Lack", "Reifen", "Ruecklicht"};
 
 glm::vec3 hexToLinear(const char* hex) {
     unsigned long value = 0xC8C8C8;
@@ -35,7 +35,8 @@ Palette base(const char* name, const char* family) {
         // Winter: Tannengrün im Blumenkasten, Ilex-Beeren, immergrüner Efeu, graue Rinde
         .set(Role::Trunk, "#5b4b40").set(Role::Leaf, "#2c4a2f").set(Role::Leaf2, "#3d6040")
         .set(Role::Ivy, "#2a4a2a").set(Role::Ivy2, "#3b5e36").set(Role::Lamp, "#ffd27a")
-        .set(Role::Snow, "#e8eef7").set(Role::Ice, "#cfe7f3");
+        .set(Role::Snow, "#e8eef7").set(Role::Ice, "#cfe7f3")
+        .set(Role::Paint, "#a8323a").set(Role::Tyre, "#1e1e21").set(Role::TailLight, "#d01820");
     // Oberflächen: was für ein Material jede Rolle hat (Muster kommt aus dem Shader)
     p.surface(Role::Wall, Material::Plaster).surface(Role::Plinth, Material::Stone)
         .surface(Role::Frame, Material::Paint).surface(Role::Glass, Material::Glass)
@@ -49,6 +50,7 @@ Palette base(const char* name, const char* family) {
         .surface(Role::Leaf, Material::Needle).surface(Role::Leaf2, Material::Needle)
         .surface(Role::Ivy, Material::Needle).surface(Role::Ivy2, Material::Needle)
         .surface(Role::Snow, Material::Snow).surface(Role::Ice, Material::Ice)
+        .surface(Role::Paint, Material::Paint).surface(Role::Tyre, Material::None).surface(Role::TailLight, Material::Emissive)
         .surface(Role::Blossom, Material::Paint);
     return p;
 }
@@ -272,6 +274,56 @@ const std::vector<Palette>& builtinPalettes() {
                 g.set(Role::Shutter, "#33413a"); // Möbel und Lampen drinnen: dunkles Eisengrün
             }
             list.push_back(g);
+        }
+
+        // --- Fahrzeuge: Lack (Paint, ohne Schnee), Dach (Wagenfarbe, mit Schnee), Zweitfarbe (Akzent), Scheiben, Chrom, Felgen (Rahmen),
+        //     Innenraum (Sockel), Scheinwerfer (Leuchte), Rücklicht, Reifen, Schild ---
+        struct VehicleVariant {
+            const char* name;
+            const char* family;
+            const char* paint;
+            const char* accent;
+            const char* sign;
+        };
+        const VehicleVariant vv[] = {
+            {"Auto rot", "Fahrzeug", "#a4262c", "#e8e2d6", "#e8e2d6"},
+            {"Auto blau", "Fahrzeug", "#284f86", "#e8e2d6", "#e8e2d6"},
+            {"Auto grün", "Fahrzeug", "#2f5d45", "#ece4cf", "#ece4cf"},
+            {"Auto creme", "Fahrzeug", "#e4d6b4", "#7a2a24", "#7a2a24"},
+            {"Auto schwarz", "Fahrzeug", "#1f2124", "#9a9ea4", "#9a9ea4"},
+            {"Auto silber", "Fahrzeug", "#a9adb2", "#3a3d42", "#3a3d42"},
+            {"Auto gelb", "Fahrzeug", "#d9a62a", "#2a2a2c", "#2a2a2c"},
+            {"Auto weiß", "Fahrzeug", "#ece9e2", "#284f86", "#284f86"},
+            {"Auto petrol", "Fahrzeug", "#2c6a72", "#ece4cf", "#ece4cf"},
+            {"Auto braun", "Fahrzeug", "#6a4630", "#d8c8a8", "#d8c8a8"},
+            {"Bus gelb", "Bus", "#e0b23a", "#efe8d8", "#f6d860"},
+            {"Bus rot", "Bus", "#b0302c", "#efe8d8", "#f6d860"},
+            {"Lieferwagen Post", "Lieferwagen", "#e6b422", "#1f2124", "#1f2124"},
+            {"Lieferwagen weiß", "Lieferwagen", "#e8e6e0", "#2f6a3a", "#2f6a3a"},
+            {"Lieferwagen grün", "Lieferwagen", "#3a5a3c", "#e8e2d6", "#e8e2d6"},
+        };
+        for (const VehicleVariant& v : vv) {
+            Palette c = base(v.name, v.family);
+            c.set(Role::Paint, v.paint).set(Role::Roof, v.paint).set(Role::Accent, v.accent).set(Role::Sign, v.sign)
+                .set(Role::Glass, "#2a3440").set(Role::Metal, "#b9bdc3").set(Role::Frame, "#c9ccd0")
+                .set(Role::Plinth, "#3b3532").set(Role::Lamp, "#fff4dc").set(Role::TailLight, "#c8141c")
+                .set(Role::Tyre, "#1c1c1f");
+            c.surface(Role::Paint, Material::CarPaint).surface(Role::Roof, Material::Paint).surface(Role::Accent, Material::Paint).surface(Role::Frame, Material::Metal)
+                .surface(Role::Plinth, Material::None).surface(Role::Sign, Material::Emissive);
+            list.push_back(c);
+        }
+
+        // --- Ampeln und Verkehrsschilder: Signalrot (Lack), Weiß (Wand), Gelb (Akzent), Schwarz (Reifen),
+        //     Pfosten/Rückseite (Metall), Ampelgehäuse (Rahmen), Lichtscheiben (Tuer) ---
+        {
+            Palette t = base("Verkehrszeichen", "Verkehr");
+            t.set(Role::Paint, "#c4161c").set(Role::Wall, "#f3f1ea").set(Role::Accent, "#f0b400")
+                .set(Role::Tyre, "#141414").set(Role::Metal, "#a3a8ad").set(Role::Frame, "#2c3034")
+                .set(Role::Door, "#16181a");
+            t.surface(Role::Paint, Material::CarPaint).surface(Role::Wall, Material::CarPaint)
+                .surface(Role::Accent, Material::CarPaint).surface(Role::Frame, Material::Paint)
+                .surface(Role::Door, Material::Glass);
+            list.push_back(t);
         }
         return list;
     }();

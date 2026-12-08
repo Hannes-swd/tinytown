@@ -22,6 +22,8 @@ enum class Icon {
     Creek, River, Stream, Fill,
     // Ansicht
     Dream, Realistic, Sun, Moon, Play, Pause, Fast, Snow, Help,
+    // Spielstände
+    Save,
     // Hausfenster
     Close, Form, Window, Deco, Roof, Upgrade, Floors, Height, Area, Up, Down,
     // Hausfenster-Seiten: allgemeine Aktionen

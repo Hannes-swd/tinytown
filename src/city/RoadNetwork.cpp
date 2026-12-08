@@ -65,7 +65,7 @@ glm::vec2 pointAtArc(const Polyline& line, float s) {
     return line.back();
 }
 
-void appendDashes(MeshData& mesh, const Polyline& line, float y) {
+void appendDashes(MeshData& mesh, const Polyline& line, float y, float width = 0.3f) {
     constexpr float kDash = 2.5f;
     constexpr float kGap = 3.0f;
     const float total = polylineLength(line);
@@ -75,13 +75,25 @@ void appendDashes(MeshData& mesh, const Polyline& line, float y) {
         const Polyline inner = interiorPointsBetween(line, s, e);
         dash.insert(dash.end(), inner.begin(), inner.end());
         dash.push_back(pointAtArc(line, e));
-        appendRibbon(mesh, dash, 0.3f, y, kCenterLine);
+        appendRibbon(mesh, dash, width, y, kCenterLine);
     }
 }
 
 } // namespace
 
-float roadWidth(RoadType type) { return style(type).width; }
+float roadWidth(RoadType type, int lanes) {
+    lanes = std::clamp(lanes, 1, maxLanes(type));
+    return style(type).width + static_cast<float>(lanes - 1) * 2.0f * kLaneWidth;
+}
+
+int maxLanes(RoadType type) { return type == RoadType::Alley ? 1 : 3; }
+
+float RoadNetwork::laneOffset(const Edge& e, int k) {
+    if (e.lanes <= 1) {
+        return e.width * 0.25f; // eine Spur: Mitte der Fahrbahnhälfte (Rest = Platz am Bordstein)
+    }
+    return (static_cast<float>(k) + 0.5f) * kLaneWidth;
+}
 const char* roadTypeName(RoadType type) { return style(type).name; }
 
 // ===========================================================================
@@ -94,7 +106,7 @@ uint32_t RoadNetwork::addNode(glm::vec2 position) {
     return id;
 }
 
-uint32_t RoadNetwork::addEdge(uint32_t a, uint32_t b, Polyline path, RoadType type) {
+uint32_t RoadNetwork::addEdge(uint32_t a, uint32_t b, Polyline path, RoadType type, int lanes) {
     path.front() = m_nodes.at(a).position;
     path.back() = m_nodes.at(b).position;
     if (a == b || polylineLength(path) < kMinEdgeLength) {
@@ -106,7 +118,8 @@ uint32_t RoadNetwork::addEdge(uint32_t a, uint32_t b, Polyline path, RoadType ty
     e.b = b;
     e.path = std::move(path);
     e.type = type;
-    e.width = roadWidth(type);
+    e.lanes = std::clamp(lanes, 1, maxLanes(type));
+    e.width = roadWidth(type, e.lanes);
     m_nodes.at(a).edges.push_back(id);
     m_nodes.at(b).edges.push_back(id);
     return id;
@@ -160,8 +173,8 @@ uint32_t RoadNetwork::splitEdge(uint32_t edgeId, size_t segment, glm::vec2 point
 
     removeEdge(edgeId);
     const uint32_t mid = addNode(point);
-    addEdge(e.a, mid, std::move(first), e.type);
-    addEdge(mid, e.b, std::move(second), e.type);
+    addEdge(e.a, mid, std::move(first), e.type, e.lanes);
+    addEdge(mid, e.b, std::move(second), e.type, e.lanes);
     return mid;
 }
 
@@ -183,7 +196,23 @@ uint32_t RoadNetwork::resolveEndpoint(glm::vec2 p) {
 // Straßen hinzufügen / entfernen
 // ===========================================================================
 
-void RoadNetwork::addRoad(const std::vector<glm::vec2>& clickPoints, RoadType type, const std::vector<bool>& sharp) {
+bool RoadNetwork::setLanes(uint32_t edge, int lanes) {
+    auto it = m_edges.find(edge);
+    if (it == m_edges.end()) {
+        return false;
+    }
+    lanes = std::clamp(lanes, 1, maxLanes(it->second.type));
+    if (lanes == it->second.lanes) {
+        return false;
+    }
+    it->second.lanes = lanes;
+    it->second.width = roadWidth(it->second.type, lanes);
+    rebuild();
+    return true;
+}
+
+void RoadNetwork::addRoad(const std::vector<glm::vec2>& clickPoints, RoadType type, const std::vector<bool>& sharp,
+                          int lanes) {
     if (clickPoints.size() < 2) {
         return;
     }
@@ -243,20 +272,20 @@ void RoadNetwork::addRoad(const std::vector<glm::vec2>& clickPoints, RoadType ty
         rest.insert(rest.end(), remaining.begin() + static_cast<std::ptrdiff_t>(bestI + 1), remaining.end());
 
         if (crossing != current) {
-            addEdge(current, crossing, std::move(part), type);
+            addEdge(current, crossing, std::move(part), type, lanes);
             current = crossing;
         }
         remaining = std::move(rest);
     }
 
     const uint32_t end = resolveEndpoint(remaining.back());
-    addEdge(current, end, std::move(remaining), type);
+    addEdge(current, end, std::move(remaining), type, lanes);
 
     rebuild();
 }
 
 RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clickPoints, RoadType type,
-                                              const std::vector<bool>& sharp) const {
+                                              const std::vector<bool>& sharp, int lanes) const {
     constexpr float kClearance = 0.3f;                                  // Mindestabstand der Ränder
     const float kMinSin = std::sin(glm::radians(25.0f));               // spitzester erlaubter Winkel
     RoadCheck check;
@@ -267,7 +296,7 @@ RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clic
     if (path.size() < 2 || polylineLength(path) < 1.0f) {
         return check;
     }
-    const float halfNew = roadWidth(type) * 0.5f;
+    const float halfNew = roadWidth(type, lanes) * 0.5f;
 
     auto fail = [&](glm::vec2 where, const char* why) {
         check.ok = false;
@@ -507,6 +536,19 @@ void RoadNetwork::restore(const EditBackup& b) {
     rebuild();
 }
 
+void RoadNetwork::restoreAll(std::map<uint32_t, Node> nodes, std::map<uint32_t, Edge> edges) {
+    m_nodes = std::move(nodes);
+    m_edges = std::move(edges);
+    m_nextId = 1;
+    for (const auto& [id, n] : m_nodes) {
+        m_nextId = std::max(m_nextId, id + 1);
+    }
+    for (const auto& [id, e] : m_edges) {
+        m_nextId = std::max(m_nextId, id + 1);
+    }
+    rebuild();
+}
+
 RoadNetwork::EditPlan RoadNetwork::planMoveNode(uint32_t node, glm::vec2 to) const {
     EditPlan plan;
     const auto nodeIt = m_nodes.find(node);
@@ -631,6 +673,7 @@ void RoadNetwork::rebuild() {
     m_boundaries.clear();
     m_corners.clear();
     m_areas.clear();
+    m_trims.clear();
     m_flatMesh = {};
     m_parts.clear();
     constexpr float kAreaShrink = 0.02f;
@@ -860,6 +903,8 @@ void RoadNetwork::rebuild() {
         const auto tb = trims.find({id, false});
         const float startTrim = std::min(ta != trims.end() ? ta->second : 0.0f, maxTrim);
         const float endTrim = std::min(tb != trims.end() ? tb->second : 0.0f, maxTrim);
+        m_trims[{id, true}] = startTrim;
+        m_trims[{id, false}] = endTrim;
 
         // dicht unterteilt, damit die Fahrbahn Rampen und Brückenwölbung folgen kann
         const Polyline center = densify(trimEnd(trimStart(e.path, startTrim), endTrim), 1.5f);
@@ -870,7 +915,16 @@ void RoadNetwork::rebuild() {
         const size_t markI = m_flatMesh.indices.size();
         appendStrip(m_flatMesh, left, right, kRoadHeight, style(e.type).surface);
         m_flatMesh.setMaterial(mark, roadMaterial(e.type));
-        if (e.type == RoadType::Avenue) {
+        if (e.lanes > 1) {
+            // Mehrspurig: doppelte durchgezogene Mittellinie, gestrichelte Linien zwischen den Fahrstreifen
+            for (float side : {-1.0f, 1.0f}) {
+                appendRibbon(m_flatMesh, offsetPolyline(center, side * 0.14f), 0.13f, kRoadHeight + 0.01f, kCenterLine);
+                for (int k = 1; k < e.lanes; ++k) {
+                    appendDashes(m_flatMesh, offsetPolyline(center, side * static_cast<float>(k) * kLaneWidth),
+                                 kRoadHeight + 0.01f, 0.16f);
+                }
+            }
+        } else if (e.type == RoadType::Avenue) {
             appendDashes(m_flatMesh, center, kRoadHeight + 0.01f);
         }
         m_parts.push_back({mark, m_flatMesh.vertices.size(), markI, m_flatMesh.indices.size(), id, 0});
@@ -1387,4 +1441,13 @@ void RoadNetwork::applyHeights() {
     }
     m_lamps = std::move(lamps);
 }
+} // namespace tt
+
+namespace tt {
+
+float RoadNetwork::edgeTrim(uint32_t edge, bool atStart) const {
+    const auto it = m_trims.find({edge, atStart});
+    return it != m_trims.end() ? it->second : 0.0f;
+}
+
 } // namespace tt

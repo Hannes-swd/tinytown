@@ -950,3 +950,74 @@ bool levelUnderBuildings(Terrain& terrain, const RoadNetwork& roads, const LotCo
 }
 
 } // namespace tt
+
+namespace tt {
+
+// ---------------------------------------------------------------------------
+// Spielstand
+// ---------------------------------------------------------------------------
+
+Terrain::SavedState Terrain::saveState() const {
+    SavedState s;
+    s.seed = m_seed;
+    for (const River& r : m_rivers) {
+        s.rivers.push_back({r.path, r.halfWidth});
+    }
+    s.fills = m_fills;
+    // Nur Zellen, die anders sind, als sie beim Erzeugen (mit denselben Flüssen) entstehen würden
+    std::vector<int64_t> keys;
+    for (const auto& [k, ch] : m_chunks) {
+        keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
+    for (int64_t k : keys) {
+        const Chunk& ch = *m_chunks.at(k);
+        const int cx = static_cast<int>(k >> 32);
+        const int cz = static_cast<int>(static_cast<uint32_t>(k));
+        for (int j = 0; j < kChunkCells; ++j) {
+            for (int i = 0; i < kChunkCells; ++i) {
+                const size_t idx = static_cast<size_t>(j * kChunkCells + i);
+                const glm::ivec2 c(cx * kChunkCells + i, cz * kChunkCells + j);
+                const int generated = generatedLevel(cellCenter(c), ch.riverEdge[idx]);
+                if (ch.levels[idx] != generated) {
+                    s.cells.push_back({c, ch.levels[idx]});
+                }
+            }
+        }
+    }
+    return s;
+}
+
+void Terrain::loadState(const SavedState& state) {
+    // Alles, was schon gezeichnet ist, muss neu gebaut werden
+    for (const auto& [k, ch] : m_chunks) {
+        m_meshDirty.insert(k);
+    }
+    m_chunks.clear();
+    m_rivers.clear();
+    m_anchors.clear();
+    m_dirty = glm::ivec4(0, 0, -1, -1);
+    m_seed = state.seed;
+    for (const SavedRiver& sr : state.rivers) {
+        if (sr.path.size() < 2) {
+            continue;
+        }
+        River r;
+        r.path = sr.path;
+        r.halfWidth = sr.halfWidth;
+        r.lo = glm::vec2(1e9f);
+        r.hi = glm::vec2(-1e9f);
+        for (glm::vec2 p : r.path) {
+            r.lo = glm::min(r.lo, p);
+            r.hi = glm::max(r.hi, p);
+        }
+        m_rivers.push_back(std::move(r));
+    }
+    m_fills = state.fills;
+    for (const SavedCell& c : state.cells) {
+        setLevel(c.cell, c.level); // erzeugt den Chunk (mit allen Flüssen) und überschreibt die Zelle
+    }
+    commit();
+}
+
+} // namespace tt

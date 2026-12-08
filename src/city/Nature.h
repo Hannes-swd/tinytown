@@ -46,6 +46,10 @@ public:
     }
 
     const std::vector<NatureItem>& items() const { return m_items; }
+    void setItems(std::vector<NatureItem> items) {
+        m_items = std::move(items);
+        ++m_version;
+    }
     uint32_t version() const { return m_version; }
 
 private:

@@ -8,6 +8,7 @@
 
 #include <glm/glm.hpp>
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
@@ -16,6 +17,8 @@
 union SDL_Event;
 
 namespace tt {
+
+class Traffic;
 
 // Kreis-Werkzeug: was entsteht
 enum class CircleKind {
@@ -81,6 +84,9 @@ public:
     CivicType civic() const { return m_tool == Tool::Lot ? m_civic : CivicType::None; }
     RoadType roadType() const { return m_roadType; }
     void setRoadType(RoadType type) { m_roadType = type; }
+    // Fahrstreifen je Richtung für neue Straßen (Gasse immer 1)
+    int roadLanes() const { return std::min(m_roadLanes, maxLanes(m_roadType)); }
+    void setRoadLanes(int lanes) { m_roadLanes = std::clamp(lanes, 1, 3); }
     const std::string& naturePiece() const { return m_naturePiece; }
     void setNaturePiece(const std::string& piece) { m_naturePiece = piece; }
     // Gelände-Werkzeug: +1 heben, -1 senken; Pinselradius in Metern
@@ -190,6 +196,25 @@ public:
     // (Welt x/z), apply = dort setzen
     void debugRoof(int item, std::optional<RoofItemKind> add, glm::vec2 at, bool apply);
 
+    // --- Verkehr: Kreuzung oder Straße anklicken (Auswählen) ----------------------------
+    // Kreuzung: farbige Pfeile je Fahrweg. Pfeil anklicken = sperren/freigeben (Ampelphase: grün/rot);
+    // vom Spurende (Punkt vor der Kreuzung) zu einem Spuranfang ziehen = neuer Fahrweg.
+    void setTraffic(Traffic* traffic) { m_traffic = traffic; }
+    Traffic* traffic() const { return m_traffic; }
+    uint32_t selectedJunction() const { return m_junction; }
+    void selectJunction(uint32_t node);
+    uint32_t selectedRoad() const { return m_roadSel; }
+    void selectRoad(uint32_t edge);
+    void clearTrafficSelection();
+    // Gezeigte Ampelphase (-1 = Fahrwege bearbeiten)
+    int junctionPhase() const { return m_phase; }
+    void setJunctionPhase(int phase) { m_phase = phase; m_arrowHover = -1; }
+    // Spuren der ausgewählten Straße ändern (schneidet Grundstücke zurück); false = geht nicht
+    bool setSelectedRoadLanes(int lanes);
+    // Nur für Screenshots: Fahrweg Nummer arrow (Reihenfolge von Traffic::arrows) hervorheben,
+    // drag >= 0: Ziehen von Anfasser Nummer drag zum Anfasser Nummer dragTo zeigen
+    void debugJunction(int hoverArrow, int drag, int dragTo);
+
     // Vorschau (Linien, Markierungen) für den aktuellen Zustand.
     MeshData buildPreview() const;
     // Durchsichtige Vorschau (Kasten beim Formen), wird halbtransparent gezeichnet
@@ -264,6 +289,7 @@ private:
     std::vector<glm::vec2> m_points;
     std::vector<bool> m_sharp; // pro Punkt: scharfe Ecke statt Kurve
     RoadType m_roadType = RoadType::Street;
+    int m_roadLanes = 1;
     RoadNetwork::RoadCheck m_roadCheck; // Prüfung der geplanten Straße
     std::optional<glm::vec2> m_cursor;
     SnapResult m_snap;
@@ -428,6 +454,20 @@ private:
     mutable std::vector<LotLayout::GardenSlot> m_previewSlots;
     glm::vec2 m_rightDownPos{0.0f};
     glm::vec2 m_leftDownPos{0.0f};
+
+    // Verkehr
+    Traffic* m_traffic = nullptr;
+    uint32_t m_junction = 0;   // ausgewählte Kreuzung (Knoten), 0 = keine
+    uint32_t m_roadSel = 0;    // ausgewählte Straße, 0 = keine
+    int m_phase = -1;          // gezeigte Ampelphase, -1 = Fahrwege
+    int m_arrowHover = -1;     // Fahrweg unter der Maus (Index in Traffic::arrows)
+    int m_handleHover = -1;    // Anfasser unter der Maus (Index in Traffic::handles)
+    int m_laneDrag = -1;       // Ziehen ab diesem Anfasser (ankommende Spur)
+    glm::vec2 m_laneDragPixel{0.0f};
+    bool m_junctionDebug = false;
+    void updateJunctionHover();
+    bool onJunctionLeftDown(); // false = Klick nicht verbraucht
+    void finishLaneDrag();
 };
 
 } // namespace tt

@@ -27,6 +27,7 @@ const int MAT_NEEDLE = 21;   // Nadeln/Blätter
 const int MAT_TURF = 22;     // geräumter Kunstrasen mit Mähstreifen (kaum Schnee)
 const int MAT_CLEARGLASS = 23; // klares Glas: wird im Raster ausgespart, damit man hineinsieht
 const int MAT_WATER = 24;      // Fluss mit Eisrand
+const int MAT_CARPAINT = 25;   // Autolack: glatt, stark glänzend, kein Schnee (Dach ist eigene Rolle mit Schnee)
 
 // ---------------------------------------------------------------------------
 // Rauschen und Zellen in 2D
@@ -271,6 +272,10 @@ MatOut evalMaterial(int m, vec2 uv, vec3 wp, vec3 base) {
         o.albedo = base * (0.97 + 0.06 * n2(uv * 20.0));
         o.spec = 0.22;
         o.gloss = 40.0;
+    } else if (m == MAT_CARPAINT) {
+        o.albedo = base;
+        o.spec = 0.45;
+        o.gloss = 90.0;
     } else if (m == MAT_METAL) {
         o.albedo = base * (0.92 + 0.12 * n2(uv * 15.0));
         o.spec = 0.4;

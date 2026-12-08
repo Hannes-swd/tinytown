@@ -531,6 +531,12 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
         p.circle(-0.45f, 0.52f, 0.24f);
         p.circle(0.45f, 0.52f, 0.24f);
         break;
+    case Icon::Save:
+        // Diskette: Gehäuse mit abgeschrägter Ecke, Schieber oben, Etikett unten
+        p.poly({{-0.75f, -0.75f}, {0.5f, -0.75f}, {0.75f, -0.5f}, {0.75f, 0.75f}, {-0.75f, 0.75f}}, true);
+        p.poly({{-0.4f, -0.75f}, {-0.4f, -0.32f}, {0.32f, -0.32f}, {0.32f, -0.75f}}, false);
+        p.rect(-0.45f, 0.12f, 0.45f, 0.75f, 0.04f);
+        break;
     case Icon::Reset:
         p.arc(0.0f, 0.0f, 0.6f, 30.0f, 300.0f);
         p.poly({{0.2f, -0.8f}, {0.3f, -0.52f}, {0.0f, -0.47f}}, false);

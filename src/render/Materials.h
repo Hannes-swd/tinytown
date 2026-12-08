@@ -33,6 +33,7 @@ enum class Material : uint8_t {
     Turf = 22,     // geräumter Kunstrasen (Sportplatz) mit Mähstreifen, kaum Schnee
     ClearGlass = 23, // klares Glas (Wintergarten, Gewächshaus): man sieht hindurch (Raster-Transparenz)
     Water = 24,    // Fluss: dunkles, fließendes Wasser mit Eisrand und treibenden Schollen (Farbe r = Abstand zum Ufer, gb = Fließrichtung)
+    CarPaint = 25, // Autolack: glatt, stark glänzend, ohne Schnee
 };
 
 inline float materialValue(Material m) { return static_cast<float>(m); }

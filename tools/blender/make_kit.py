@@ -923,6 +923,10 @@ make_ivy("ivy_patch", 6)
 # Garten-Anbauten (eigene Datei, nutzt den Baukasten oben)
 import os
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "garden_kit.py"), encoding="utf-8").read())
+# Fahrzeuge (eigene Datei)
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vehicle_kit.py"), encoding="utf-8").read())
+# Ampeln und Verkehrsschilder (eigene Datei)
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "traffic_kit.py"), encoding="utf-8").read())
 
 bpy.ops.export_scene.gltf(
     filepath=OUT,

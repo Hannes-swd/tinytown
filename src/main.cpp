@@ -22,9 +22,11 @@
 #include "geometry/Skeleton.h"
 #include "game/BuildTools.h"
 #include "game/Construction.h"
+#include "game/SaveGame.h"
 #include "game/CameraController.h"
 #include "game/DayNight.h"
 #include "game/Picking.h"
+#include "game/Traffic.h"
 #include "render/RenderTypes.h"
 #include "render/Renderer.h"
 #include "render/Materials.h"
@@ -131,6 +133,20 @@ std::vector<glm::vec4> g_testCircles; // --circle art x z radius: 0 Kreisverkehr
 std::vector<glm::vec4> g_testRoadDrags; // --roaddrag fx fz tx tz: Straße anfassen und ziehen (Test)
 struct TestCivic { int type = 1, level = 1, style = -1, addons = 0; std::vector<glm::vec2> pts; };
 std::vector<TestCivic> g_testCivics; // --civic typ stufe stil anbauten x z ...: öffentliches Gebäude (Test)
+int g_testTraffic = -1; // --traffic N: N Fahrzeuge (statt automatisch), sofort verteilt (Test)
+bool g_vehicleShow = false; // --vehicleshow: alle Fahrzeugmodelle nebeneinander am Ursprung (Test)
+std::vector<glm::vec3> g_testLanes; // --lanes x z n: Straße bei (x,z) bekommt n Fahrstreifen je Richtung (Test)
+struct TestJunction { glm::vec2 at{0.0f}; int rule = 0; int stop = 0; };
+std::vector<TestJunction> g_testJunctions; // --junction x z regel stop: 0 rechts vor links, 1 Vorfahrtstraße, 2 Ampel, 3 Stop überall (Test)
+struct TestForbid { glm::vec2 node{0.0f}; glm::vec2 approach{0.0f}; char turn = 'L'; };
+std::vector<TestForbid> g_testForbids; // --jforbid kx kz zx zz L/R/S: an der Kreuzung (kx,kz) von der Zufahrt nahe (zx,zz) Abbiegen sperren (Test)
+glm::vec3 g_jSelect{0.0f}; bool g_hasJSelect = false; // --jselect x z phase: Kreuzung auswählen (Editor, Screenshots), phase -1 = Fahrwege
+glm::vec2 g_roadSel{0.0f}; bool g_hasRoadSel = false; // --roadsel x z: Straße auswählen (Screenshots)
+glm::ivec3 g_jDebug{-1}; bool g_hasJDebug = false; // --jdebug pfeil von nach: Pfeil hervorheben / Ziehen zeigen (Screenshots)
+std::string g_saveAs;   // --saveas Name: nach 60 Bildern so speichern (Test)
+std::string g_loadSave; // --loadsave Name: beim Start diesen Spielstand laden (Test)
+bool g_openSaves = false; // --saves: Spielstände-Fenster offen (Screenshots)
+int g_saveTestFrame = 0;
 int g_gardenKind = -1;      // --gardenkind K STUFE: Anbau K überall bauen, wo er hinpasst (Test), Kamera auf den größten
 int g_gardenLevel = 3;
 
@@ -194,6 +210,9 @@ const glm::vec3 kLampColor(1.0f, 0.70f, 0.32f); // warmes Natriumdampf-Gelb
 constexpr float kChimneySmokeHeight = 2.22f;
 constexpr uint32_t kSnowflakes = 9000;   // fallende Flocken (Anteil sichtbar je nach Schneefall-Regler)
 constexpr int kSmokePuffs = 8;           // Rauchwolken pro Schornstein
+// Fahrzeuge aus dem Kit (tools/blender/vehicle_kit.py) und Höhe ihrer Scheinwerfer über der Straße
+const char* const kVehiclePieces[] = {"car_small", "car_sedan", "car_wagon", "van_delivery", "bus_city"};
+constexpr float kVehicleLightHeight[] = {0.62f, 0.64f, 0.64f, 0.72f, 0.85f};
 
 // Nächster Punkt auf einem Straßenrand (wie beim Einrasten mit der Maus)
 glm::vec2 onRoadEdge(const tt::RoadNetwork& roads, glm::vec2 p) {
@@ -550,6 +569,13 @@ int run(bool testScene, bool noInput, bool styleTest) {
         // Gelände: endlose Welt, unter Straßen und Grundstücken eben
         for (const auto& [type, pts] : g_testRoads) { // Test: wie mit dem Straßen-Werkzeug gezeichnet
             roads.addRoad(pts, static_cast<tt::RoadType>(std::clamp(type, 0, 2)));
+        }
+        for (const glm::vec3& l : g_testLanes) { // Test: Fahrstreifen wie im Straßenfenster eingestellt
+            if (const uint32_t e = roads.edgeAt(glm::vec2(l.x, l.y))) {
+                roads.setLanes(e, static_cast<int>(l.z));
+            } else {
+                std::fprintf(stderr, "[TinyTown] --lanes: keine Straße bei (%.1f, %.1f)\n", l.x, l.y);
+            }
         }
         for (const glm::vec4& r : g_terrainRaise) { // Test: wie mit dem Werkzeug geklickt
             for (int k = 0; k < static_cast<int>(std::abs(r.w)); ++k) {
@@ -1115,6 +1141,138 @@ int run(bool testScene, bool noInput, bool styleTest) {
         };
         syncKitMeshes();
         uploadPieces();
+
+        // Straßenverkehr: je Fahrzeugmodell eine eigene Instanzliste (jedes Bild neu), Lichter als Leuchtsterne
+        tt::Traffic traffic;
+        traffic.rebuild(roads);
+        traffic.updatePlaces(lots, roads);
+        std::vector<tt::InstanceHandle> vehicleInstances;
+        std::vector<std::vector<tt::InstanceData>> vehicleData(std::size(kVehiclePieces));
+        for (const char* name : kVehiclePieces) {
+            vehicleInstances.push_back(renderer.createInstances({}));
+            const int index = kit.pieceIndex(name);
+            if (index >= 0 && static_cast<size_t>(index) < pieceMeshes.size()) {
+                tt::SceneObject obj;
+                obj.mesh = pieceMeshes[static_cast<size_t>(index)];
+                obj.instances = vehicleInstances.back();
+                scene.push_back(obj);
+            } else {
+                std::fprintf(stderr, "[TinyTown] Fahrzeugmodell fehlt im Kit: %s\n", name);
+            }
+        }
+        const tt::InstanceHandle vehicleGlowInstances = renderer.createInstances({});
+        std::vector<tt::InstanceData> vehicleGlow;
+        // Test: Kreuzungen einstellen wie im Kreuzungsfenster
+        for (const TestJunction& j : g_testJunctions) {
+            if (const uint32_t node = traffic.junctionAt(j.at, 3.0f)) {
+                tt::JunctionSettings& s = traffic.editJunction(node);
+                s.rule = static_cast<tt::JunctionRule>(std::clamp(j.rule, 0, 3));
+                s.stopSigns = j.stop != 0;
+                traffic.applyJunction(node);
+            } else {
+                std::fprintf(stderr, "[TinyTown] --junction: keine Kreuzung bei (%.1f, %.1f)\n", j.at.x, j.at.y);
+            }
+        }
+        for (const TestForbid& f : g_testForbids) {
+            const uint32_t node = traffic.junctionAt(f.node, 3.0f);
+            if (!node) {
+                std::fprintf(stderr, "[TinyTown] --jforbid: keine Kreuzung bei (%.1f, %.1f)\n", f.node.x, f.node.y);
+                continue;
+            }
+            const auto list = traffic.arrows(node, -1);
+            int approach = -1;
+            float best = 1e30f;
+            for (const tt::JunctionArrow& a : list) {
+                const float d = glm::distance(a.path.front(), f.approach);
+                if (d < best) {
+                    best = d;
+                    approach = a.approach;
+                }
+            }
+            const tt::TurnKind turn = f.turn == 'L' ? tt::TurnKind::Left : f.turn == 'R' ? tt::TurnKind::Right : tt::TurnKind::Straight;
+            for (const tt::JunctionArrow& a : list) {
+                if (a.approach == approach && a.turn == turn && a.enabled) {
+                    traffic.toggleMovement(node, a.movement);
+                }
+            }
+        }
+        if (g_openSaves) {
+            ui.openSaves();
+        }
+        // Kreuzungs-Editor: Kreuzung oder Straße anklicken (Auswählen)
+        tools.setTraffic(&traffic);
+        if (g_hasJSelect) {
+            if (const uint32_t node = traffic.junctionAt(glm::vec2(g_jSelect.x, g_jSelect.y), 3.0f)) {
+                tools.selectJunction(node);
+                tools.setJunctionPhase(static_cast<int>(g_jSelect.z));
+                if (g_hasJDebug) {
+                    tools.debugJunction(g_jDebug.x, g_jDebug.y, g_jDebug.z);
+                }
+            }
+        }
+        if (g_hasRoadSel) {
+            if (const uint32_t e = roads.edgeAt(g_roadSel)) {
+                tools.selectRoad(e);
+            }
+        }
+        // Ampeln und Schilder: je Art eine Instanzliste (neu, wenn sich das Spurnetz ändert)
+        const char* const kPropPieces[] = {"tl_pole",     "tl_arm",        "tl_head",       "sign_yield",      "sign_stop",
+                                           "sign_priority", "sign_no_left", "sign_no_right", "sign_no_straight"};
+        static_assert(std::size(kPropPieces) == static_cast<size_t>(tt::PropKind::Count));
+        std::vector<tt::InstanceHandle> propInstances;
+        for (const char* name : kPropPieces) {
+            propInstances.push_back(renderer.createInstances({}));
+            const int index = kit.pieceIndex(name);
+            if (index >= 0 && static_cast<size_t>(index) < pieceMeshes.size()) {
+                tt::SceneObject obj;
+                obj.mesh = pieceMeshes[static_cast<size_t>(index)];
+                obj.instances = propInstances.back();
+                scene.push_back(obj);
+            } else {
+                std::fprintf(stderr, "[TinyTown] Verkehrs-Bauteil fehlt im Kit: %s\n", name);
+            }
+        }
+        int signPalette = 0;
+        for (size_t i = 0; i < tt::builtinPalettes().size(); ++i) {
+            if (tt::builtinPalettes()[i].name == "Verkehrszeichen") {
+                signPalette = static_cast<int>(i);
+            }
+        }
+        const tt::MeshHandle markingMesh = renderer.createMesh({});
+        {
+            tt::SceneObject marks;
+            marks.mesh = markingMesh;
+            marks.color = glm::vec3(1.0f);
+            scene.push_back(marks);
+        }
+        uint32_t propsShown = ~0u;
+        auto syncTrafficProps = [&] {
+            if (traffic.propsVersion() == propsShown) {
+                return;
+            }
+            propsShown = traffic.propsVersion();
+            std::vector<std::vector<tt::InstanceData>> data(propInstances.size());
+            for (const tt::TrafficProp& p : traffic.props()) {
+                data[static_cast<size_t>(p.kind)].push_back({p.transform, glm::vec4(static_cast<float>(signPalette), 0, 0, 0)});
+            }
+            for (size_t k = 0; k < propInstances.size(); ++k) {
+                renderer.updateInstances(propInstances[k], data[k]);
+            }
+            renderer.updateMesh(markingMesh, traffic.markings());
+        };
+        syncTrafficProps();
+        if (g_testTraffic >= 0) {
+            traffic.setFixedCount(g_testTraffic);
+            traffic.prefill(450); // 45 s vorab fahren: Fahrzeuge sind schon unterwegs
+            std::fprintf(stderr, "[TinyTown] Verkehr nach Vorlauf: %s\n", traffic.stats().c_str());
+        }
+        {
+            tt::SceneObject vehicleGlowObj;
+            vehicleGlowObj.mesh = glowMesh;
+            vehicleGlowObj.instances = vehicleGlowInstances;
+            vehicleGlowObj.glow = true;
+            scene.push_back(vehicleGlowObj);
+        }
         {
             tt::SceneObject glowObj;
             glowObj.mesh = glowMesh;
@@ -1179,7 +1337,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 tools.handleEvent(event);
                 switch (event.type) {
                 case SDL_EVENT_KEY_DOWN:
-                    if (event.key.key == SDLK_T && !event.key.repeat) {
+                    if (event.key.key == SDLK_S && (event.key.mod & SDL_KMOD_CTRL) != 0 && !event.key.repeat) {
+                        ui.quickSave(); // Strg+S
+                    } else if (event.key.key == SDLK_T && !event.key.repeat) {
                         dream = !dream;
                     } else if (event.key.key == SDLK_F5 && !event.key.repeat) {
                         // Kit neu laden (nach Änderungen in Blender)
@@ -1260,12 +1420,15 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 refreshBridges();
                 uploadPieces(); // Straßenlaternen
                 terrain.setCorridors(roads.corridors());
+                traffic.rebuild(roads); // neues Spurnetz (Fahrzeuge auf unveränderten Straßen bleiben)
+                traffic.updatePlaces(lots, roads);
             }
             if (lots.version() != lotVersion) {
                 lotVersion = lots.version();
                 syncCovers();
                 renderer.updateMesh(lotMesh, lots.mesh());
                 uploadPieces();
+                traffic.updatePlaces(lots, roads);
             } else if (nature.version() != natureVersion) {
                 uploadPieces();
             }
@@ -1285,6 +1448,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 renderer.updateMesh(roadMesh, roads.mesh());
                 refreshBridges();
                 uploadPieces();
+                traffic.refreshHeights(roads); // Fahrzeuge folgen Rampen und Brücken
             }
             {
                 const glm::vec3 t = cameraController.camera().target;
@@ -1294,9 +1458,82 @@ int run(bool testScene, bool noInput, bool styleTest) {
             renderer.updateMesh(ghostMesh, tools.buildGhost());
 
             // Menü aufbauen (kann Werkzeug und Stil ändern)
+            ui.setViewForward(params.camera.target.x - params.camera.eye.x, params.camera.target.z - params.camera.eye.z);
             ui.beginFrame();
             ui.buildMenu(tools, lots, dream, timeOfDay, autoGrow, snowfall);
             ui.buildGardenMarkers(tools, lots, params.camera, windowSize.x, windowSize.y);
+
+            // Spielstände: Anfrage aus dem Fenster ausführen
+            tt::Ui::SaveRequest saveReq = ui.takeSaveRequest();
+            ++g_saveTestFrame; // Test: --saveas / --loadsave nach ein paar Bildern wie aus dem Fenster
+            if (g_saveTestFrame == 3 && !g_loadSave.empty()) {
+                saveReq = {tt::Ui::SaveRequest::Kind::Load, g_loadSave};
+            } else if (g_saveTestFrame == 60 && !g_saveAs.empty()) {
+                saveReq = {tt::Ui::SaveRequest::Kind::Save, g_saveAs};
+            }
+            if (const tt::Ui::SaveRequest req = saveReq; req.kind != tt::Ui::SaveRequest::Kind::None) {
+                tt::CityRefs city{roads, lots, nature, terrain, traffic};
+                std::string error;
+                const auto cityReplaced = [&]() {
+                    tools.setTool(tt::Tool::None);
+                    tools.clearSelection();
+                    tools.clearTrafficSelection();
+                    construction.clear();
+                    lots.takeFresh();
+                };
+                switch (req.kind) {
+                case tt::Ui::SaveRequest::Kind::Save: {
+                    tt::ViewState v;
+                    cameraController.view(v.target, v.yaw, v.pitch, v.distance);
+                    v.hour = timeOfDay.hour;
+                    if (tt::saveCity(tt::savePath(req.name), city, v, error)) {
+                        ui.setCurrentSave(req.name);
+                        ui.setSaveResult("Gespeichert: " + req.name, false);
+                    } else {
+                        ui.setSaveResult("Speichern fehlgeschlagen: " + error, true);
+                    }
+                    break;
+                }
+                case tt::Ui::SaveRequest::Kind::Load: {
+                    tt::ViewState v;
+                    if (tt::loadCity(tt::savePath(req.name), city, v, error)) {
+                        cameraController.setView(v.target, v.yaw, v.pitch, v.distance);
+                        if (g_hasView && !g_loadSave.empty() && g_saveTestFrame <= 3) { // Test: Ansicht aus --view
+                            cameraController.setView(glm::vec3(g_view[0], 0.0f, g_view[1]), glm::radians(g_view[2]),
+                                                     glm::radians(g_view[3]), g_view[4]);
+                        }
+                        timeOfDay.hour = v.hour;
+                        cityReplaced();
+                        ui.setCurrentSave(req.name);
+                        ui.setSaveResult("Geladen: " + req.name, false);
+                        for (const auto& [node, js] : traffic.junctions()) {
+                            std::fprintf(stderr, "[TinyTown] Geladen: Kreuzung %u Regel %s, %zu gesperrt, %zu eigene Phasen\n", node,
+                                         tt::junctionRuleName(js.rule), js.forbidden.size(), js.phases.size());
+                        }
+                    } else {
+                        ui.setSaveResult("Laden fehlgeschlagen: " + error, true);
+                    }
+                    break;
+                }
+                case tt::Ui::SaveRequest::Kind::Delete:
+                    if (tt::deleteSave(tt::savePath(req.name))) {
+                        if (ui.currentSave() == req.name) {
+                            ui.setCurrentSave("");
+                        }
+                        ui.setSaveResult("Gelöscht: " + req.name, false);
+                    } else {
+                        ui.setSaveResult("Löschen fehlgeschlagen", true);
+                    }
+                    break;
+                case tt::Ui::SaveRequest::Kind::NewCity:
+                    tt::newCity(city, g_terrainSeed);
+                    cityReplaced();
+                    ui.setCurrentSave("");
+                    ui.setSaveResult("Neue Stadt begonnen", false);
+                    break;
+                default: break;
+                }
+            }
 
             // Wachsen von selbst: pro halber Spielstunde stockt ein zufälliges Haus auf
             if (autoGrow && !g_fixedTime) {
@@ -1337,6 +1574,105 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 for (tt::PointLight l : lampLights) {
                     l.intensity *= day.lamps;
                     frameLights.push_back(l);
+                }
+            }
+            // Straßenverkehr: fahren, zeichnen, nachts Scheinwerfer/Rücklichter, Blinker
+            traffic.update(dt, timeOfDay.hour);
+            {
+                for (auto& list : vehicleData) {
+                    list.clear();
+                }
+                vehicleGlow.clear();
+                const float night = day.lamps;
+                const bool blinkOn = std::fmod(params.time, 0.8f) < 0.42f;
+                const glm::vec3 up(0.0f, 1.0f, 0.0f);
+                auto glow = [&](glm::vec3 p, float size, glm::vec3 color, float seed) {
+                    vehicleGlow.push_back({glm::scale(glm::translate(glm::mat4(1.0f), p), glm::vec3(size)),
+                                           glm::vec4(color, seed)});
+                };
+                for (const tt::VehicleView& v : traffic.views()) {
+                    const int model = v.kind == tt::VehicleKind::Bus   ? 4
+                                      : v.kind == tt::VehicleKind::Van ? 3
+                                                                       : std::clamp(v.model, 0, 2);
+                    vehicleData[static_cast<size_t>(model)].push_back(
+                        {v.transform, glm::vec4(static_cast<float>(v.palette), 0.0f, 0.0f, 0.0f)});
+                    const glm::vec3 pos(v.transform[3]);
+                    const glm::vec3 f = v.forward;
+                    const glm::vec3 r = v.right;
+                    const float halfL = v.length * 0.5f;
+                    const float lightY = kVehicleLightHeight[model];
+                    const float lightX = v.width * 0.5f - 0.28f;
+                    const float seed = std::fmod(std::abs(pos.x * 0.37f + pos.z * 0.71f), 1.0f);
+                    if (night > 0.01f) {
+                        // Scheinwerfer: Lichtkegel nach vorn auf die Straße
+                        tt::PointLight head;
+                        head.position = pos + f * (halfL + 0.2f) + up * (lightY + 0.35f);
+                        head.radius = 18.0f;
+                        head.color = glm::vec3(1.0f, 0.92f, 0.78f);
+                        head.intensity = 42.0f * night;
+                        head.direction = glm::normalize(f - up * 0.16f);
+                        head.cone = std::cos(glm::radians(30.0f));
+                        frameLights.push_back(head);
+                        // Rücklichter: schwacher roter Schein auf die Fahrbahn
+                        tt::PointLight tail;
+                        tail.position = pos - f * (halfL + 0.5f) + up * (lightY + 0.1f);
+                        tail.radius = 4.0f;
+                        tail.color = glm::vec3(1.0f, 0.06f, 0.04f);
+                        tail.intensity = (v.braking ? 6.0f : 2.5f) * night;
+                        frameLights.push_back(tail);
+                        for (float side : {-1.0f, 1.0f}) {
+                            glow(pos + f * (halfL + 0.02f) + r * (side * lightX) + up * lightY, 0.6f,
+                                 glm::vec3(1.0f, 0.94f, 0.82f), seed);
+                            glow(pos - f * (halfL + 0.02f) + r * (side * lightX) + up * (lightY + 0.08f),
+                                 v.braking ? 0.62f : 0.36f, glm::vec3(1.0f, 0.08f, 0.05f) * (v.braking ? 1.3f : 0.8f),
+                                 seed);
+                        }
+                    } else if (v.braking) {
+                        for (float side : {-1.0f, 1.0f}) {
+                            glow(pos - f * (halfL + 0.02f) + r * (side * lightX) + up * (lightY + 0.08f), 0.45f,
+                                 glm::vec3(1.0f, 0.08f, 0.05f), -(0.01f + seed));
+                        }
+                    }
+                    if (v.indicator != 0 && blinkOn) {
+                        const glm::vec3 side = r * (static_cast<float>(v.indicator) * (v.width * 0.5f - 0.05f));
+                        const glm::vec3 amber(1.0f, 0.5f, 0.06f);
+                        glow(pos + f * (halfL - 0.05f) + side + up * lightY, 0.5f, amber, -(0.01f + seed));
+                        glow(pos - f * (halfL - 0.05f) + side + up * (lightY + 0.08f), 0.5f, amber, -(0.01f + seed));
+                    }
+                }
+                if (g_vehicleShow) {
+                    // Ausstellung: je Modell zwei Farben, Front nach +Z (zur Kamera bei Blick aus Süden: nach -Z)
+                    for (size_t k = 0; k < vehicleData.size(); ++k) {
+                        for (int c = 0; c < 2; ++c) {
+                            glm::mat4 m = glm::translate(glm::mat4(1.0f), glm::vec3(-14.0f + 6.0f * static_cast<float>(k), 0.04f, c * 12.0f));
+                            m = glm::rotate(m, c == 0 ? 0.6f : 2.6f, glm::vec3(0, 1, 0));
+                            vehicleData[k].push_back({m, glm::vec4(static_cast<float>(40 + (k * 2 + static_cast<size_t>(c)) % 15), 0, 0, 0)});
+                        }
+                    }
+                }
+                for (size_t k = 0; k < vehicleInstances.size(); ++k) {
+                    renderer.updateInstances(vehicleInstances[k], vehicleData[k]);
+                }
+                // Ampeln: leuchtende Lampe als Leuchtstern (auch tagsüber), nachts mit farbigem Schein
+                syncTrafficProps();
+                for (const tt::SignalLamp& lamp : traffic.signalLamps()) {
+                    glow(lamp.position, 0.42f, lamp.color * 1.4f, -0.37f);
+                    if (night > 0.01f) {
+                        tt::PointLight l;
+                        l.position = lamp.position + glm::vec3(0.0f, -0.2f, 0.0f);
+                        l.radius = 5.0f;
+                        l.color = lamp.color;
+                        l.intensity = 3.0f * night;
+                        frameLights.push_back(l);
+                    }
+                }
+                renderer.updateInstances(vehicleGlowInstances, vehicleGlow);
+                if (g_testTraffic >= 0) {
+                    static float nextReport = 5.0f;
+                    if (params.time > nextReport) {
+                        nextReport += 5.0f;
+                        std::fprintf(stderr, "[TinyTown] Verkehr t=%.0f s: %s\n", params.time, traffic.stats().c_str());
+                    }
                 }
             }
             params.lights = frameLights;
@@ -1453,6 +1789,37 @@ int main(int argc, char* argv[]) {
             g_testCircles.emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr),
                                        std::strtof(argv[i + 3], nullptr), std::strtof(argv[i + 4], nullptr));
             i += 4;
+        } else if (std::strcmp(argv[i], "--vehicleshow") == 0) {
+            g_vehicleShow = true;
+        } else if (std::strcmp(argv[i], "--lanes") == 0 && i + 3 < argc) {
+            g_testLanes.emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr));
+            i += 3;
+        } else if (std::strcmp(argv[i], "--junction") == 0 && i + 4 < argc) {
+            g_testJunctions.push_back({glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr)), std::atoi(argv[i + 3]), std::atoi(argv[i + 4])});
+            i += 4;
+        } else if (std::strcmp(argv[i], "--jforbid") == 0 && i + 5 < argc) {
+            g_testForbids.push_back({glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr)), glm::vec2(std::strtof(argv[i + 3], nullptr), std::strtof(argv[i + 4], nullptr)), argv[i + 5][0]});
+            i += 5;
+        } else if (std::strcmp(argv[i], "--jselect") == 0 && i + 3 < argc) {
+            g_jSelect = glm::vec3(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr));
+            g_hasJSelect = true;
+            i += 3;
+        } else if (std::strcmp(argv[i], "--saveas") == 0 && i + 1 < argc) {
+            g_saveAs = argv[++i];
+        } else if (std::strcmp(argv[i], "--saves") == 0) {
+            g_openSaves = true;
+        } else if (std::strcmp(argv[i], "--loadsave") == 0 && i + 1 < argc) {
+            g_loadSave = argv[++i];
+        } else if (std::strcmp(argv[i], "--jdebug") == 0 && i + 3 < argc) {
+            g_jDebug = glm::ivec3(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]));
+            g_hasJDebug = true;
+            i += 3;
+        } else if (std::strcmp(argv[i], "--roadsel") == 0 && i + 2 < argc) {
+            g_roadSel = glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr));
+            g_hasRoadSel = true;
+            i += 2;
+        } else if (std::strcmp(argv[i], "--traffic") == 0 && i + 1 < argc) {
+            g_testTraffic = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--lotstyle") == 0 && i + 1 < argc) {
             g_testLotStyle = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--curvelot") == 0) {

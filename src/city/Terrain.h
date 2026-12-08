@@ -65,6 +65,25 @@ public:
     // Selbst gezeichneter Fluss (Mittellinie, halbe Breite)
     void addRiver(const Polyline& path, float halfWidth);
     std::vector<Polyline> riverPaths() const; // selbst gezeichnete Flüsse (Mittellinien)
+    // Spielstand: was vom erzeugten Gelände abweicht (gezeichnete Flüsse, Auffüllungen, geänderte Zellen)
+    struct SavedRiver {
+        Polyline path;
+        float halfWidth = 4.0f;
+    };
+    struct SavedCell {
+        glm::ivec2 cell{0};
+        int level = 0;
+    };
+    struct SavedState {
+        uint32_t seed = 7;
+        std::vector<SavedRiver> rivers;
+        std::vector<glm::vec3> fills; // x, z, Radius
+        std::vector<SavedCell> cells;  // Stufe weicht vom Erzeugten ab
+    };
+    SavedState saveState() const;
+    // Ersetzt das ganze Gelände (alle Chunks werden neu erzeugt und neu gezeichnet)
+    void loadState(const SavedState& state);
+    uint32_t seed() const { return m_seed; }
     // Fluss an dieser Stelle auffüllen (Kreis wird Land, Ufer rundum). false = kein Wasser dort
     bool fillRiver(glm::vec2 center, float radius);
 

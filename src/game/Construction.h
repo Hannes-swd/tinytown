@@ -24,6 +24,7 @@ public:
     // Fertige Baustellen entfernen
     void update(float now);
     bool active() const { return !m_sites.empty(); }
+    void clear() { m_sites.clear(); } // neue Stadt geladen
     // Nur für Screenshots: alle Baustellen auf diesem Alter festhalten (< 0 = laufen lassen)
     void setFreeze(float age) { m_freeze = age; }
 

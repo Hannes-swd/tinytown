@@ -24,7 +24,8 @@ void main() {
     // etwas zur Kamera hin, damit das eigene Lampenglas den Stern nicht verdeckt
     vec3 p = center + toCam * 0.45 + (scene.camRight.xyz * inPosition.x + scene.camUp.xyz * inPosition.y) * size;
     vUv = inPosition.xy;
-    vColor = iColor.rgb * scene.ambient.w; // nur nachts
-    vSeed = iColor.a;
+    // nur nachts; a < 0: auch tagsüber sichtbar (Blinker), dann ist -a der Zufallswert
+    vColor = iColor.rgb * (iColor.a < 0.0 ? max(scene.ambient.w, 0.55) : scene.ambient.w);
+    vSeed = abs(iColor.a);
     gl_Position = scene.viewProj * vec4(p, 1.0);
 }

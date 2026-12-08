@@ -41,12 +41,12 @@ constexpr uint32_t kMaxLights = 1024;
 constexpr uint32_t kGridSide = 32;
 constexpr float kGridCell = 10.0f;
 constexpr float kGridOrigin = -160.0f;
-constexpr uint32_t kCellSlots = 24; // [0] = Anzahl, dann bis zu 23 Licht-Indizes
+constexpr uint32_t kCellSlots = 40; // [0] = Anzahl, dann bis zu 39 Licht-Indizes
 struct LightHeader {
     glm::vec4 grid;  // xy = Ursprung, z = Zellgröße, w = Zellen pro Seite
     glm::uvec4 info; // x = Anzahl Lichter
 };
-constexpr VkDeviceSize kLightBufferBytes = sizeof(LightHeader) + kMaxLights * 2 * sizeof(glm::vec4) +
+constexpr VkDeviceSize kLightBufferBytes = sizeof(LightHeader) + kMaxLights * 3 * sizeof(glm::vec4) +
                                            kGridSide * kGridSide * kCellSlots * sizeof(uint32_t);
 
 struct ObjectPush {
@@ -704,15 +704,16 @@ void Renderer::updateSceneUniforms(FrameData& frame, const FrameParams& params) 
     auto* bytes = static_cast<uint8_t*>(frame.lights.mapped);
     auto* header = reinterpret_cast<LightHeader*>(bytes);
     auto* lights = reinterpret_cast<glm::vec4*>(bytes + sizeof(LightHeader));
-    auto* cells = reinterpret_cast<uint32_t*>(bytes + sizeof(LightHeader) + kMaxLights * 2 * sizeof(glm::vec4));
+    auto* cells = reinterpret_cast<uint32_t*>(bytes + sizeof(LightHeader) + kMaxLights * 3 * sizeof(glm::vec4));
     std::memset(cells, 0, kGridSide * kGridSide * kCellSlots * sizeof(uint32_t));
     const uint32_t count = std::min(static_cast<uint32_t>(params.lights.size()), kMaxLights);
     header->grid = glm::vec4(kGridOrigin, kGridOrigin, kGridCell, static_cast<float>(kGridSide));
     header->info = glm::uvec4(count, kCellSlots, 0, 0);
     for (uint32_t i = 0; i < count; ++i) {
         const PointLight& l = params.lights[i];
-        lights[i * 2] = glm::vec4(l.position, l.radius);
-        lights[i * 2 + 1] = glm::vec4(l.color, l.intensity);
+        lights[i * 3] = glm::vec4(l.position, l.radius);
+        lights[i * 3 + 1] = glm::vec4(l.color, l.intensity);
+        lights[i * 3 + 2] = glm::vec4(l.direction, l.cone);
         const int x0 = static_cast<int>(std::floor((l.position.x - l.radius - kGridOrigin) / kGridCell));
         const int x1 = static_cast<int>(std::floor((l.position.x + l.radius - kGridOrigin) / kGridCell));
         const int z0 = static_cast<int>(std::floor((l.position.z - l.radius - kGridOrigin) / kGridCell));
