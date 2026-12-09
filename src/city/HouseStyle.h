@@ -24,11 +24,11 @@ enum class Role : uint8_t {
     Count
 };
 constexpr int kRoleCount = static_cast<int>(Role::Count);
-// Farbtabelle auf der Grafikkarte: 64 Paletten mit je 32 Plätzen (muss zu scene.vert passen)
+// Farbtabelle auf der Grafikkarte: 128 Paletten mit je 32 Plätzen (muss zu scene.vert passen)
 constexpr int kRoleStride = 32;
 // Rollen mit Laub-/Nadel-Oberfläche (weiches, durchscheinendes Licht im Shader)
 bool isFoliageRole(Role role);
-constexpr int kMaxPalettes = 64;
+constexpr int kMaxPalettes = 128;
 static_assert(kRoleCount <= kRoleStride, "zu viele Rollen für die Farbtabelle");
 
 const char* roleName(Role role);

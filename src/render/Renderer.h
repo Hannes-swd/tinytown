@@ -43,7 +43,7 @@ public:
 
     // Farbtabelle für Bauteile: Farbe = Tabelle[Palette * Rollenzahl + Rolle].
     // Muss zu shaders/scene.vert passen (32 Paletten x 32 Rollen-Plätze).
-    static constexpr uint32_t kPaletteTableEntries = 64 * 32; // 64 Paletten x 32 Rollen (passt zu scene.vert)
+    static constexpr uint32_t kPaletteTableEntries = 128 * 32; // 128 Paletten x 32 Rollen (passt zu scene.vert)
     void setPaletteTable(std::span<const glm::vec4> colors);
 
     // Instanzen: viele Kopien eines Meshes in einem Zeichenaufruf (Bäume, Laternen, Leute ...)

@@ -211,8 +211,7 @@ constexpr float kChimneySmokeHeight = 2.22f;
 constexpr uint32_t kSnowflakes = 9000;   // fallende Flocken (Anteil sichtbar je nach Schneefall-Regler)
 constexpr int kSmokePuffs = 8;           // Rauchwolken pro Schornstein
 // Fahrzeuge aus dem Kit (tools/blender/vehicle_kit.py) und Höhe ihrer Scheinwerfer über der Straße
-const char* const kVehiclePieces[] = {"car_small", "car_sedan", "car_wagon", "van_delivery", "bus_city"};
-constexpr float kVehicleLightHeight[] = {0.62f, 0.64f, 0.64f, 0.72f, 0.85f};
+// (Liste, Maße und Häufigkeit: src/game/VehicleCatalog.cpp)
 
 // Nächster Punkt auf einem Straßenrand (wie beim Einrasten mit der Maus)
 glm::vec2 onRoadEdge(const tt::RoadNetwork& roads, glm::vec2 p) {
@@ -1147,8 +1146,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
         traffic.rebuild(roads);
         traffic.updatePlaces(lots, roads);
         std::vector<tt::InstanceHandle> vehicleInstances;
-        std::vector<std::vector<tt::InstanceData>> vehicleData(std::size(kVehiclePieces));
-        for (const char* name : kVehiclePieces) {
+        std::vector<std::vector<tt::InstanceData>> vehicleData(tt::vehicleModels().size());
+        for (const tt::VehicleModel& vm : tt::vehicleModels()) {
+            const char* name = vm.piece;
             vehicleInstances.push_back(renderer.createInstances({}));
             const int index = kit.pieceIndex(name);
             if (index >= 0 && static_cast<size_t>(index) < pieceMeshes.size()) {
@@ -1577,6 +1577,15 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
             // Straßenverkehr: fahren, zeichnen, nachts Scheinwerfer/Rücklichter, Blinker
+            // Kamera für den Verkehr: Fahrzeuge tauchen nur außer Sicht auf bzw. verschwinden nur ungesehen
+            if (!g_vehicleShow) {
+                int vw = 0;
+                int vh = 0;
+                SDL_GetWindowSize(window, &vw, &vh);
+                const float aspect = vh > 0 ? static_cast<float>(vw) / static_cast<float>(vh) : 16.0f / 9.0f;
+                traffic.setViewer(tt::cameraProjection(params.camera, aspect) * tt::cameraView(params.camera),
+                                  params.camera.eye);
+            }
             traffic.update(dt, timeOfDay.hour);
             {
                 for (auto& list : vehicleData) {
@@ -1591,16 +1600,17 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                            glm::vec4(color, seed)});
                 };
                 for (const tt::VehicleView& v : traffic.views()) {
-                    const int model = v.kind == tt::VehicleKind::Bus   ? 4
-                                      : v.kind == tt::VehicleKind::Van ? 3
-                                                                       : std::clamp(v.model, 0, 2);
+                    const int model = std::clamp(v.model, 0, static_cast<int>(vehicleData.size()) - 1);
                     vehicleData[static_cast<size_t>(model)].push_back(
                         {v.transform, glm::vec4(static_cast<float>(v.palette), 0.0f, 0.0f, 0.0f)});
+                    if (v.parked) {
+                        continue; // abgestellt: Licht aus
+                    }
                     const glm::vec3 pos(v.transform[3]);
                     const glm::vec3 f = v.forward;
                     const glm::vec3 r = v.right;
                     const float halfL = v.length * 0.5f;
-                    const float lightY = kVehicleLightHeight[model];
+                    const float lightY = tt::vehicleModels()[static_cast<size_t>(model)].lightHeight;
                     const float lightX = v.width * 0.5f - 0.28f;
                     const float seed = std::fmod(std::abs(pos.x * 0.37f + pos.z * 0.71f), 1.0f);
                     if (night > 0.01f) {
@@ -1641,13 +1651,15 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     }
                 }
                 if (g_vehicleShow) {
-                    // Ausstellung: je Modell zwei Farben, Front nach +Z (zur Kamera bei Blick aus Süden: nach -Z)
+                    // Ausstellung: alle Modelle im Raster (5 Spalten), Front schräg zur Kamera, Farbe nach Katalog
                     for (size_t k = 0; k < vehicleData.size(); ++k) {
-                        for (int c = 0; c < 2; ++c) {
-                            glm::mat4 m = glm::translate(glm::mat4(1.0f), glm::vec3(-14.0f + 6.0f * static_cast<float>(k), 0.04f, c * 12.0f));
-                            m = glm::rotate(m, c == 0 ? 0.6f : 2.6f, glm::vec3(0, 1, 0));
-                            vehicleData[k].push_back({m, glm::vec4(static_cast<float>(40 + (k * 2 + static_cast<size_t>(c)) % 15), 0, 0, 0)});
-                        }
+                        const float col = static_cast<float>(k % 5);
+                        const float row = static_cast<float>(k / 5);
+                        glm::mat4 m = glm::translate(glm::mat4(1.0f), glm::vec3((col - 2.0f) * 7.0f, 0.04f, (row - 1.5f) * 11.0f));
+                        m = glm::rotate(m, 0.6f, glm::vec3(0, 1, 0));
+                        const float pick = std::fmod(static_cast<float>(k) * 0.618f + 0.13f, 1.0f);
+                        const int pal = tt::pickVehiclePalette(tt::vehicleModels()[k], pick);
+                        vehicleData[k].push_back({m, glm::vec4(static_cast<float>(pal), 0, 0, 0)});
                     }
                 }
                 for (size_t k = 0; k < vehicleInstances.size(); ++k) {

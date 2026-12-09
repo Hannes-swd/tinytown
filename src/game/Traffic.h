@@ -1,5 +1,6 @@
 #pragma once
 
+#include "game/VehicleCatalog.h"
 #include "geometry/Mesh.h"
 #include "geometry/Polyline.h"
 
@@ -29,8 +30,6 @@ class LotCollection;
 // Kreuzende Verbinder sind "Konflikte": dort darf immer nur ein Fahrzeug gleichzeitig sein.
 // Wer zuerst darf, entscheidet die Regel der Kreuzung (JunctionRule).
 // ===========================================================================
-
-enum class VehicleKind : uint8_t { Car, Van, Bus };
 
 enum class TurnKind : uint8_t { Straight, Right, Left, UTurn };
 
@@ -71,8 +70,9 @@ struct JunctionSettings {
 // Ein Fahrzeug, wie es gezeichnet wird
 struct VehicleView {
     VehicleKind kind = VehicleKind::Car;
-    int model = 0;   // Variante innerhalb der Art (z. B. Kleinwagen, Limousine, Kombi)
+    int model = 0;   // Modell (Index in vehicleModels())
     int palette = 0; // Farbvariante (Index in builtinPalettes)
+    bool parked = false; // steht am Bordstein (Motor aus, keine Lichter)
     glm::mat4 transform{1.0f}; // Ursprung Mitte unten, vorne = +Z, oben = +Y
     glm::vec3 forward{0.0f, 0.0f, 1.0f};
     glm::vec3 right{1.0f, 0.0f, 0.0f}; // rechts aus Sicht des Fahrers
@@ -145,6 +145,10 @@ public:
     void setFixedCount(int count) { m_fixedCount = count; }
     // Test: Fahrzeuge sofort verteilen (ohne langsames Einsetzen)
     void prefill(int steps);
+    // Kamera (jedes Bild): Fahrzeuge erscheinen und verschwinden nur, wo man gerade nicht hinschaut.
+    // Ohne Kamera (Tests vor dem ersten Bild) gilt alles als unsichtbar.
+    void setViewer(const glm::mat4& viewProj, glm::vec3 eye);
+    bool isVisible(glm::vec3 p, float radius) const;
 
     std::vector<VehicleView> views() const;
     // Kurzer Zustandsbericht (Test): Anzahl, wartend, feststeckend
@@ -164,6 +168,7 @@ public:
     const std::map<uint32_t, JunctionSettings>& junctions() const { return m_junctions; }
     void resetCity(std::map<uint32_t, JunctionSettings> junctions) {
         m_vehicles.clear();
+        m_parked.clear();
         m_signals.clear();
         for (auto& e : m_entries) {
             e.clear();
@@ -262,6 +267,9 @@ private:
         float wait = 0.0f;   // wie lange schon an der Haltelinie
         float parked = 0.0f; // Zeit seit Ankunft
         float stuck = 0.0f;  // Zeit im Stillstand
+        float unseen = 0.0f; // wie lange schon außerhalb des Blickfelds
+        bool heavy = false;  // groß (Bus, Lkw): meidet Gassen
+        bool vanish = false; // soll verschwinden, sobald es länger niemand sieht (feststeckend, kein Weg mehr)
         int blockedBy = 0;   // warum zuletzt nicht in die Kreuzung: 1 besetzt, 2 kein Platz, 3 Vorfahrt, 4 Rücksicht, 5 Rot, 6 Stop
         std::vector<int> granted; // Verbinder, die befahren werden dürfen
         // Spurwechsel
@@ -275,6 +283,21 @@ private:
         float lineStop = 0.0f;  // wie lange schon an der Haltelinie gestanden
         float arrival = -1.0f;  // wann an der Haltelinie angekommen (Stop an allen Zufahrten)
         bool done = false;
+    };
+    // Am Bordstein abgestelltes Fahrzeug (nimmt nicht am Verkehr teil, andere fahren außen herum)
+    struct Parked {
+        uint32_t id = 0;
+        VehicleKind kind = VehicleKind::Car;
+        int model = 0;
+        int palette = 0;
+        float length = 4.2f;
+        float width = 1.8f;
+        bool heavy = false;
+        int lane = -1;
+        float s = 0.0f;       // Front auf der Spur
+        float age = 0.0f;     // wie lange es schon steht
+        float departAt = 60.0f; // ab dann darf es wieder losfahren
+        float unseen = 0.0f;  // wie lange schon außerhalb des Blickfelds
     };
     struct Place {
         glm::vec2 pos{0.0f};
@@ -312,7 +335,16 @@ private:
     bool findRoute(int fromLane, float fromS, int toLane, float toS, bool bus, std::vector<int>& route) const;
     bool replan(Vehicle& v);
     bool access(glm::vec2 p, int& lane, float& s) const;
-    void trySpawn();
+    bool trySpawn();                        // neues Fahrzeug außer Sicht am Bordstein
+    bool tryDepart();                       // ein lange stehendes Fahrzeug fährt wieder los
+    void setupVehicle(Vehicle& v, int model); // Maße, Fahrverhalten, Farbe nach Katalog
+    int pickModel(bool shopDest, bool alleyOk);
+    // freier Platz am Bordstein nahe s (Fahrzeuglänge len), -1 = keiner
+    float freeCurbSpot(int lane, float s, float len, uint32_t ignoreId) const;
+    float curbOffset(int lane, float width) const; // seitlicher Abstand zur Spurmitte beim Parken
+    float avoidParked(int lane, float s, float width, uint32_t selfId) const; // Ausweichen um Parker (negativ = links)
+    void park(const Vehicle& v);
+    void updateVisibility(float dt);
     void step(float dt);
     void updateSignals(float dt);
     int targetCount(float hour) const;
@@ -335,7 +367,12 @@ private:
     std::map<uint32_t, std::vector<int>> m_nodeConnectors;
     std::vector<std::vector<Entry>> m_entries; // je Stück: Fahrzeuge darauf (auch Hecks)
     std::vector<Vehicle> m_vehicles;
+    std::vector<Parked> m_parked;
     std::vector<Place> m_places;
+    // Kamera: Ebenen des Sichtkegels (nach innen zeigend), Augpunkt
+    glm::vec4 m_frustum[6]{};
+    glm::vec3 m_eye{0.0f};
+    bool m_hasViewer = false;
     std::map<uint32_t, JunctionSettings> m_junctions;
     std::map<uint32_t, std::vector<SignalPhase>> m_autoPhases;
     std::map<uint32_t, SignalState> m_signals;

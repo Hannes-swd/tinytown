@@ -276,40 +276,104 @@ const std::vector<Palette>& builtinPalettes() {
             list.push_back(g);
         }
 
-        // --- Fahrzeuge: Lack (Paint, ohne Schnee), Dach (Wagenfarbe, mit Schnee), Zweitfarbe (Akzent), Scheiben, Chrom, Felgen (Rahmen),
-        //     Innenraum (Sockel), Scheinwerfer (Leuchte), Rücklicht, Reifen, Schild ---
+        // --- Fahrzeuge (tools/blender/vehicle_kit.py): Lack (glänzend, ohne Schnee), Dach (mit Schnee, zweifarbig
+        //     möglich), Zweitfarbe (Akzent: Streifen, Zierfeld), Aufbau (Kasten), Rollläden (Laden), Scheiben, Chrom,
+        //     Felgen (Rahmen), Kennzeichen (Wand), Blaulicht (Tuer, aus), Leuchtschild (Schild), Scheinwerfer, Rücklicht.
+        //     Welche Farbe wie oft vorkommt, steht in src/game/VehicleCatalog.cpp (über den Namen).
         struct VehicleVariant {
             const char* name;
             const char* family;
             const char* paint;
-            const char* accent;
-            const char* sign;
+            const char* roof;   // nullptr = wie Lack
+            const char* accent; // nullptr = dunkle Zierleiste
+            const char* box;    // Aufbau (Lkw, Rettungswagen); nullptr = wie Lack
+            const char* sign;   // nullptr = warmes Gelb
         };
         const VehicleVariant vv[] = {
-            {"Auto rot", "Fahrzeug", "#a4262c", "#e8e2d6", "#e8e2d6"},
-            {"Auto blau", "Fahrzeug", "#284f86", "#e8e2d6", "#e8e2d6"},
-            {"Auto grün", "Fahrzeug", "#2f5d45", "#ece4cf", "#ece4cf"},
-            {"Auto creme", "Fahrzeug", "#e4d6b4", "#7a2a24", "#7a2a24"},
-            {"Auto schwarz", "Fahrzeug", "#1f2124", "#9a9ea4", "#9a9ea4"},
-            {"Auto silber", "Fahrzeug", "#a9adb2", "#3a3d42", "#3a3d42"},
-            {"Auto gelb", "Fahrzeug", "#d9a62a", "#2a2a2c", "#2a2a2c"},
-            {"Auto weiß", "Fahrzeug", "#ece9e2", "#284f86", "#284f86"},
-            {"Auto petrol", "Fahrzeug", "#2c6a72", "#ece4cf", "#ece4cf"},
-            {"Auto braun", "Fahrzeug", "#6a4630", "#d8c8a8", "#d8c8a8"},
-            {"Bus gelb", "Bus", "#e0b23a", "#efe8d8", "#f6d860"},
-            {"Bus rot", "Bus", "#b0302c", "#efe8d8", "#f6d860"},
-            {"Lieferwagen Post", "Lieferwagen", "#e6b422", "#1f2124", "#1f2124"},
-            {"Lieferwagen weiß", "Lieferwagen", "#e8e6e0", "#2f6a3a", "#2f6a3a"},
-            {"Lieferwagen grün", "Lieferwagen", "#3a5a3c", "#e8e2d6", "#e8e2d6"},
+            // Alltagsfarben (häufig: Weiß, Schwarz, Silber, Grau)
+            {"Auto weiß", "Fahrzeug", "#e9e8e3", nullptr, nullptr, nullptr, nullptr},
+            {"Auto perlweiß", "Fahrzeug", "#f1eee6", nullptr, nullptr, nullptr, nullptr},
+            {"Auto schwarz", "Fahrzeug", "#17181b", nullptr, nullptr, nullptr, nullptr},
+            {"Auto silber", "Fahrzeug", "#a8acb1", nullptr, nullptr, nullptr, nullptr},
+            {"Auto grau", "Fahrzeug", "#6b6f74", nullptr, nullptr, nullptr, nullptr},
+            {"Auto anthrazit", "Fahrzeug", "#3a3d42", nullptr, nullptr, nullptr, nullptr},
+            {"Auto dunkelblau", "Fahrzeug", "#1f2f55", nullptr, nullptr, nullptr, nullptr},
+            {"Auto blau", "Fahrzeug", "#2b5aa0", nullptr, nullptr, nullptr, nullptr},
+            {"Auto hellblau", "Fahrzeug", "#7fa6c8", nullptr, nullptr, nullptr, nullptr},
+            {"Auto kobalt", "Fahrzeug", "#1c4fa8", nullptr, nullptr, nullptr, nullptr},
+            {"Auto rot", "Fahrzeug", "#a4161e", nullptr, nullptr, nullptr, nullptr},
+            {"Auto weinrot", "Fahrzeug", "#5e1a22", nullptr, nullptr, nullptr, nullptr},
+            {"Auto dunkelgrün", "Fahrzeug", "#203d2e", nullptr, nullptr, nullptr, nullptr},
+            {"Auto salbei", "Fahrzeug", "#7d8f78", nullptr, nullptr, nullptr, nullptr},
+            {"Auto olivgrün", "Fahrzeug", "#59603c", nullptr, nullptr, nullptr, nullptr},
+            {"Auto petrol", "Fahrzeug", "#24606a", nullptr, nullptr, nullptr, nullptr},
+            {"Auto mint", "Fahrzeug", "#9fd0bd", nullptr, nullptr, nullptr, nullptr},
+            {"Auto beige", "Fahrzeug", "#cbbd9c", nullptr, nullptr, nullptr, nullptr},
+            {"Auto creme", "Fahrzeug", "#e6dcc0", nullptr, nullptr, nullptr, nullptr},
+            {"Auto champagner", "Fahrzeug", "#b9a688", nullptr, nullptr, nullptr, nullptr},
+            {"Auto braun", "Fahrzeug", "#5a3f2c", nullptr, nullptr, nullptr, nullptr},
+            {"Auto bronze", "Fahrzeug", "#8a6a45", nullptr, nullptr, nullptr, nullptr},
+            {"Auto gelb", "Fahrzeug", "#e0b22a", nullptr, nullptr, nullptr, nullptr},
+            {"Auto orange", "Fahrzeug", "#d26a1e", nullptr, nullptr, nullptr, nullptr},
+            // zweifarbig (Dach abgesetzt)
+            {"Auto rot/weiß", "Fahrzeug", "#a4161e", "#ecebe4", nullptr, nullptr, nullptr},
+            {"Auto mint/weiß", "Fahrzeug", "#8fc7b2", "#ecebe4", nullptr, nullptr, nullptr},
+            {"Auto blau/weiß", "Fahrzeug", "#2b5aa0", "#ecebe4", nullptr, nullptr, nullptr},
+            {"Auto gelb/schwarz", "Fahrzeug", "#e0b22a", "#17181b", nullptr, nullptr, nullptr},
+            {"Auto grau/schwarz", "Fahrzeug", "#6b6f74", "#17181b", nullptr, nullptr, nullptr},
+            // edle Lacke (Luxus, Sport)
+            {"Edel tiefschwarz", "Edel", "#0e0f11", nullptr, nullptr, nullptr, nullptr},
+            {"Edel nachtblau", "Edel", "#141d38", nullptr, nullptr, nullptr, nullptr},
+            {"Edel britischgrün", "Edel", "#0f3524", nullptr, nullptr, nullptr, nullptr},
+            {"Edel bordeaux", "Edel", "#4a0f18", nullptr, nullptr, nullptr, nullptr},
+            {"Edel silbergrau", "Edel", "#8d9298", nullptr, nullptr, nullptr, nullptr},
+            {"Sport rennrot", "Edel", "#c0101a", nullptr, "#17181b", nullptr, nullptr},
+            {"Sport giallo", "Edel", "#f1c21b", nullptr, "#17181b", nullptr, nullptr},
+            {"Sport orange", "Edel", "#e2571a", nullptr, "#17181b", nullptr, nullptr},
+            {"Sport weiß", "Edel", "#f2f1ec", nullptr, "#17181b", nullptr, nullptr},
+            // Oldtimer: Dach und Zierfeld in der Zweitfarbe
+            {"Oldtimer creme/mint", "Oldtimer", "#e8dfc4", "#8fc7b2", "#8fc7b2", nullptr, nullptr},
+            {"Oldtimer rot/creme", "Oldtimer", "#8e1c22", "#efe6cf", "#efe6cf", nullptr, nullptr},
+            {"Oldtimer hellblau/weiß", "Oldtimer", "#8fb2cf", "#f0ede4", "#f0ede4", nullptr, nullptr},
+            {"Oldtimer schwarz/bordeaux", "Oldtimer", "#141416", "#141416", "#5a1520", nullptr, nullptr},
+            {"Oldtimer gelb/schwarz", "Oldtimer", "#e7c25a", "#1a1a1c", "#1a1a1c", nullptr, nullptr},
+            // Dienste
+            {"Taxi", "Dienst", "#ece0b8", nullptr, nullptr, nullptr, "#fff0a0"},
+            {"Polizei", "Dienst", "#c9ccd0", "#ecedef", "#1b3f8f", nullptr, nullptr},
+            {"Rettungswagen", "Dienst", "#f0f0ec", nullptr, "#d8361c", "#f0f0ec", nullptr},
+            {"Feuerwehr", "Dienst", "#b3121a", nullptr, "#f2f2ee", "#b3121a", nullptr},
+            {"Müllabfuhr", "Dienst", "#e9731c", nullptr, "#f2f2ee", "#e9731c", "#ffb020"},
+            {"Winterdienst", "Dienst", "#e98a1c", nullptr, "#e98a1c", "#e98a1c", "#ffb020"},
+            // Lastwagen: Fahrerhaus (Lack), Koffer (Kasten), Streifen (Akzent)
+            {"Lkw weiß", "Lkw", "#ecebe4", nullptr, "#2b5aa0", "#ecebe4", nullptr},
+            {"Lkw rot", "Lkw", "#a4161e", nullptr, "#a4161e", "#e9e8e3", nullptr},
+            {"Lkw blau", "Lkw", "#1f2f55", nullptr, "#1f2f55", "#d8d9d6", nullptr},
+            {"Lkw grün", "Lkw", "#2f5d45", nullptr, "#2f5d45", "#ece4cf", nullptr},
+            // Busse und Lieferwagen
+            {"Bus gelb", "Bus", "#e0b23a", nullptr, "#3a3d42", nullptr, "#f6d860"},
+            {"Bus rot", "Bus", "#b0302c", nullptr, "#efe8d8", nullptr, "#f6d860"},
+            {"Bus blau-weiß", "Bus", "#ecebe4", nullptr, "#1f4fa0", nullptr, "#f6d860"},
+            {"Lieferwagen Post", "Lieferwagen", "#e6b422", nullptr, "#1f2124", nullptr, nullptr},
+            {"Lieferwagen weiß", "Lieferwagen", "#e8e6e0", nullptr, "#2f6a3a", nullptr, nullptr},
+            {"Lieferwagen grün", "Lieferwagen", "#3a5a3c", nullptr, "#e8e2d6", nullptr, nullptr},
+            {"Lieferwagen rot", "Lieferwagen", "#a4161e", nullptr, "#ecebe4", nullptr, nullptr},
+            {"Lieferwagen blau", "Lieferwagen", "#2b5aa0", nullptr, "#ecebe4", nullptr, nullptr},
+            {"Lieferwagen silber", "Lieferwagen", "#a8acb1", nullptr, "#1f2f55", nullptr, nullptr},
         };
         for (const VehicleVariant& v : vv) {
             Palette c = base(v.name, v.family);
-            c.set(Role::Paint, v.paint).set(Role::Roof, v.paint).set(Role::Accent, v.accent).set(Role::Sign, v.sign)
-                .set(Role::Glass, "#2a3440").set(Role::Metal, "#b9bdc3").set(Role::Frame, "#c9ccd0")
+            c.set(Role::Paint, v.paint).set(Role::Roof, v.roof ? v.roof : v.paint)
+                .set(Role::Accent, v.accent ? v.accent : "#2a2b2e").set(Role::Box, v.box ? v.box : v.paint)
+                .set(Role::Sign, v.sign ? v.sign : "#f6d860")
+                .set(Role::Glass, "#2a3440").set(Role::Metal, "#c3c7cc").set(Role::Frame, "#b4b8be")
                 .set(Role::Plinth, "#3b3532").set(Role::Lamp, "#fff4dc").set(Role::TailLight, "#c8141c")
-                .set(Role::Tyre, "#1c1c1f");
-            c.surface(Role::Paint, Material::CarPaint).surface(Role::Roof, Material::Paint).surface(Role::Accent, Material::Paint).surface(Role::Frame, Material::Metal)
-                .surface(Role::Plinth, Material::None).surface(Role::Sign, Material::Emissive);
+                .set(Role::Tyre, "#1c1c1f").set(Role::Wall, "#ecebe4").set(Role::Door, "#1f4fd0")
+                .set(Role::Shutter, "#b8bcc2");
+            c.surface(Role::Paint, Material::CarPaint).surface(Role::Roof, Material::Paint)
+                .surface(Role::Accent, Material::CarPaint).surface(Role::Box, Material::Paint)
+                .surface(Role::Frame, Material::Metal).surface(Role::Plinth, Material::None)
+                .surface(Role::Sign, Material::Emissive).surface(Role::Wall, Material::Paint)
+                .surface(Role::Door, Material::Glass).surface(Role::Shutter, Material::Metal);
             list.push_back(c);
         }
 
