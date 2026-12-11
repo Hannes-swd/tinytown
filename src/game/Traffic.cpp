@@ -177,8 +177,8 @@ void Traffic::buildLanes(const RoadNetwork& roads) {
     };
     // Spuren: je Straße und Richtung, rechts der Mittellinie, ohne Kreuzungsflächen
     for (const auto& [id, e] : roads.edges()) {
-        if (e.a == e.b || e.path.size() < 2) {
-            continue;
+        if (e.a == e.b || e.path.size() < 2 || !isCarRoad(e.type)) {
+            continue; // Fußwege: keine Spuren
         }
         const float len = polylineLength(e.path);
         if (len < 1.5f) {
@@ -201,9 +201,10 @@ void Traffic::buildLanes(const RoadNetwork& roads) {
         for (size_t i = 0; i < center.size(); ++i) {
             heights[i] = roads.heightOnEdge(id, t0 + centerArcs[i]) + RoadNetwork::kRoadHeight;
         }
-        const int lanes = std::max(1, e.lanes);
+        const int lanes = std::max(1, RoadNetwork::lanesPerDirection(e));
         int outer[2] = {-1, -1};
-        for (int dir = 0; dir < 2; ++dir) {
+        m_edgeSig[id] = {e.a, e.oneWay};
+        for (int dir = 0; dir < (e.oneWay ? 1 : 2); ++dir) { // Einbahnstraße: nur a -> b
             const bool forward = dir == 0;
             Polyline c = center;
             std::vector<float> h = heights;
@@ -522,6 +523,18 @@ void Traffic::rebuild(const RoadNetwork& roads) {
         bool hasStart = false;
     };
     std::vector<Saved> saved;
+    // Straßen, deren Richtung sich geändert hat (umgedreht, Einbahn an/aus): Fahrzeuge darauf passen nicht mehr
+    std::set<uint32_t> turned;
+    for (const auto& [id, sig] : m_edgeSig) {
+        const RoadNetwork::Edge* e = roads.edge(id);
+        if (e && (e->a != sig.first || e->oneWay != sig.second)) {
+            turned.insert(id);
+        }
+    }
+    m_edgeSig.clear();
+    auto onTurned = [&](int seg) {
+        return seg >= 0 && seg < static_cast<int>(m_segs.size()) && turned.count(m_segs[static_cast<size_t>(seg)].edge) > 0;
+    };
     auto keyOf = [&](int seg) {
         const Seg& S = m_segs[static_cast<size_t>(seg)];
         return LaneKey{S.edge, S.forward, S.laneIndex};
@@ -529,7 +542,7 @@ void Traffic::rebuild(const RoadNetwork& roads) {
     // Abgestellte merken (Spur über Schlüssel)
     std::vector<std::pair<Parked, LaneKey>> savedParked;
     for (const Parked& q : m_parked) {
-        if (q.lane >= 0 && q.lane < static_cast<int>(m_segs.size())) {
+        if (q.lane >= 0 && q.lane < static_cast<int>(m_segs.size()) && !onTurned(q.lane)) {
             savedParked.emplace_back(q, keyOf(q.lane));
         }
     }
@@ -537,6 +550,13 @@ void Traffic::rebuild(const RoadNetwork& roads) {
     for (const Vehicle& v : m_vehicles) {
         if (v.route.empty() || v.destLane < 0) {
             continue;
+        }
+        if (!turned.empty()) {
+            const Seg& here = m_segs[static_cast<size_t>(v.route[v.ri])];
+            if (onTurned(v.destLane) || onTurned(v.startLane) ||
+                (here.connector ? onTurned(here.from) || onTurned(here.to) : onTurned(v.route[v.ri]))) {
+                continue;
+            }
         }
         Saved sv;
         sv.v = v;
@@ -566,6 +586,7 @@ void Traffic::rebuild(const RoadNetwork& roads) {
     m_places.clear();
 
     buildLanes(roads);
+    buildZebraStops(roads);
     buildConnectors(roads);
     buildConflicts();
     buildAutoPhases();
@@ -650,6 +671,27 @@ void Traffic::rebuild(const RoadNetwork& roads) {
                  connectorCount(), m_vehicles.size());
 }
 
+void Traffic::buildZebraStops(const RoadNetwork& roads) {
+    m_segZebras.assign(m_segs.size(), {});
+    const auto& zebras = roads.zebras();
+    for (size_t si = 0; si < m_segs.size(); ++si) {
+        const Seg& S = m_segs[si];
+        if (S.connector || S.pts.size() < 2) {
+            continue;
+        }
+        for (size_t z = 0; z < zebras.size(); ++z) {
+            if (zebras[z].edge != S.edge) {
+                continue;
+            }
+            const ClosestPoint cp = closestPointOnPolyline(S.pts, zebras[z].pos);
+            if (cp.distance > zebras[z].half + 1.0f) {
+                continue;
+            }
+            m_segZebras[si].push_back({static_cast<int>(z), cp.arcLength, zebras[z].length * 0.5f});
+        }
+    }
+}
+
 void Traffic::rebuildKeepVehicles() {
     if (m_roads) {
         rebuild(*m_roads);
@@ -708,7 +750,10 @@ bool Traffic::access(glm::vec2 p, int& lane, float& s) const {
         const size_t k = std::min(cp.segment, e.path.size() - 2);
         const glm::vec2 dir = glm::normalize(e.path[k + 1] - e.path[k]);
         // Spur auf der Seite des Ziels (rechts aus Sicht des Fahrers)
-        const int l = glm::dot(p - cp.point, rightOf(dir)) >= 0.0f ? lanes->second.first : lanes->second.second;
+        int l = glm::dot(p - cp.point, rightOf(dir)) >= 0.0f ? lanes->second.first : lanes->second.second;
+        if (l < 0) {
+            l = lanes->second.first; // Einbahnstraße: geparkt wird rechts
+        }
         if (l >= 0 && m_segs[static_cast<size_t>(l)].length >= 9.0f) {
             found.push_back({cp.distance, l, cp.point});
         }
@@ -1674,6 +1719,45 @@ void Traffic::park(const Vehicle& v) {
         q.departAt = 1e9f;
     }
     m_parked.push_back(q);
+    // Pkw am Bordstein: jemand steigt aus (die Leute entscheiden, ob sie das zeigen)
+    if (!q.mission && !q.inLane && (q.kind == VehicleKind::Car || q.kind == VehicleKind::Van)) {
+        DoorEvent e;
+        e.car = q.id;
+        e.arrive = true;
+        if (parkedDoor(q, e.door, e.forward)) {
+            m_doorEvents.push_back(e);
+        }
+    }
+}
+
+bool Traffic::parkedDoor(const Parked& q, glm::vec3& door, glm::vec3& forward) const {
+    if (q.lane < 0) {
+        return false;
+    }
+    const Seg& L = m_segs[static_cast<size_t>(q.lane)];
+    glm::vec2 tf;
+    glm::vec2 tr;
+    glm::vec3 f = pointOn(L, std::clamp(q.s - 0.3f, 0.0f, L.length), &tf);
+    glm::vec3 r = pointOn(L, std::clamp(q.s - q.length + 0.3f, 0.0f, L.length), &tr);
+    glm::vec3 fwd = f - r;
+    fwd.y = 0.0f;
+    if (glm::length(fwd) < 1e-4f) {
+        fwd = glm::vec3(tf.x, 0.0f, tf.y);
+    }
+    forward = glm::normalize(fwd);
+    const glm::vec2 side = rightOf(glm::vec2(forward.x, forward.z));
+    const glm::vec3 c = (f + r) * 0.5f;
+    const float off = parkedLat(q) + q.width * 0.5f + 0.45f;
+    door = c + glm::vec3(side.x, 0.0f, side.y) * off + forward * (q.length * 0.08f);
+    return true;
+}
+
+void Traffic::driverBoarded(uint32_t car) {
+    for (Parked& q : m_parked) {
+        if (q.id == car && q.driver == 1) {
+            q.driver = 2;
+        }
+    }
 }
 
 // ===========================================================================
@@ -2026,17 +2110,48 @@ bool Traffic::curbPoint(glm::vec2 p, glm::vec3& out) const {
     return true;
 }
 
-bool Traffic::tryDepart() {
+bool Traffic::tryDepart(bool boardedOnly) {
     std::vector<size_t> ready;
+    std::vector<size_t> boarded;
     for (size_t i = 0; i < m_parked.size(); ++i) {
         if (m_parked[i].age >= m_parked[i].departAt) {
             ready.push_back(i);
+            if (m_parked[i].driver == 2) {
+                boarded.push_back(i);
+            }
         }
+    }
+    if (boardedOnly) {
+        if (boarded.empty()) {
+            return false;
+        }
+        ready = boarded;
+        buildEntries();
     }
     if (ready.empty() || m_places.size() < 2) {
         return false;
     }
-    const size_t k = ready[rnd() % ready.size()];
+    // wer schon eingestiegen ist, fährt zuerst
+    const size_t k = boarded.empty() ? ready[rnd() % ready.size()] : boarded[rnd() % boarded.size()];
+    {
+        Parked& w = m_parked[k];
+        // Im Blickfeld: erst kommt der Fahrer aus dem Haus und steigt ein (höchstens 90 s warten)
+        if (w.driver == 0 && !w.mission && !w.inLane && w.unseen <= 0.0f &&
+            (w.kind == VehicleKind::Car || w.kind == VehicleKind::Van)) {
+            DoorEvent e;
+            e.car = w.id;
+            e.arrive = false;
+            if (parkedDoor(w, e.door, e.forward)) {
+                w.driver = 1;
+                w.driverWait = 0.0f;
+                m_doorEvents.push_back(e);
+                return false;
+            }
+        }
+        if (w.driver == 1 && w.driverWait < 90.0f) {
+            return false;
+        }
+    }
     const Parked q = m_parked[k];
     const Seg& lane = m_segs[static_cast<size_t>(q.lane)];
     // niemand darf gerade dicht dahinter angefahren kommen
@@ -2127,6 +2242,7 @@ void Traffic::updateVisibility(float dt) {
     }
     for (Parked& q : m_parked) {
         q.age += dt;
+        q.driverWait += dt;
         const glm::vec3 c = pointOn(m_segs[static_cast<size_t>(q.lane)], std::max(0.0f, q.s - q.length * 0.5f));
         q.unseen = isVisible(c, q.length * 0.5f + 1.5f) ? 0.0f : q.unseen + dt;
     }
@@ -2150,7 +2266,11 @@ bool Traffic::isJunction(uint32_t node) const {
         return false;
     }
     const auto it = m_roads->nodes().find(node);
-    return it != m_roads->nodes().end() && it->second.edges.size() >= 3;
+    if (it == m_roads->nodes().end() || it->second.edges.size() < 3) {
+        return false;
+    }
+    const RoadNetwork::Edge* e = m_roads->edge(it->second.edges.front());
+    return e != nullptr && isCarRoad(e->type); // Kreuzungen von Fußwegen zählen nicht
 }
 
 uint32_t Traffic::junctionAt(glm::vec2 p, float radius) const {
@@ -2160,7 +2280,7 @@ uint32_t Traffic::junctionAt(glm::vec2 p, float radius) const {
     uint32_t best = 0;
     float bestD = 1e30f;
     for (const auto& [id, node] : m_roads->nodes()) {
-        if (node.edges.size() < 3) {
+        if (!isJunction(id)) {
             continue;
         }
         float widest = 0.0f;
@@ -2776,6 +2896,24 @@ void Traffic::step(float dt) {
                     bestV = w.v;
                 }
             }
+            // Zebrastreifen: wenn jemand darüber will, vor der Haltelinie stehen bleiben
+            if (!S.connector && si < static_cast<int>(m_segZebras.size())) {
+                for (const ZebraStop& zs : m_segZebras[static_cast<size_t>(si)]) {
+                    if (zs.zebra >= static_cast<int>(m_zebraBusy.size()) || m_zebraBusy[static_cast<size_t>(zs.zebra)] == 0) {
+                        continue;
+                    }
+                    const float line = zs.s - zs.half - 1.2f;
+                    if (k == v.ri && v.s > line + 0.3f) {
+                        continue; // schon an der Linie vorbei: weiterfahren (nicht auf dem Streifen stehen bleiben)
+                    }
+                    const float g = ahead + line;
+                    const bool canStop = v.v * v.v <= 2.0f * 4.5f * std::max(g, 0.01f) || v.v < 1.0f;
+                    if (g < best && canStop) {
+                        best = g;
+                        bestV = 0.0f;
+                    }
+                }
+            }
             if (k + 1 == v.route.size()) {
                 const float g = ahead + v.destS;
                 if (g < best) {
@@ -2954,6 +3092,7 @@ void Traffic::update(float dt, float hour) {
         m_spawnTimer += sub;
         if (m_spawnTimer > 0.3f) {
             m_spawnTimer = 0.0f;
+            tryDepart(true); // eingestiegene Fahrer warten nicht auf freie Plätze im Verkehr
             if (static_cast<int>(m_vehicles.size()) < targetCount(m_hour)) {
                 buildEntries();
                 // lieber ein abgestelltes Fahrzeug wieder losfahren lassen, sonst ein neues außer Sicht
@@ -3343,6 +3482,169 @@ void Traffic::buildMarkings() {
             headAt(b + glm::normalize(b - a) * 1.0f, b - a);
         }
     }
+
+    // ---- Einbahnstraßen: Pfeile auf jeder Spur, Schilder an Einfahrt und Ausfahrt ----------------
+    if (!m_roads) {
+        return;
+    }
+    for (size_t li = 0; li < m_segs.size(); ++li) {
+        const Seg& L = m_segs[li];
+        const RoadNetwork::Edge* e = L.connector ? nullptr : m_roads->edge(L.edge);
+        if (!e || !e->oneWay) {
+            continue;
+        }
+        // vor Kreuzungen stehen schon die Abbiegepfeile
+        const float stop = isJunction(L.endNode) && L.length >= 14.0f ? L.length - 11.0f : L.length - 6.0f;
+        for (float s0 = 3.0f; s0 + 4.2f <= stop; s0 += 18.0f) {
+            bool onZebra = false;
+            for (const ZebraStop& z : m_segZebras[li]) {
+                onZebra = onZebra || (z.s + z.half + 0.6f > s0 && z.s - z.half - 0.6f < s0 + 4.2f);
+            }
+            if (onZebra) {
+                continue;
+            }
+            auto toWorld = [&](float u, float w) {
+                glm::vec2 t;
+                const glm::vec3 p = pointOn(L, s0 + u, &t);
+                const glm::vec2 q = glm::vec2(p.x, p.z) + rightOf(t) * w;
+                return glm::vec3(q.x, p.y + 0.012f, q.y);
+            };
+            auto tri = [&](glm::vec2 a, glm::vec2 b, glm::vec2 c) {
+                const uint32_t base = static_cast<uint32_t>(m_markings.vertices.size());
+                for (glm::vec2 q : {a, b, c}) {
+                    m_markings.vertices.push_back({toWorld(q.x, q.y), glm::vec3(0, 1, 0), white, 0.0f});
+                }
+                m_markings.indices.insert(m_markings.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 1});
+            };
+            tri({0.0f, -0.1f}, {3.0f, -0.1f}, {3.0f, 0.1f});
+            tri({0.0f, -0.1f}, {3.0f, 0.1f}, {0.0f, 0.1f});
+            tri({4.1f, 0.0f}, {3.0f, 0.42f}, {3.0f, -0.42f});
+        }
+    }
+
+    // Schilder aus einfachen Formen (lokal: x quer, y hoch, z = Schildseite), in die Welt gesetzt
+    const glm::vec3 kBlue(0.06f, 0.24f, 0.62f);
+    const glm::vec3 kRed(0.78f, 0.08f, 0.07f);
+    const glm::vec3 kWhite(0.95f, 0.95f, 0.93f);
+    const glm::vec3 kPost(0.52f, 0.53f, 0.55f);
+    auto xform = [](MeshData& dst, const MeshData& src, const glm::mat4& m) {
+        const uint32_t base = static_cast<uint32_t>(dst.vertices.size());
+        for (Vertex v : src.vertices) {
+            v.position = glm::vec3(m * glm::vec4(v.position, 1.0f));
+            v.normal = glm::normalize(glm::vec3(m * glm::vec4(v.normal, 0.0f)));
+            dst.vertices.push_back(v);
+        }
+        for (uint32_t i : src.indices) {
+            dst.indices.push_back(base + i);
+        }
+    };
+    auto put = [&](const MeshData& local, const glm::mat4& m) { xform(m_markings, local, m); };
+    // flaches Dreieck in der Schildebene bei z, Normale nach +z (side = 1) oder -z (side = -1)
+    auto flatTri = [](MeshData& m, glm::vec2 a, glm::vec2 b, glm::vec2 c, float z, float side, glm::vec3 col) {
+        const uint32_t base = static_cast<uint32_t>(m.vertices.size());
+        for (glm::vec2 q : {a, b, c}) {
+            m.vertices.push_back({glm::vec3(q, z), glm::vec3(0.0f, 0.0f, side), col, 0.0f});
+        }
+        m.indices.insert(m.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 1});
+    };
+    // Einbahnstraße (blau, weißer Pfeil nach +x), beidseitig lesbar
+    MeshData oneWaySign;
+    {
+        const float y = 2.15f;
+        appendCylinder(oneWaySign, glm::vec3(0.0f), glm::vec3(0.07f, y + 0.2f, 0.07f), kPost, 8);
+        appendBox(oneWaySign, glm::vec3(0.0f, y, 0.0f), glm::vec3(0.92f, 0.32f, 0.03f), kWhite);
+        appendBox(oneWaySign, glm::vec3(0.0f, y, 0.0f), glm::vec3(0.86f, 0.26f, 0.036f), kBlue);
+        for (float side : {1.0f, -1.0f}) {
+            const float z = side * 0.0195f;
+            const glm::vec2 s0(-0.36f, y - 0.035f), s1(0.17f, y - 0.035f), s2(0.17f, y + 0.035f), s3(-0.36f, y + 0.035f);
+            flatTri(oneWaySign, s0, s1, s2, z, side, kWhite);
+            flatTri(oneWaySign, s0, s2, s3, z, side, kWhite);
+            flatTri(oneWaySign, {0.37f, y}, {0.15f, y + 0.09f}, {0.15f, y - 0.09f}, z, side, kWhite);
+        }
+    }
+    // Verbot der Einfahrt (rote Scheibe, weißer Balken), Schildseite +z
+    MeshData noEntrySign;
+    {
+        const float y = 2.1f;
+        appendCylinder(noEntrySign, glm::vec3(0.0f, 0.0f, -0.03f), glm::vec3(0.07f, y + 0.06f, 0.07f), kPost, 8);
+        MeshData disc;
+        appendCylinder(disc, glm::vec3(0.0f, -0.012f, 0.0f), glm::vec3(0.62f, 0.024f, 0.62f), kRed, 24);
+        const glm::mat4 front = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, y, 0.0f)) *
+                                glm::rotate(glm::mat4(1.0f), glm::half_pi<float>(), glm::vec3(1.0f, 0.0f, 0.0f));
+        const glm::mat4 back = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, y, -0.001f)) *
+                               glm::rotate(glm::mat4(1.0f), -glm::half_pi<float>(), glm::vec3(1.0f, 0.0f, 0.0f));
+        MeshData backDisc;
+        appendCylinder(backDisc, glm::vec3(0.0f, -0.012f, 0.0f), glm::vec3(0.62f, 0.024f, 0.62f), kPost, 24);
+        xform(noEntrySign, disc, front);
+        xform(noEntrySign, backDisc, back);
+        const glm::vec2 b0(-0.22f, y - 0.05f), b1(0.22f, y - 0.05f), b2(0.22f, y + 0.05f), b3(-0.22f, y + 0.05f);
+        flatTri(noEntrySign, b0, b1, b2, 0.0135f, 1.0f, kWhite);
+        flatTri(noEntrySign, b0, b2, b3, 0.0135f, 1.0f, kWhite);
+    }
+    // Rahmen: Ursprung p (Boden), lokale z-Achse = facing
+    auto frame = [](glm::vec3 p, glm::vec2 facing) {
+        const glm::vec3 fwd = glm::normalize(glm::vec3(facing.x, 0.0f, facing.y));
+        const glm::vec3 up(0.0f, 1.0f, 0.0f);
+        const glm::vec3 x = glm::normalize(glm::cross(up, fwd));
+        return glm::mat4(glm::vec4(x, 0.0f), glm::vec4(up, 0.0f), glm::vec4(fwd, 0.0f), glm::vec4(p, 1.0f));
+    };
+    const auto& nodes = m_roads->nodes();
+    auto carDegree = [&](uint32_t n) {
+        const auto it = nodes.find(n);
+        int deg = 0;
+        if (it != nodes.end()) {
+            for (uint32_t eid : it->second.edges) {
+                const RoadNetwork::Edge* x = m_roads->edge(eid);
+                deg += x && isCarRoad(x->type) ? 1 : 0;
+            }
+        }
+        return deg;
+    };
+    for (const auto& [id, e] : m_roads->edges()) {
+        if (!e.oneWay) {
+            continue;
+        }
+        const auto git = m_groupOf.find({id, true});
+        if (git == m_groupOf.end()) {
+            continue;
+        }
+        const auto& G = m_groups[static_cast<size_t>(git->second)];
+        const Seg& outer = m_segs[static_cast<size_t>(G.back())];
+        const Seg& inner = m_segs[static_cast<size_t>(G.front())];
+        if (outer.pts.size() < 2 || outer.length < 6.0f) {
+            continue;
+        }
+        const float lift = e.sidewalk > 0.0f ? kCurbHeight : 0.0f;
+        // Mit Gehweg: auf dem Gehweg; ohne: knapp innen am Fahrbahnrand (oft stehen dort gleich die Häuser)
+        const float beside = e.sidewalk > 0.0f ? std::min(0.75f, e.sidewalk * 0.4f) : -0.3f;
+        const float curbR = e.width * 0.5f - outer.offset + beside; // von der Spur bis zum Schild
+        const float curbL = e.width * 0.5f + inner.offset + beside;
+        // Einfahrt (Anfang a): blaues Schild an beiden Ecken, Fläche quer zur Straße, Pfeil in Fahrtrichtung
+        if (carDegree(e.a) >= 2) {
+            glm::vec2 t;
+            const glm::vec3 po = pointOn(outer, std::min(1.5f, outer.length * 0.3f), &t);
+            const glm::vec3 pi = pointOn(inner, std::min(1.5f, inner.length * 0.3f));
+            const glm::vec2 r = rightOf(t);
+            const float h = po.y - RoadNetwork::kRoadHeight + lift;
+            const glm::vec2 right = glm::vec2(po.x, po.z) + r * curbR;
+            const glm::vec2 left = glm::vec2(pi.x, pi.z) - r * curbL;
+            // Schildfläche längs der Straße (beidseitig), lokale x-Achse = Fahrtrichtung
+            put(oneWaySign, frame(glm::vec3(right.x, h, right.y), r));
+            put(oneWaySign, frame(glm::vec3(left.x, h, left.y), r));
+        }
+        // Ausfahrt (Ende b): Verbot der Einfahrt für alle, die von b hereinwollen (beide Seiten)
+        if (carDegree(e.b) >= 2) {
+            glm::vec2 t;
+            const glm::vec3 po = pointOn(outer, std::max(0.0f, outer.length - 2.8f), &t);
+            const glm::vec3 pi = pointOn(inner, std::max(0.0f, inner.length - 1.2f));
+            const glm::vec2 r = rightOf(t);
+            const float h = po.y - RoadNetwork::kRoadHeight + lift;
+            const glm::vec2 right = glm::vec2(po.x, po.z) + r * curbR;
+            const glm::vec2 left = glm::vec2(pi.x, pi.z) - r * curbL;
+            put(noEntrySign, frame(glm::vec3(right.x, h, right.y), t));
+            put(noEntrySign, frame(glm::vec3(left.x, h, left.y), t));
+        }
+    }
 }
 
 // ===========================================================================
@@ -3477,6 +3779,7 @@ std::vector<VehicleView> Traffic::views() const {
         view.length = v.length;
         view.width = v.width;
         view.braking = v.acc < -0.8f || v.v < 0.1f;
+        view.speed = v.v;
         view.siren = v.siren;
         view.id = v.id;
 

@@ -440,7 +440,8 @@ BridgeGeometry buildBridges(const RoadNetwork& roads, const Terrain& terrain) {
         }
         const Track t(b);
         switch (b.type) {
-        case RoadType::Alley: woodenBridge(out, t); break;
+        case RoadType::Alley:
+        case RoadType::Footpath: woodenBridge(out, t); break;
         case RoadType::Street: stoneArchBridge(out, t); break;
         case RoadType::Avenue: avenueBridge(out, t); break;
         }

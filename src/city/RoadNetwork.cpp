@@ -22,7 +22,13 @@ const RoadStyle kStyles[] = {
     {4.5f, {0.62f, 0.57f, 0.52f}, "Gasse"},       // helles Pflaster
     {7.0f, {0.36f, 0.34f, 0.37f}, "Straße"},      // Asphalt
     {11.0f, {0.30f, 0.29f, 0.32f}, "Hauptstraße"}, // dunkler Asphalt
+    {2.4f, {0.66f, 0.64f, 0.61f}, "Gehweg"},       // Gehwegplatten
 };
+
+const glm::vec3 kSidewalkColor(0.68f, 0.66f, 0.63f);
+const glm::vec3 kCurbColor(0.60f, 0.59f, 0.57f);
+const glm::vec3 kZebraColor(0.94f, 0.94f, 0.92f);
+constexpr float kFootpathY = 0.026f; // Fußwege liegen knapp unter der Fahrbahn (dort Zebrastreifen)
 
 const glm::vec3 kCenterLine(0.95f, 0.93f, 0.86f);
 
@@ -49,7 +55,52 @@ Polyline densify(const Polyline& line, float step) {
 
 // Gassen sind gepflastert, Straßen asphaltiert
 float roadMaterial(RoadType type) {
+    if (type == RoadType::Footpath) {
+        return materialValue(Material::Slabs);
+    }
     return materialValue(type == RoadType::Alley ? Material::Cobble : Material::Asphalt);
+}
+
+// Gehweg-Streifen zwischen inner (Bordstein) und outer, erhöht, mit senkrechter Bordsteinkante.
+// left/right wie bei appendStrip (links/rechts in Laufrichtung).
+void appendSidewalk(MeshData& mesh, const Polyline& left, const Polyline& right, bool innerIsLeft) {
+    const float y0 = RoadNetwork::kRoadHeight;
+    const float y1 = RoadNetwork::kRoadHeight + kCurbHeight;
+    appendStrip(mesh, left, right, y1, kSidewalkColor);
+    const Polyline& inner = innerIsLeft ? left : right;
+    const Polyline& outer = innerIsLeft ? right : left;
+    const size_t n = std::min(inner.size(), outer.size());
+    for (size_t i = 0; i + 1 < n; ++i) {
+        const glm::vec2 a = inner[i];
+        const glm::vec2 b = inner[i + 1];
+        if (glm::distance(a, b) < 1e-4f) {
+            continue;
+        }
+        glm::vec2 toRoad = inner[i] - outer[i];
+        if (glm::length(toRoad) < 1e-5f) {
+            continue;
+        }
+        toRoad = glm::normalize(toRoad);
+        const glm::vec3 nrm(toRoad.x, 0.0f, toRoad.y);
+        const auto base = static_cast<uint32_t>(mesh.vertices.size());
+        mesh.vertices.push_back({glm::vec3(a.x, y0 - 0.02f, a.y), nrm, kCurbColor});
+        mesh.vertices.push_back({glm::vec3(b.x, y0 - 0.02f, b.y), nrm, kCurbColor});
+        mesh.vertices.push_back({glm::vec3(b.x, y1, b.y), nrm, kCurbColor});
+        mesh.vertices.push_back({glm::vec3(a.x, y1, a.y), nrm, kCurbColor});
+        const glm::vec3 fn = glm::cross(mesh.vertices[base + 1].position - mesh.vertices[base].position,
+                                        mesh.vertices[base + 2].position - mesh.vertices[base].position);
+        if (glm::dot(fn, nrm) >= 0.0f) {
+            mesh.indices.insert(mesh.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+        } else {
+            mesh.indices.insert(mesh.indices.end(), {base, base + 2, base + 1, base, base + 3, base + 2});
+        }
+    }
+}
+
+Polyline ringOf(const Polyline& left, const Polyline& right) {
+    Polyline ring = left;
+    ring.insert(ring.end(), right.rbegin(), right.rend());
+    return ring;
 }
 
 // Gestrichelte Mittellinie entlang eines Linienzugs
@@ -86,9 +137,15 @@ float roadWidth(RoadType type, int lanes) {
     return style(type).width + static_cast<float>(lanes - 1) * 2.0f * kLaneWidth;
 }
 
-int maxLanes(RoadType type) { return type == RoadType::Alley ? 1 : 3; }
+int maxLanes(RoadType type) { return type == RoadType::Alley || type == RoadType::Footpath ? 1 : 3; }
 
 float RoadNetwork::laneOffset(const Edge& e, int k) {
+    if (e.oneWay) {
+        // alle Spuren in eine Richtung, gleichmäßig über die Fahrbahn verteilt (wie bei Gegenverkehr)
+        const int n = 2 * e.lanes;
+        const float w = e.lanes <= 1 ? e.width * 0.5f : kLaneWidth;
+        return (static_cast<float>(k) - 0.5f * static_cast<float>(n - 1)) * w;
+    }
     if (e.lanes <= 1) {
         return e.width * 0.25f; // eine Spur: Mitte der Fahrbahnhälfte (Rest = Platz am Bordstein)
     }
@@ -106,7 +163,8 @@ uint32_t RoadNetwork::addNode(glm::vec2 position) {
     return id;
 }
 
-uint32_t RoadNetwork::addEdge(uint32_t a, uint32_t b, Polyline path, RoadType type, int lanes) {
+uint32_t RoadNetwork::addEdge(uint32_t a, uint32_t b, Polyline path, RoadType type, int lanes, float sidewalk,
+                              bool oneWay) {
     path.front() = m_nodes.at(a).position;
     path.back() = m_nodes.at(b).position;
     if (a == b || polylineLength(path) < kMinEdgeLength) {
@@ -120,6 +178,8 @@ uint32_t RoadNetwork::addEdge(uint32_t a, uint32_t b, Polyline path, RoadType ty
     e.type = type;
     e.lanes = std::clamp(lanes, 1, maxLanes(type));
     e.width = roadWidth(type, e.lanes);
+    e.sidewalk = isCarRoad(type) ? sidewalk : 0.0f;
+    e.oneWay = oneWay && isCarRoad(type);
     m_nodes.at(a).edges.push_back(id);
     m_nodes.at(b).edges.push_back(id);
     return id;
@@ -173,17 +233,44 @@ uint32_t RoadNetwork::splitEdge(uint32_t edgeId, size_t segment, glm::vec2 point
 
     removeEdge(edgeId);
     const uint32_t mid = addNode(point);
-    addEdge(e.a, mid, std::move(first), e.type, e.lanes);
-    addEdge(mid, e.b, std::move(second), e.type, e.lanes);
+    addEdge(e.a, mid, std::move(first), e.type, e.lanes, e.sidewalk, e.oneWay);
+    addEdge(mid, e.b, std::move(second), e.type, e.lanes, e.sidewalk, e.oneWay);
     return mid;
 }
 
-uint32_t RoadNetwork::resolveEndpoint(glm::vec2 p) {
-    if (const uint32_t n = nodeNear(p, 0.5f)) {
+bool RoadNetwork::nodeIsFootpath(uint32_t node) const {
+    const auto it = m_nodes.find(node);
+    if (it == m_nodes.end() || it->second.edges.empty()) {
+        return false;
+    }
+    return !isCarRoad(m_edges.at(it->second.edges.front()).type);
+}
+
+uint32_t RoadNetwork::nodeNearOfClass(glm::vec2 p, float radius, bool footpath) const {
+    uint32_t best = 0;
+    float bestDist = radius;
+    for (const auto& [id, node] : m_nodes) {
+        if (node.edges.empty() || nodeIsFootpath(id) != footpath) {
+            continue;
+        }
+        const float d = glm::distance(node.position, p);
+        if (d <= bestDist) {
+            bestDist = d;
+            best = id;
+        }
+    }
+    return best;
+}
+
+uint32_t RoadNetwork::resolveEndpoint(glm::vec2 p, bool footpath) {
+    if (const uint32_t n = nodeNearOfClass(p, 0.5f, footpath)) {
         return n;
     }
     // Auf einer bestehenden Straße: Einmündung
     for (const auto& [id, e] : m_edges) {
+        if (isCarRoad(e.type) == footpath) {
+            continue; // Fußwege schließen nur an Fußwege an, Straßen nur an Straßen
+        }
         const ClosestPoint cp = closestPointOnPolyline(e.path, p);
         if (cp.distance < 0.5f) {
             return splitEdge(id, cp.segment, cp.point);
@@ -202,7 +289,7 @@ bool RoadNetwork::setLanes(uint32_t edge, int lanes) {
         return false;
     }
     lanes = std::clamp(lanes, 1, maxLanes(it->second.type));
-    if (lanes == it->second.lanes) {
+    if (lanes == it->second.lanes || !isCarRoad(it->second.type)) {
         return false;
     }
     it->second.lanes = lanes;
@@ -211,8 +298,32 @@ bool RoadNetwork::setLanes(uint32_t edge, int lanes) {
     return true;
 }
 
+bool RoadNetwork::setOneWay(uint32_t edge, bool oneWay) {
+    auto it = m_edges.find(edge);
+    if (it == m_edges.end() || !isCarRoad(it->second.type) || it->second.oneWay == oneWay) {
+        return false;
+    }
+    it->second.oneWay = oneWay;
+    rebuild();
+    return true;
+}
+
+bool RoadNetwork::reverseEdge(uint32_t edge) {
+    auto it = m_edges.find(edge);
+    if (it == m_edges.end() || !isCarRoad(it->second.type)) {
+        return false;
+    }
+    Edge& e = it->second;
+    std::swap(e.a, e.b);
+    std::reverse(e.path.begin(), e.path.end());
+    rebuild();
+    return true;
+}
+
 void RoadNetwork::addRoad(const std::vector<glm::vec2>& clickPoints, RoadType type, const std::vector<bool>& sharp,
-                          int lanes) {
+                          int lanes, bool sidewalk, bool oneWay) {
+    const bool foot = !isCarRoad(type);
+    const float sw = sidewalk && !foot ? kSidewalkWidth : 0.0f;
     if (clickPoints.size() < 2) {
         return;
     }
@@ -221,7 +332,7 @@ void RoadNetwork::addRoad(const std::vector<glm::vec2>& clickPoints, RoadType ty
         return;
     }
 
-    uint32_t current = resolveEndpoint(remaining.front());
+    uint32_t current = resolveEndpoint(remaining.front(), foot);
     remaining.front() = m_nodes.at(current).position;
 
     // Entlang der neuen Straße alle Kreuzungen mit bestehenden Straßen einbauen
@@ -239,6 +350,9 @@ void RoadNetwork::addRoad(const std::vector<glm::vec2>& clickPoints, RoadType ty
             const glm::vec2 b = remaining[i + 1];
             const float seg = glm::distance(a, b);
             for (const auto& [edgeId, e] : m_edges) {
+                if (isCarRoad(e.type) == foot) {
+                    continue; // Fußweg über Straße: keine Kreuzung, sondern Zebrastreifen
+                }
                 for (size_t j = 0; j + 1 < e.path.size(); ++j) {
                     float t = 0.0f;
                     float u = 0.0f;
@@ -272,20 +386,21 @@ void RoadNetwork::addRoad(const std::vector<glm::vec2>& clickPoints, RoadType ty
         rest.insert(rest.end(), remaining.begin() + static_cast<std::ptrdiff_t>(bestI + 1), remaining.end());
 
         if (crossing != current) {
-            addEdge(current, crossing, std::move(part), type, lanes);
+            addEdge(current, crossing, std::move(part), type, lanes, sw, oneWay);
             current = crossing;
         }
         remaining = std::move(rest);
     }
 
-    const uint32_t end = resolveEndpoint(remaining.back());
-    addEdge(current, end, std::move(remaining), type, lanes);
+    const uint32_t end = resolveEndpoint(remaining.back(), foot);
+    addEdge(current, end, std::move(remaining), type, lanes, sw, oneWay);
 
     rebuild();
 }
 
 RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clickPoints, RoadType type,
-                                              const std::vector<bool>& sharp, int lanes) const {
+                                              const std::vector<bool>& sharp, int lanes, bool sidewalk) const {
+    const bool foot = !isCarRoad(type);
     constexpr float kClearance = 0.3f;                                  // Mindestabstand der Ränder
     const float kMinSin = std::sin(glm::radians(25.0f));               // spitzester erlaubter Winkel
     RoadCheck check;
@@ -296,7 +411,9 @@ RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clic
     if (path.size() < 2 || polylineLength(path) < 1.0f) {
         return check;
     }
-    const float halfNew = roadWidth(type, lanes) * 0.5f;
+    const float halfNew = roadWidth(type, lanes) * 0.5f + (sidewalk && !foot ? kSidewalkWidth : 0.0f);
+    // Andere Art Weg: Straßen prüfen Fußwege nicht; ein Fußweg darf Straßen nur quer kreuzen (Zebrastreifen)
+    auto other = [&](const Edge& e) { return isCarRoad(e.type) == foot; };
 
     auto fail = [&](glm::vec2 where, const char* why) {
         check.ok = false;
@@ -325,8 +442,46 @@ RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clic
         zones.push_back({center, reach / std::max(sinAngle, kMinSin) + 1.0f});
     };
 
+    // 0) Fußweg über eine Straße: nur quer (mind. 40°) und nicht in einer Kreuzung
+    if (foot) {
+        const float kZebraSin = std::sin(glm::radians(40.0f));
+        for (const auto& [id, e] : m_edges) {
+            if (!other(e)) {
+                continue;
+            }
+            const float len = polylineLength(e.path);
+            float walkE = 0.0f;
+            for (size_t j = 0; j + 1 < e.path.size(); ++j) {
+                const float segE = glm::distance(e.path[j], e.path[j + 1]);
+                for (size_t i = 0; i + 1 < path.size(); ++i) {
+                    float t = 0.0f;
+                    float u = 0.0f;
+                    if (!segmentIntersection(path[i], path[i + 1], e.path[j], e.path[j + 1], t, u)) {
+                        continue;
+                    }
+                    const glm::vec2 x = path[i] + (path[i + 1] - path[i]) * t;
+                    const float sn = sinBetween(path[i + 1] - path[i], e.path[j + 1] - e.path[j]);
+                    if (sn < kZebraSin) {
+                        return fail(x, "Zebrastreifen zu schräg (mind. 40°)");
+                    }
+                    const float arc = walkE + u * segE;
+                    const float t0 = m_nodes.at(e.a).edges.size() >= 2 ? edgeTrim(id, true) + 1.5f : 1.0f;
+                    const float t1 = m_nodes.at(e.b).edges.size() >= 2 ? edgeTrim(id, false) + 1.5f : 1.0f;
+                    if (arc < t0 || arc > len - t1) {
+                        return fail(x, "Zebrastreifen nicht in der Kreuzung");
+                    }
+                    zones.push_back({x, (halfNew + outerWidth(e) * 0.5f + kClearance) / sn + 0.5f});
+                }
+                walkE += segE;
+            }
+        }
+    }
+
     // 1) Echte Kreuzungen
     for (const auto& [id, e] : m_edges) {
+        if (other(e)) {
+            continue;
+        }
         for (size_t i = 0; i + 1 < path.size(); ++i) {
             for (size_t j = 0; j + 1 < e.path.size(); ++j) {
                 float t = 0.0f;
@@ -342,14 +497,14 @@ RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clic
                 if (s < kMinSin) {
                     return fail(x, "Kreuzung zu spitz (mind. 25°)");
                 }
-                addZone(x, e.width, s);
+                addZone(x, outerWidth(e), s);
             }
         }
     }
 
     // 2) Anfang und Ende: an einem Knoten oder auf einer Straße angeschlossen
     auto endpoint = [&](glm::vec2 p, glm::vec2 dir) -> bool {
-        if (const uint32_t n = nodeNear(p, 0.5f)) {
+        if (const uint32_t n = nodeNearOfClass(p, 0.5f, foot)) {
             for (uint32_t edgeId : m_nodes.at(n).edges) {
                 const Edge& e = m_edges.at(edgeId);
                 const bool atStart = e.a == n;
@@ -360,11 +515,14 @@ RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clic
                 if (cosA > std::cos(glm::radians(25.0f))) {
                     return false;
                 }
-                addZone(p, e.width, sinBetween(out, dir));
+                addZone(p, outerWidth(e), sinBetween(out, dir));
             }
             return true;
         }
         for (const auto& [id, e] : m_edges) {
+            if (other(e)) {
+                continue;
+            }
             const ClosestPoint cp = closestPointOnPolyline(e.path, p);
             if (cp.distance < 0.5f) {
                 const glm::vec2 tangent = e.path[cp.segment + 1] - e.path[cp.segment];
@@ -372,7 +530,7 @@ RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clic
                 if (s < kMinSin) {
                     return false;
                 }
-                addZone(p, e.width, s);
+                addZone(p, outerWidth(e), s);
             }
         }
         return true;
@@ -409,9 +567,19 @@ RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clic
             continue;
         }
         for (const auto& [id, e] : m_edges) {
+            if (other(e) && !foot) {
+                continue; // Straßen dürfen über Fußwege gebaut werden (Zebrastreifen)
+            }
             const float d = closestPointOnPolyline(e.path, p).distance;
-            if (d < halfNew + e.width * 0.5f + kClearance) {
-                return fail(p, "Zu nah an einer anderen Straße");
+            if (other(e)) {
+                // Fußweg neben einer Straße: darf direkt anliegen, aber nicht auf der Fahrbahn/dem Gehweg liegen
+                if (d < halfNew + outerWidth(e) * 0.5f - 0.05f) {
+                    return fail(p, "Gehweg liegt auf der Straße");
+                }
+                continue;
+            }
+            if (d < halfNew + outerWidth(e) * 0.5f + kClearance) {
+                return fail(p, foot ? "Zu nah an einem anderen Gehweg" : "Zu nah an einer anderen Straße");
             }
         }
     }
@@ -423,7 +591,7 @@ uint32_t RoadNetwork::edgeAt(glm::vec2 p) const {
     float bestDist = 1e30f;
     for (const auto& [id, e] : m_edges) {
         const ClosestPoint cp = closestPointOnPolyline(e.path, p);
-        if (cp.distance <= e.width * 0.5f && cp.distance < bestDist) {
+        if (cp.distance <= outerWidth(e) * 0.5f && cp.distance < bestDist) {
             bestDist = cp.distance;
             best = id;
         }
@@ -446,11 +614,15 @@ bool RoadNetwork::removeRoadAt(glm::vec2 p) {
     return true;
 }
 
-RoadNetwork::Snap RoadNetwork::snapToRoad(glm::vec2 p, float radius) const {
+RoadNetwork::Snap RoadNetwork::snapToRoad(glm::vec2 p, float radius, int footpaths) const {
     Snap snap;
+    auto wanted = [&](RoadType t) { return footpaths < 0 || (footpaths == 1) == !isCarRoad(t); };
     // Knoten (Enden, Kreuzungen): fangen auch, wenn man irgendwo auf die Kreuzungsfläche klickt
     float bestNode = 1e30f;
     for (const auto& [id, node] : m_nodes) {
+        if (node.edges.empty() || !wanted(m_edges.at(node.edges.front()).type)) {
+            continue;
+        }
         float width = 0.0f;
         for (uint32_t e : node.edges) {
             width = std::max(width, m_edges.at(e).width);
@@ -469,6 +641,9 @@ RoadNetwork::Snap RoadNetwork::snapToRoad(glm::vec2 p, float radius) const {
     // Straße: fängt überall auf der Fahrbahn (nicht nur nahe der Mittellinie)
     float best = 1e30f;
     for (const auto& [id, e] : m_edges) {
+        if (!wanted(e.type)) {
+            continue;
+        }
         const ClosestPoint cp = closestPointOnPolyline(e.path, p);
         if (cp.distance <= std::max(radius, e.width * 0.5f + 0.3f) && cp.distance < best) {
             best = cp.distance;
@@ -673,6 +848,8 @@ void RoadNetwork::rebuild() {
     m_boundaries.clear();
     m_corners.clear();
     m_areas.clear();
+    m_carAreas.clear();
+    m_zebras.clear();
     m_trims.clear();
     m_flatMesh = {};
     m_parts.clear();
@@ -801,7 +978,9 @@ void RoadNetwork::rebuild() {
                     corner.points = {o1, o2};
                     continue;
                 }
-                const float radius = std::clamp(std::min(a.half, b.half), 1.5f, 4.0f);
+                // Mit Gehweg: Bordstein weiter gerundet, damit die Außenkante des Gehwegs noch eine Rundung hat
+                const float radius = std::clamp(std::min(a.half, b.half), 1.5f, 4.0f) +
+                                     std::max(m_edges.at(a.edge).sidewalk, m_edges.at(b.edge).sidewalk);
                 const float k = radius / std::tan(theta * 0.5f); // Abstand Ecke -> Tangentenpunkt
                 glm::vec2 t1 = c + dA * k;
                 glm::vec2 t2 = c + dB * k;
@@ -911,11 +1090,46 @@ void RoadNetwork::rebuild() {
         const Polyline left = offsetPolyline(center, e.width * 0.5f);
         const Polyline right = offsetPolyline(center, -e.width * 0.5f);
 
+        const bool foot = !isCarRoad(e.type);
         const size_t mark = m_flatMesh.vertices.size();
         const size_t markI = m_flatMesh.indices.size();
-        appendStrip(m_flatMesh, left, right, kRoadHeight, style(e.type).surface);
+        if (foot) {
+            // Fußweg nur dort zeichnen, wo keine Straße (mit Gehweg) liegt: auf der Fahrbahn ist der Zebrastreifen
+            const Polyline fine = densify(center, 0.25f);
+            Polyline run;
+            auto flush = [&]() {
+                if (run.size() >= 2) {
+                    appendStrip(m_flatMesh, offsetPolyline(run, e.width * 0.5f), offsetPolyline(run, -e.width * 0.5f),
+                                kFootpathY, style(e.type).surface);
+                }
+                run.clear();
+            };
+            for (glm::vec2 p : fine) {
+                bool inside = false;
+                for (const auto& [rid, r] : m_edges) {
+                    if (isCarRoad(r.type) && closestPointOnPolyline(r.path, p).distance < outerWidth(r) * 0.5f - 0.05f) {
+                        inside = true;
+                        break;
+                    }
+                }
+                if (inside) {
+                    flush();
+                } else {
+                    run.push_back(p);
+                }
+            }
+            flush();
+        } else {
+            appendStrip(m_flatMesh, left, right, kRoadHeight, style(e.type).surface);
+        }
         m_flatMesh.setMaterial(mark, roadMaterial(e.type));
-        if (e.lanes > 1) {
+        if (e.oneWay && e.lanes > 1) {
+            // Einbahnstraße, mehrspurig: nur gestrichelte Linien zwischen den Fahrstreifen (keine Mittellinie)
+            for (int k = 1; k < 2 * e.lanes; ++k) {
+                const float off = static_cast<float>(k - e.lanes) * kLaneWidth;
+                appendDashes(m_flatMesh, offsetPolyline(center, off), kRoadHeight + 0.01f, 0.16f);
+            }
+        } else if (e.lanes > 1) {
             // Mehrspurig: doppelte durchgezogene Mittellinie, gestrichelte Linien zwischen den Fahrstreifen
             for (float side : {-1.0f, 1.0f}) {
                 appendRibbon(m_flatMesh, offsetPolyline(center, side * 0.14f), 0.13f, kRoadHeight + 0.01f, kCenterLine);
@@ -928,15 +1142,38 @@ void RoadNetwork::rebuild() {
             appendDashes(m_flatMesh, center, kRoadHeight + 0.01f);
         }
         m_parts.push_back({mark, m_flatMesh.vertices.size(), markI, m_flatMesh.indices.size(), id, 0});
-        m_parts.back().left = left;
-        m_parts.back().right = right;
-        m_boundaries.push_back({left, e.type});
-        m_boundaries.push_back({right, e.type});
+        if (e.sidewalk <= 0.0f && !foot) { // Fußwege ohne Seitenwände (sie queren Fahrbahnen)
+            m_parts.back().left = left;
+            m_parts.back().right = right;
+        }
         sides[id] = {left, right};
 
         Polyline area = offsetPolyline(center, e.width * 0.5f - kAreaShrink);
         const Polyline areaRight = offsetPolyline(center, -(e.width * 0.5f - kAreaShrink));
         area.insert(area.end(), areaRight.rbegin(), areaRight.rend());
+        if (!foot) {
+            m_carAreas.push_back(area);
+        }
+        if (e.sidewalk > 0.0f) {
+            // Gehwege beidseitig (erhöht, mit Bordstein); Grundstücke rasten an der Außenkante ein
+            const Polyline outL = offsetPolyline(center, e.width * 0.5f + e.sidewalk);
+            const Polyline outR = offsetPolyline(center, -(e.width * 0.5f + e.sidewalk));
+            const size_t sm = m_flatMesh.vertices.size();
+            const size_t si = m_flatMesh.indices.size();
+            appendSidewalk(m_flatMesh, outL, left, false);
+            appendSidewalk(m_flatMesh, right, outR, true);
+            m_flatMesh.setMaterial(sm, materialValue(Material::Slabs));
+            m_parts.push_back({sm, m_flatMesh.vertices.size(), si, m_flatMesh.indices.size(), id, 0});
+            m_parts.back().left = outL;
+            m_parts.back().right = outR;
+            m_boundaries.push_back({outL, e.type, e.sidewalk});
+            m_boundaries.push_back({outR, e.type, e.sidewalk});
+            area = ringOf(offsetPolyline(center, e.width * 0.5f + e.sidewalk - kAreaShrink),
+                          offsetPolyline(center, -(e.width * 0.5f + e.sidewalk - kAreaShrink)));
+        } else {
+            m_boundaries.push_back({left, e.type});
+            m_boundaries.push_back({right, e.type});
+        }
         m_areas.push_back(std::move(area));
 
         // Sackgassen: Ecken der Fahrbahn als Einrastpunkte
@@ -1001,8 +1238,29 @@ void RoadNetwork::rebuild() {
             chain.insert(chain.end(), corner.points.begin(), corner.points.end());
             chain.insert(chain.end(), afterCorner.begin(), afterCorner.end());
             chain.insert(chain.end(), bRight.begin(), bRight.end());
-            m_boundaries.push_back({removeDuplicatePoints(chain, 0.01f), std::max(m_edges.at(a.edge).type,
-                                                                                   m_edges.at(b.edge).type)});
+            const float sw = std::max(m_edges.at(a.edge).sidewalk, m_edges.at(b.edge).sidewalk);
+            const RoadType chainType = std::max(m_edges.at(a.edge).type, m_edges.at(b.edge).type);
+            if (sw > 0.0f) {
+                // Gehweg um die Ecke (Außenkante liegt in Richtung -offset der Kette)
+                Polyline cornerLine{aLeft.front()};
+                cornerLine.insert(cornerLine.end(), beforeCorner.begin(), beforeCorner.end());
+                cornerLine.insert(cornerLine.end(), corner.points.begin(), corner.points.end());
+                cornerLine.insert(cornerLine.end(), afterCorner.begin(), afterCorner.end());
+                cornerLine.push_back(bRight.front());
+                cornerLine = removeDuplicatePoints(cornerLine, 0.01f);
+                if (cornerLine.size() >= 2) {
+                    const Polyline outer = offsetPolyline(cornerLine, -sw);
+                    const size_t sm = m_flatMesh.vertices.size();
+                    const size_t si = m_flatMesh.indices.size();
+                    appendSidewalk(m_flatMesh, cornerLine, outer, true);
+                    m_flatMesh.setMaterial(sm, materialValue(Material::Slabs));
+                    m_parts.push_back({sm, m_flatMesh.vertices.size(), si, m_flatMesh.indices.size(), 0, nodeId});
+                    m_areas.push_back(ringOf(cornerLine, offsetPolyline(cornerLine, -(sw - kAreaShrink))));
+                }
+                m_boundaries.push_back({offsetPolyline(removeDuplicatePoints(chain, 0.01f), -sw), chainType, sw});
+            } else {
+                m_boundaries.push_back({removeDuplicatePoints(chain, 0.01f), chainType});
+            }
 
             // Einrastpunkte: Bordsteinecke (Mitte des Bogens) und Anfang/Ende der Rundung
             if (corner.kind == Corner::Rounded) {
@@ -1016,10 +1274,71 @@ void RoadNetwork::rebuild() {
             const size_t mark = m_flatMesh.vertices.size();
             const size_t markI = m_flatMesh.indices.size();
             // gleiche Farbe wie die Fahrbahn: keine sichtbaren Nahtkanten
-            appendPolygon(m_flatMesh, polygon, kRoadHeight + 0.004f, style(widest).surface);
+            const bool footNode = !isCarRoad(widest);
+            appendPolygon(m_flatMesh, polygon, (footNode ? kFootpathY : kRoadHeight) + 0.004f, style(widest).surface);
             m_flatMesh.setMaterial(mark, roadMaterial(widest));
             m_parts.push_back({mark, m_flatMesh.vertices.size(), markI, m_flatMesh.indices.size(), 0, nodeId});
             m_areas.push_back(insetPolygon(polygon, kAreaShrink));
+            if (!footNode) {
+                m_carAreas.push_back(m_areas.back());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4) Zebrastreifen: wo ein Fußweg eine Fahrbahn quert
+    // ------------------------------------------------------------------------
+    for (const auto& [fid, f] : m_edges) {
+        if (isCarRoad(f.type)) {
+            continue;
+        }
+        for (const auto& [rid, r] : m_edges) {
+            if (!isCarRoad(r.type)) {
+                continue;
+            }
+            const float len = polylineLength(r.path);
+            float walkR = 0.0f;
+            for (size_t j = 0; j + 1 < r.path.size(); ++j) {
+                const float segR = glm::distance(r.path[j], r.path[j + 1]);
+                for (size_t i = 0; i + 1 < f.path.size(); ++i) {
+                    float t = 0.0f;
+                    float u = 0.0f;
+                    if (!segmentIntersection(f.path[i], f.path[i + 1], r.path[j], r.path[j + 1], t, u)) {
+                        continue;
+                    }
+                    Zebra z;
+                    z.edge = rid;
+                    z.footEdge = fid;
+                    z.arc = walkR + u * segR;
+                    z.pos = f.path[i] + (f.path[i + 1] - f.path[i]) * t;
+                    if (z.arc < m_trims[{rid, true}] + 0.5f || z.arc > len - m_trims[{rid, false}] - 0.5f) {
+                        continue; // in einer Kreuzungsfläche: kein Zebrastreifen
+                    }
+                    z.along = glm::normalize(r.path[j + 1] - r.path[j]);
+                    z.across = glm::vec2(-z.along.y, z.along.x);
+                    z.half = r.width * 0.5f;
+                    z.sidewalk = r.sidewalk;
+                    z.length = 3.0f;
+                    m_zebras.push_back(z);
+
+                    // Balken parallel zur Straße, quer über die ganze Fahrbahn verteilt
+                    const size_t zm = m_flatMesh.vertices.size();
+                    const size_t zi = m_flatMesh.indices.size();
+                    constexpr float kBar = 0.5f;
+                    const float usable = r.width - 0.6f;
+                    const int bars = std::max(2, static_cast<int>(std::floor((usable + kBar) / (2.0f * kBar))));
+                    const float span = static_cast<float>(bars) * 2.0f * kBar - kBar;
+                    for (int b = 0; b < bars; ++b) {
+                        const float off = -span * 0.5f + kBar * 0.5f + static_cast<float>(b) * 2.0f * kBar;
+                        const glm::vec2 c = z.pos + z.across * off;
+                        appendRibbon(m_flatMesh, {c - z.along * (z.length * 0.5f), c + z.along * (z.length * 0.5f)}, kBar,
+                                     kRoadHeight + 0.012f, kZebraColor);
+                    }
+                    m_flatMesh.setMaterial(zm, materialValue(Material::Paint));
+                    m_parts.push_back({zm, m_flatMesh.vertices.size(), zi, m_flatMesh.indices.size(), rid, 0});
+                }
+                walkR += segR;
+            }
         }
     }
     placeLamps();
@@ -1029,7 +1348,7 @@ void RoadNetwork::rebuild() {
 void RoadNetwork::placeLamps() {
     m_flatLamps.clear();
     auto onRoad = [&](glm::vec2 p) {
-        for (const Polyline& area : m_areas) {
+        for (const Polyline& area : m_carAreas) {
             if (pointInPolygon(area, p)) {
                 return true;
             }
@@ -1045,6 +1364,9 @@ void RoadNetwork::placeLamps() {
         return false;
     };
     for (const auto& [id, e] : m_edges) {
+        if (!isCarRoad(e.type)) {
+            continue; // Fußwege ohne eigene Laternen
+        }
         float spacing = 12.0f;
         bool bothSides = false;
         if (e.type == RoadType::Avenue) {
@@ -1055,7 +1377,7 @@ void RoadNetwork::placeLamps() {
         }
         const float length = polylineLength(e.path);
         const float half = e.width * 0.5f;
-        const float side = half + 0.55f; // auf dem Gehweg, knapp neben der Bordsteinkante
+        const float side = half + (e.sidewalk > 0.0f ? 0.45f : 0.55f); // auf dem Gehweg, knapp neben der Bordsteinkante
         // Nur auf dem Stück zwischen den Kreuzungen verteilen: Kreuzungsflächen (mit Bordsteinrundung)
         // reichen etwa so weit wie die breiteste einmündende Straße plus Rundung.
         auto endMargin = [&](uint32_t nodeId) {
@@ -1155,12 +1477,48 @@ float RoadNetwork::heightOnEdge(uint32_t edge, float arc) const {
 std::vector<Terrain::Corridor> RoadNetwork::corridors() const {
     std::vector<Terrain::Corridor> out;
     for (const auto& [id, p] : m_profiles) {
+        const Edge& e = m_edges.at(id);
+        if (isCarRoad(e.type)) {
+            Terrain::Corridor c;
+            c.path = p.samples;
+            c.heights = p.heights;
+            c.bridge = p.bridge;
+            c.halfWidth = outerWidth(e) * 0.5f;
+            out.push_back(std::move(c));
+            continue;
+        }
+        // Fußweg: nur die Stücke neben den Straßen (auf der Fahrbahn bestimmt die Straße den Boden)
         Terrain::Corridor c;
-        c.path = p.samples;
-        c.heights = p.heights;
-        c.bridge = p.bridge;
-        c.halfWidth = m_edges.at(id).width * 0.5f;
-        out.push_back(std::move(c));
+        c.halfWidth = e.width * 0.5f;
+        auto flush = [&]() {
+            if (c.path.size() >= 2) {
+                c.bridge.resize(c.path.size() - 1);
+                out.push_back(c);
+            }
+            c.path.clear();
+            c.heights.clear();
+            c.bridge.clear();
+        };
+        for (size_t i = 0; i < p.samples.size(); ++i) {
+            bool onRoad = false;
+            for (const auto& [rid, r] : m_edges) {
+                if (isCarRoad(r.type) &&
+                    closestPointOnPolyline(r.path, p.samples[i]).distance < outerWidth(r) * 0.5f + e.width * 0.5f) {
+                    onRoad = true;
+                    break;
+                }
+            }
+            if (onRoad) {
+                flush();
+                continue;
+            }
+            if (!c.path.empty() && i > 0 && i - 1 < p.bridge.size()) {
+                c.bridge.push_back(p.bridge[i - 1]);
+            }
+            c.path.push_back(p.samples[i]);
+            c.heights.push_back(p.heights[i]);
+        }
+        flush();
     }
     return out;
 }
@@ -1340,6 +1698,29 @@ void RoadNetwork::applyHeights() {
         }
     }
 
+    // 3b) Fußwege, die eine Straße queren: auf der Fahrbahn auf Straßenhöhe, davor sanft angeglichen
+    for (auto& [id, pr] : m_profiles) {
+        if (isCarRoad(m_edges.at(id).type)) {
+            continue;
+        }
+        for (size_t i = 0; i < pr.samples.size(); ++i) {
+            const glm::vec2 p = pr.samples[i];
+            for (const auto& [rid, r] : m_edges) {
+                if (!isCarRoad(r.type)) {
+                    continue;
+                }
+                const ClosestPoint cp = closestPointOnPolyline(r.path, p);
+                const float inner = outerWidth(r) * 0.5f;
+                if (cp.distance > inner + 6.0f) {
+                    continue;
+                }
+                const float roadH = heightOnEdge(rid, cp.arcLength);
+                const float t = std::clamp((cp.distance - inner) / 6.0f, 0.0f, 1.0f);
+                pr.heights[i] = glm::mix(roadH, pr.heights[i], t * t * (3.0f - 2.0f * t));
+            }
+        }
+    }
+
     // 4) Mesh anheben (Fahrbahnen entlang ihres Verlaufs, Kreuzungen auf Knotenhöhe), Normalen neu
     for (const MeshPart& part : m_parts) {
         for (size_t v = part.vBegin; v < part.vEnd; ++v) {
@@ -1406,8 +1787,9 @@ void RoadNetwork::applyHeights() {
                             continue; // Brücke: eigene Widerlager und Geländer
                         }
                     }
-                    const float topA = kRoadHeight + heightOnEdge(part.edge, closestPointOnPolyline(e.path, a).arcLength);
-                    const float topB = kRoadHeight + heightOnEdge(part.edge, closestPointOnPolyline(e.path, b).arcLength);
+                    const float top0 = e.sidewalk > 0.0f ? kRoadHeight + kCurbHeight : kRoadHeight;
+                    const float topA = top0 + heightOnEdge(part.edge, closestPointOnPolyline(e.path, a).arcLength);
+                    const float topB = top0 + heightOnEdge(part.edge, closestPointOnPolyline(e.path, b).arcLength);
                     const float groundA = m_terrain->heightAt(a);
                     const float groundB = m_terrain->heightAt(b);
                     if (groundA > topA - 0.03f && groundB > topB - 0.03f) {
@@ -1456,6 +1838,9 @@ void RoadNetwork::applyHeights() {
                 continue;
             }
             l.height = heightOnEdge(l.edge, cp.arcLength);
+            if (const Edge* le = edge(l.edge); le != nullptr && le->sidewalk > 0.0f) {
+                l.height += kCurbHeight; // steht auf dem erhöhten Gehweg
+            }
         }
         lamps.push_back(l);
     }

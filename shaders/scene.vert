@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "skin.glsl"
 
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
@@ -35,17 +36,27 @@ layout(location = 10) flat out vec3 vRoomOutward; // aus dem Haus heraus (Welt)
 void main() {
     // Fenster tragen ihre Raumdaten in der sonst leeren 4. Zeile der Instanz-Matrix und
     // als negativen Wind-Wert (Wind <= 0 bewegt nichts); vor der Benutzung herausnehmen.
-    vRoomBox = vec4(iModel0.w, iModel1.w, iModel2.w, iColor.a < 0.0 ? -iColor.a : 0.0);
-    mat4 inst = mat4(vec4(iModel0.xyz, 0.0), vec4(iModel1.xyz, 0.0), vec4(iModel2.xyz, 0.0), iModel3);
+    // Skelett-Modelle (Leute) tragen dort stattdessen ihre Haut-/Knochen-Anfänge (siehe skin.glsl).
+    bool skinned = iModel3.w > 1.5;
+    vRoomBox = skinned ? vec4(0.0) : vec4(iModel0.w, iModel1.w, iModel2.w, iColor.a < 0.0 ? -iColor.a : 0.0);
+    mat4 inst = mat4(vec4(iModel0.xyz, 0.0), vec4(iModel1.xyz, 0.0), vec4(iModel2.xyz, 0.0),
+                     vec4(iModel3.xyz, 1.0));
     mat4 model = obj.model * inst;
+    vec3 localPos = inPosition;
+    vec3 localNormal = inNormal;
+    if (skinned) {
+        mat4 sm = skinMatrix(uint(iModel0.w + 0.5), uint(iModel1.w + 0.5), gl_VertexIndex);
+        localPos = (sm * vec4(inPosition, 1.0)).xyz;
+        localNormal = mat3(sm) * inNormal;
+    }
     vRoomTangent = normalize(mat3(model)[0]);
     vRoomOutward = normalize(mat3(model)[2]);
-    vec3 world = (model * vec4(inPosition, 1.0)).xyz;
+    vec3 world = (model * vec4(localPos, 1.0)).xyz;
     world = applyWind(world, model[3].xyz, iColor.a);
 
     vWorldPos = world;
     vRoomOrigin = model[3].xyz;
-    vNormal = transpose(inverse(mat3(model))) * inNormal;
+    vNormal = transpose(inverse(mat3(model))) * localNormal;
     vLocalPos = inPosition * obj.size.xyz;
     // Bauteile: Ecke trägt die Rolle (r, mit g < 0 markiert), Instanz die Palette (r)
     if (inColor.g < -0.5) {

@@ -1,0 +1,22 @@
+M: 3352 Ecken nach Vereinfachung, Kopf oben 1.81, Hals 1.52, Becken 0.95, Knie 0.54
+F: 3408 Ecken nach Vereinfachung, Kopf oben 1.77, Hals 1.48, Becken 0.93, Knie 0.53
+  M_outfit_parka: 9868 Dreiecke
+  M_outfit_coat: 9828 Dreiecke
+  M_outfit_puffer: 9028 Dreiecke
+  M_hat_beanie: 836 Dreiecke
+  M_hair_short: 759 Dreiecke
+  M_bag: 24 Dreiecke
+  M_shovel: 36 Dreiecke
+  F_outfit_parka: 10425 Dreiecke
+  F_outfit_coat: 10433 Dreiecke
+  F_outfit_puffer: 9549 Dreiecke
+  F_hat_beanie: 974 Dreiecke
+  F_hair_long: 1084 Dreiecke
+  F_hair_bun: 1084 Dreiecke
+  F_bag: 24 Dreiecke
+  F_shovel: 36 Dreiecke
+  dog_body: 3524 Dreiecke
+  sled_body: 288 Dreiecke
+  snowman_body: 1340 Dreiecke
+  snowball_body: 120 Dreiecke
+geschrieben: C:\Users\hanne\Cpp\TinyTown\assets\kit\tt_people.glb

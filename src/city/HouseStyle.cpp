@@ -389,6 +389,72 @@ const std::vector<Palette>& builtinPalettes() {
                 .surface(Role::Door, Material::Glass);
             list.push_back(t);
         }
+
+        // --- Leute (tools/blender/people_kit.py): Rollen-Plätze siehe peopleRole in src/main.cpp.
+        //     Haut (Wand), Haar (Sockel), Augen (Schild), Mantel (Rahmen), Besatz (Läden), Hose (Tür),
+        //     Schuhe (Akzent), Mütze (Metall), Schal (Dach), Handschuhe (Schornstein), Tüte (Kasten),
+        //     Schaufel: Stiel (Fachwerk), Blatt (Eckquader). Alles "drinnen": kein Schnee auf den Leuten.
+        struct PersonVariant {
+            const char* name;
+            const char* coat;
+            const char* trim;
+            const char* pants;
+            const char* shoes;
+            const char* hat;
+            const char* scarf;
+            const char* gloves;
+            const char* skin;
+            const char* hair;
+            const char* bag;
+        };
+        const PersonVariant pv[] = {
+            {"Leute Kamel", "#a87f55", "#5b4636", "#2b2d33", "#3a2a20", "#8e1f24", "#b8302c", "#3a2a20", "#e9c4a8", "#4a3424", "#f2ece0"},
+            {"Leute Marine", "#1f2b48", "#c9b48a", "#3b3f46", "#1c1c1e", "#d8d2c4", "#c9a23a", "#1c1c1e", "#f0cdb3", "#2a1f18", "#c8102e"},
+            {"Leute Rot", "#a3242a", "#efe7d8", "#25272c", "#2a2420", "#efe7d8", "#ece4d4", "#efe7d8", "#d9a98a", "#6b4a2e", "#e3d7b8"},
+            {"Leute Anthrazit", "#34363b", "#7a6a58", "#1f2a3a", "#2c2622", "#4f6d8a", "#4f6d8a", "#2c2622", "#c58c6a", "#1b1612", "#2f6a3a"},
+            {"Leute Waldgrün", "#2f4a39", "#b79c6c", "#4a3d33", "#3b2b20", "#c06a2b", "#d68a3a", "#5a3d2a", "#ecc9ae", "#9a6a3a", "#f0e6cc"},
+            {"Leute Senf", "#c79a2e", "#3b3a36", "#2b2d33", "#1d1d1f", "#2f3b55", "#2f3b55", "#2f3b55", "#8c5a3c", "#16110d", "#ffffff"},
+            {"Leute Himmelblau", "#6f9cc4", "#ecebe6", "#2f3540", "#efefea", "#f2f0ea", "#e7e3da", "#f2f0ea", "#f3d6c2", "#d8b46a", "#d9302a"},
+            {"Leute Schwarz", "#1a1b1e", "#5c5f66", "#1f2024", "#141415", "#9a1c2c", "#9a1c2c", "#141415", "#e2b393", "#2b211b", "#d9c7a0"},
+            {"Leute Beere", "#6e2443", "#d9b9c8", "#2d2a33", "#2a2224", "#e7d6dc", "#e7d6dc", "#4a3238", "#f1d0b8", "#3d2a1c", "#f4efe6"},
+            {"Leute Grau", "#8c8f94", "#3e4147", "#3a3f4a", "#25211e", "#b23a2a", "#e0d6bf", "#25211e", "#5f3d2b", "#0f0c0a", "#e6b422"},
+            {"Leute Orange", "#d0622a", "#2b2b2e", "#30343c", "#2a2a2c", "#2b2b2e", "#2b2b2e", "#2b2b2e", "#f0c8aa", "#7a4c2a", "#3a6ea5"},
+            {"Leute Petrol", "#215b63", "#e0c98f", "#2a2c31", "#3a2b22", "#e0c98f", "#e2ddd0", "#3a2b22", "#d4a080", "#4b3020", "#f2ece0"},
+            {"Leute Creme", "#ddd2bb", "#6d5640", "#5a4a3c", "#4a3626", "#6d5640", "#8a2a2a", "#6d5640", "#eec6aa", "#b07a40", "#2f5a4c"},
+            {"Leute Lila", "#4b3a6e", "#bba9d6", "#2b2a33", "#202024", "#bba9d6", "#e5c84a", "#202024", "#a86e4c", "#1d1511", "#eae2d6"},
+            {"Leute Moos", "#6b7046", "#3e3424", "#3d3a33", "#3a2c1f", "#d5cbb4", "#7b2a24", "#3a2c1f", "#e3b898", "#5a3a22", "#c8a24a"},
+            {"Leute Kinder", "#d9342b", "#f0d040", "#2b4f8a", "#2f3540", "#3a8a4a", "#f0d040", "#3a8a4a", "#f2d0b8", "#8a5a2a", "#f2f0ea"},
+        };
+        for (const PersonVariant& v : pv) {
+            Palette c = base(v.name, "Leute");
+            c.set(Role::Wall, v.skin).set(Role::Plinth, v.hair).set(Role::Sign, "#1a1614").set(Role::Frame, v.coat)
+                .set(Role::Shutter, v.trim).set(Role::Door, v.pants).set(Role::Accent, v.shoes).set(Role::Metal, v.hat)
+                .set(Role::Roof, v.scarf).set(Role::Chimney, v.gloves).set(Role::Box, v.bag)
+                .set(Role::Timber, "#7a5a3a").set(Role::Quoin, "#2f4f6f");
+            c.surface(Role::Wall, Material::None).surface(Role::Plinth, Material::Fabric).surface(Role::Sign, Material::Paint)
+                .surface(Role::Frame, Material::Fabric).surface(Role::Shutter, Material::Fabric)
+                .surface(Role::Door, Material::Fabric).surface(Role::Accent, Material::Paint)
+                .surface(Role::Metal, Material::Fabric).surface(Role::Roof, Material::Fabric)
+                .surface(Role::Chimney, Material::Fabric).surface(Role::Box, Material::Paint)
+                .surface(Role::Timber, Material::Wood).surface(Role::Quoin, Material::Metal);
+            for (Role r : {Role::Wall, Role::Plinth, Role::Sign, Role::Frame, Role::Shutter, Role::Door, Role::Accent,
+                           Role::Metal, Role::Roof, Role::Chimney, Role::Box, Role::Timber, Role::Quoin}) {
+                c.inside(r);
+            }
+            list.push_back(c);
+        }
+        // Schneemann und Schneebälle (Leute-Modelle): Schnee (Haut-Platz), Kohle, Karotte, Hut, Schal, Stöcke
+        {
+            Palette c = base("Schneemann", "Schneemann");
+            c.set(Role::Wall, "#f3f4f6").set(Role::Sign, "#1a1614").set(Role::Accent, "#e0701e").set(Role::Metal, "#1b1b1e")
+                .set(Role::Roof, "#b3262c").set(Role::Timber, "#5a3f28").set(Role::Plinth, "#f3f4f6").set(Role::Frame, "#f3f4f6");
+            c.surface(Role::Wall, Material::None).surface(Role::Sign, Material::Paint).surface(Role::Accent, Material::Paint)
+                .surface(Role::Metal, Material::Fabric).surface(Role::Roof, Material::Fabric).surface(Role::Timber, Material::Wood);
+            for (Role r : {Role::Wall, Role::Plinth, Role::Sign, Role::Frame, Role::Accent, Role::Metal, Role::Roof, Role::Timber}) {
+                c.inside(r);
+            }
+            list.push_back(c);
+        }
         return list;
     }();
     return palettes;

@@ -49,6 +49,11 @@ struct LightHeader {
 constexpr VkDeviceSize kLightBufferBytes = sizeof(LightHeader) + kMaxLights * 3 * sizeof(glm::vec4) +
                                            kGridSide * kGridSide * kCellSlots * sizeof(uint32_t);
 
+// Skelett-Animation: Knochen je Bild (3 vec4 = Zeilen einer 3x4-Matrix) und Haut-Daten je Ecke
+// (Knochen-Indizes 4 x 8 Bit, Gewichte 4 x 8 Bit). Muss zu shaders/skin.glsl passen.
+constexpr VkDeviceSize kBoneBufferBytes = static_cast<VkDeviceSize>(Renderer::kMaxBones) * 3 * sizeof(glm::vec4);
+constexpr VkDeviceSize kSkinBufferBytes = static_cast<VkDeviceSize>(Renderer::kMaxSkinVertices) * sizeof(glm::uvec2);
+
 struct ObjectPush {
     glm::mat4 model;
     glm::vec4 color;
@@ -284,6 +289,7 @@ Renderer::~Renderer() {
     vkDestroyPipelineLayout(device, m_pipelineLayout, nullptr);
     vkDestroyDescriptorPool(device, m_descriptorPool, nullptr);
     vkDestroyDescriptorSetLayout(device, m_setLayout, nullptr);
+    destroyBuffer(allocator, m_skinVertices);
 
     vkDestroySampler(device, m_shadowSampler, nullptr);
     destroyImage(allocator, device, m_shadowMap);
@@ -293,6 +299,7 @@ Renderer::~Renderer() {
     for (FrameData& frame : m_frames) {
         destroyBuffer(allocator, frame.sceneUniforms);
         destroyBuffer(allocator, frame.lights);
+        destroyBuffer(allocator, frame.bones);
         vkDestroyFence(device, frame.inFlight, nullptr);
         vkDestroySemaphore(device, frame.imageAvailable, nullptr);
         vkDestroyCommandPool(device, frame.commandPool, nullptr);
@@ -325,6 +332,8 @@ void Renderer::createFrames() {
             createHostBuffer(m_ctx.allocator(), sizeof(SceneUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         frame.lights = createHostBuffer(m_ctx.allocator(), kLightBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         std::memset(frame.lights.mapped, 0, kLightBufferBytes);
+        frame.bones = createHostBuffer(m_ctx.allocator(), kBoneBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::memset(frame.bones.mapped, 0, kBoneBufferBytes);
     }
 }
 
@@ -373,8 +382,16 @@ void Renderer::createDescriptors() {
     // Farbtabelle: eine Puffer für alle Frames (ändert sich selten)
     m_paletteTable = createHostBuffer(m_ctx.allocator(), kPaletteTableBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     std::memset(m_paletteTable.mapped, 0, kPaletteTableBytes);
+    m_skinVertices = createHostBuffer(m_ctx.allocator(), kSkinBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::memset(m_skinVertices.mapped, 0, kSkinBufferBytes);
 
-    VkDescriptorSetLayoutBinding bindings[4]{};
+    VkDescriptorSetLayoutBinding bindings[6]{};
+    for (uint32_t b = 4; b < 6; ++b) {
+        bindings[b].binding = b; // 4 = Knochen je Bild, 5 = Haut-Daten der Ecken
+        bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[b].descriptorCount = 1;
+        bindings[b].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    }
     bindings[3].binding = 3;
     bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[3].descriptorCount = 1;
@@ -393,14 +410,14 @@ void Renderer::createDescriptors() {
     bindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = 4;
+    layoutInfo.bindingCount = 6;
     layoutInfo.pBindings = bindings;
     VK_CHECK(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &m_setLayout));
 
     VkDescriptorPoolSize poolSizes[3]{};
     poolSizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kFramesInFlight * 2};
     poolSizes[1] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFramesInFlight};
-    poolSizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight};
+    poolSizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight * 3};
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = kFramesInFlight;
@@ -422,7 +439,18 @@ void Renderer::createDescriptors() {
 
         VkDescriptorBufferInfo lightInfo{frame.lights.buffer, 0, kLightBufferBytes};
 
-        VkWriteDescriptorSet writes[4]{};
+        VkDescriptorBufferInfo boneInfo{frame.bones.buffer, 0, kBoneBufferBytes};
+        VkDescriptorBufferInfo skinInfo{m_skinVertices.buffer, 0, kSkinBufferBytes};
+
+        VkWriteDescriptorSet writes[6]{};
+        for (uint32_t b = 4; b < 6; ++b) {
+            writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[b].dstSet = frame.descriptorSet;
+            writes[b].dstBinding = b;
+            writes[b].descriptorCount = 1;
+            writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[b].pBufferInfo = b == 4 ? &boneInfo : &skinInfo;
+        }
         writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[3].dstSet = frame.descriptorSet;
         writes[3].dstBinding = 3;
@@ -447,8 +475,18 @@ void Renderer::createDescriptors() {
         writes[1].descriptorCount = 1;
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         writes[1].pImageInfo = &imageInfo;
-        vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+        vkUpdateDescriptorSets(device, 6, writes, 0, nullptr);
     }
+}
+
+uint32_t Renderer::addSkinVertices(std::span<const glm::uvec2> data) {
+    if (m_skinUsed + data.size() > kMaxSkinVertices) {
+        throw std::runtime_error("Zu viele Haut-Ecken für Skelett-Modelle");
+    }
+    const uint32_t base = m_skinUsed;
+    std::memcpy(static_cast<glm::uvec2*>(m_skinVertices.mapped) + base, data.data(), data.size_bytes());
+    m_skinUsed += static_cast<uint32_t>(data.size());
+    return base;
 }
 
 void Renderer::setPaletteTable(std::span<const glm::vec4> colors) {
@@ -701,6 +739,11 @@ void Renderer::updateSceneUniforms(FrameData& frame, const FrameParams& params) 
     std::memcpy(frame.sceneUniforms.mapped, &u, sizeof(u));
 
     // Punktlichter in die Rasterzellen eintragen, die sie erreichen
+    if (!params.bones.empty()) {
+        const size_t boneBytes = std::min(params.bones.size_bytes(), static_cast<size_t>(kBoneBufferBytes));
+        std::memcpy(frame.bones.mapped, params.bones.data(), boneBytes);
+    }
+
     auto* bytes = static_cast<uint8_t*>(frame.lights.mapped);
     auto* header = reinterpret_cast<LightHeader*>(bytes);
     auto* lights = reinterpret_cast<glm::vec4*>(bytes + sizeof(LightHeader));

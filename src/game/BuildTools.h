@@ -83,10 +83,23 @@ public:
     }
     CivicType civic() const { return m_tool == Tool::Lot ? m_civic : CivicType::None; }
     RoadType roadType() const { return m_roadType; }
-    void setRoadType(RoadType type) { m_roadType = type; }
+    void setRoadType(RoadType type, bool sidewalk = false) {
+        m_roadType = type;
+        m_roadSidewalk = sidewalk && isCarRoad(type);
+    }
+    bool roadSidewalk() const { return m_roadSidewalk; }
+    // Ganze Breite der geplanten Straße (Fahrbahn + Gehwege)
+    float roadBuildWidth() const {
+        return roadWidth(m_roadType, roadLanes()) + (m_roadSidewalk ? 2.0f * kSidewalkWidth : 0.0f);
+    }
+    // Name des gewählten Typs (mit Gehweg)
+    std::string roadKindName() const;
     // Fahrstreifen je Richtung für neue Straßen (Gasse immer 1)
     int roadLanes() const { return std::min(m_roadLanes, maxLanes(m_roadType)); }
     void setRoadLanes(int lanes) { m_roadLanes = std::clamp(lanes, 1, 3); }
+    // Einbahnstraße für neue Straßen (Fahrtrichtung = Zeichenrichtung); Fußwege nie
+    bool roadOneWay() const { return m_roadOneWay && isCarRoad(m_roadType); }
+    void setRoadOneWay(bool oneWay) { m_roadOneWay = oneWay; }
     const std::string& naturePiece() const { return m_naturePiece; }
     void setNaturePiece(const std::string& piece) { m_naturePiece = piece; }
     // Gelände-Werkzeug: +1 heben, -1 senken; Pinselradius in Metern
@@ -211,6 +224,9 @@ public:
     void setJunctionPhase(int phase) { m_phase = phase; m_arrowHover = -1; }
     // Spuren der ausgewählten Straße ändern (schneidet Grundstücke zurück); false = geht nicht
     bool setSelectedRoadLanes(int lanes);
+    // Ausgewählte Straße: Einbahnstraße an/aus bzw. Fahrtrichtung umdrehen; false = geht nicht
+    bool setSelectedRoadOneWay(bool oneWay);
+    bool reverseSelectedRoad();
     // Nur für Screenshots: Fahrweg Nummer arrow (Reihenfolge von Traffic::arrows) hervorheben,
     // drag >= 0: Ziehen von Anfasser Nummer drag zum Anfasser Nummer dragTo zeigen
     void debugJunction(int hoverArrow, int drag, int dragTo);
@@ -289,7 +305,9 @@ private:
     std::vector<glm::vec2> m_points;
     std::vector<bool> m_sharp; // pro Punkt: scharfe Ecke statt Kurve
     RoadType m_roadType = RoadType::Street;
+    bool m_roadSidewalk = false;
     int m_roadLanes = 1;
+    bool m_roadOneWay = false;
     RoadNetwork::RoadCheck m_roadCheck; // Prüfung der geplanten Straße
     std::optional<glm::vec2> m_cursor;
     SnapResult m_snap;

@@ -28,6 +28,8 @@
 #include "game/Picking.h"
 #include "game/Traffic.h"
 #include "game/Emergency.h"
+#include "game/People.h"
+#include "assets/SkinnedModel.h"
 #include "render/RenderTypes.h"
 #include "render/Renderer.h"
 #include "render/Materials.h"
@@ -54,6 +56,7 @@ float g_view[5] = {};
 bool g_hasView = false;
 bool g_selectDemo = false; // --selectdemo: Haus am Kameraziel auswählen (Screenshots)
 bool g_roadTest = false;   // --roadtest: viele Kreuzungsarten zum Prüfen
+bool g_walkTest = false;   // --walktest: Gehwege, Fußwege, Zebrastreifen
 bool g_cityTest = false;   // --cities: vier Städte mit eigenem Stil, die zusammenwachsen
 float g_startHour = 19.0f; // --time h: Uhrzeit beim Start (dann angehalten, für Screenshots)
 bool g_fixedTime = false;
@@ -138,6 +141,11 @@ std::vector<glm::vec4> g_testRoadDrags; // --roaddrag fx fz tx tz: Straße anfas
 struct TestCivic { int type = 1, level = 1, style = -1, addons = 0; std::vector<glm::vec2> pts; };
 std::vector<TestCivic> g_testCivics; // --civic typ stufe stil anbauten x z ...: öffentliches Gebäude (Test)
 int g_testTraffic = -1; // --traffic N: N Fahrzeuge (statt automatisch), sofort verteilt (Test)
+bool g_peopleLog = false; // --peoplelog: Leute-Zahlen alle 5 s ins Log (Test)
+int g_testPeople = -1; // --people N: N Leute (statt nach Stadt und Uhrzeit), sofort verteilt (Test)
+int g_peopleScene = -1; // --peoplescene k: dieses Leute-Ereignis immer wieder in der Bildmitte (Test, 0..8)
+bool g_peopleShow = false; // --peopleshow x z: alle Figuren mit allen Tätigkeiten in Reihen (Test)
+glm::vec2 g_peopleShowAt{0.0f};
 bool g_vehicleShow = false; // --vehicleshow: alle Fahrzeugmodelle nebeneinander am Ursprung (Test)
 // --emergency art x z: Einsatz sofort auslösen (Test; art 0 Hausbrand .. 6 Unfall), --eventrate f: Häufigkeit mal f
 struct TestEmergency {
@@ -214,6 +222,7 @@ void reportOverlaps(const tt::Traffic& traffic, const std::vector<tt::VehicleVie
     (void)count;
 }
 std::vector<glm::vec3> g_testLanes; // --lanes x z n: Straße bei (x,z) bekommt n Fahrstreifen je Richtung (Test)
+std::vector<glm::vec3> g_testOneWays; // --oneway x z umdrehen: Straße bei (x,z) wird Einbahnstraße (1 = Richtung umdrehen) (Test)
 struct TestJunction { glm::vec2 at{0.0f}; int rule = 0; int stop = 0; };
 std::vector<TestJunction> g_testJunctions; // --junction x z regel stop: 0 rechts vor links, 1 Vorfahrtstraße, 2 Ampel, 3 Stop überall (Test)
 struct TestForbid { glm::vec2 node{0.0f}; glm::vec2 approach{0.0f}; char turn = 'L'; };
@@ -391,6 +400,37 @@ void buildTestScene(tt::RoadNetwork& roads, tt::LotCollection& lots) {
     std::fflush(stdout);
 }
 
+// Gehwege, Fußwege und Zebrastreifen (--walktest)
+void buildWalkTest(tt::RoadNetwork& roads, tt::LotCollection& lots) {
+    using tt::RoadType;
+    auto check = [&](const char* name, std::vector<glm::vec2> pts, RoadType type, bool walk) {
+        const auto c = roads.checkRoad(pts, type, {}, 1, walk);
+        std::fprintf(stderr, "[Gehwegtest] %-28s %s %s\n", name, c.ok ? "ok" : "NICHT ok", c.reason);
+        if (c.ok) {
+            roads.addRoad(pts, type, {}, 1, walk);
+        }
+    };
+    check("Straße mit Gehweg", {{-70, 0}, {70, 0}}, RoadType::Street, true);
+    check("Hauptstraße mit Gehweg", {{0, -60}, {0, 40}}, RoadType::Avenue, true);
+    check("Straße ohne Gehweg", {{-70, 40}, {70, 40}}, RoadType::Street, false);
+    check("Gehweg neben Straße", {{-65, 35.2f}, {-9, 35.2f}}, RoadType::Footpath, false);
+    check("Gehweg über Straße (Zebra)", {{-30, -25}, {-30, 35.2f}}, RoadType::Footpath, false);
+    check("Gehweg über Hauptstraße", {{-25, -30}, {25, -30}}, RoadType::Footpath, false);
+    check("Gehweg auf der Straße (falsch)", {{-60, 1}, {-40, 1}}, RoadType::Footpath, false);
+    check("Gehweg schräg (falsch)", {{20, -10}, {50, 6}}, RoadType::Footpath, false);
+    std::fprintf(stderr, "[Gehwegtest] %zu Zebrastreifen\n", roads.zebras().size());
+    for (const auto& z : roads.zebras()) {
+        std::fprintf(stderr, "[Gehwegtest]   Zebra bei (%.1f %.1f) Straße %u, halbe Breite %.1f\n", z.pos.x, z.pos.y, z.edge, z.half);
+    }
+    auto edgeAt = [&](glm::vec2 p) { return onRoadEdge(roads, p); };
+    lots.add({onRoadCorner(roads, {-8, 8}), edgeAt({-28, 8}), {-28, 30}, edgeAt({-8, 30})}, roads, 0);
+    lots.add({edgeAt({-33, 8}), edgeAt({-66, 8}), {-66, 32}, {-33, 32}}, roads);
+    lots.add({onRoadCorner(roads, {8, -8}), edgeAt({60, -8}), {60, -26}, edgeAt({8, -26})}, roads);
+    lots.add({onRoadCorner(roads, {-8, -8}), edgeAt({-60, -8}), {-60, -24}, edgeAt({-8, -24})}, roads);
+    lots.add({onRoadCorner(roads, {8, 8}), edgeAt({60, 8}), {60, 30}, edgeAt({8, 30})}, roads);
+    lots.add({edgeAt({-60, 46}), edgeAt({60, 46}), {60, 66}, {-60, 66}}, roads);
+}
+
 // Vier Städte mit eigenem Stil, die zur Mitte hin zusammenwachsen (--cities).
 // Zuerst je ein Grundstück außen (gründet die Stadt), dann wächst jede Stadt nach innen;
 // in der Mitte treffen sie sich und die Stile mischen sich.
@@ -505,6 +545,27 @@ std::string makeTitle(const tt::BuildTools& tools, bool dream) {
            (dream ? "  |  Stil: verträumt (T)" : "  |  Stil: realistisch (T)");
 }
 
+// Leute (tools/blender/people_kit.py): Materialname -> Platz in der Farbtabelle (Paletten "Leute", HouseStyle.cpp)
+int peopleRole(const std::string& material) {
+    struct Entry {
+        const char* name;
+        tt::Role role;
+    };
+    static const Entry table[] = {
+        {"Haut", tt::Role::Wall},     {"Haar", tt::Role::Plinth},    {"Augen", tt::Role::Sign},
+        {"Mantel", tt::Role::Frame},  {"Besatz", tt::Role::Shutter}, {"Hose", tt::Role::Door},
+        {"Schuhe", tt::Role::Accent}, {"Muetze", tt::Role::Metal},   {"Schal", tt::Role::Roof},
+        {"Handschuh", tt::Role::Chimney}, {"Tasche", tt::Role::Box}, {"Stiel", tt::Role::Timber},
+        {"Blatt", tt::Role::Quoin},
+    };
+    for (const Entry& e : table) {
+        if (material.rfind(e.name, 0) == 0) { // Blender hängt bei Kopien ".001" an
+            return static_cast<int>(e.role);
+        }
+    }
+    return static_cast<int>(tt::Role::Frame);
+}
+
 int run(bool testScene, bool noInput, bool styleTest) {
     SDL_Window* window = SDL_CreateWindow("TinyTown", 1280, 720,
                                           SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
@@ -585,6 +646,10 @@ int run(bool testScene, bool noInput, bool styleTest) {
         if (g_roadTest) {
             buildRoadTest(roads);
         }
+        if (g_walkTest) {
+            buildWalkTest(roads, lots);
+            cameraController.setView(glm::vec3(0.0f, 0.0f, 0.0f), 0.8f, glm::radians(50.0f), 120.0f);
+        }
         if (g_cityTest) {
             buildCityTest(roads, lots);
             cameraController.setView(glm::vec3(0.0f, 0.0f, 0.0f), 0.8f, glm::radians(50.0f), 230.0f);
@@ -653,6 +718,16 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 roads.setLanes(e, static_cast<int>(l.z));
             } else {
                 std::fprintf(stderr, "[TinyTown] --lanes: keine Straße bei (%.1f, %.1f)\n", l.x, l.y);
+            }
+        }
+        for (const glm::vec3& o : g_testOneWays) { // Test: Einbahnstraße wie im Straßenfenster eingestellt
+            if (const uint32_t e = roads.edgeAt(glm::vec2(o.x, o.y))) {
+                roads.setOneWay(e, true);
+                if (o.z != 0.0f) {
+                    roads.reverseEdge(e);
+                }
+            } else {
+                std::fprintf(stderr, "[TinyTown] --oneway: keine Straße bei (%.1f, %.1f)\n", o.x, o.y);
             }
         }
         for (const glm::vec4& r : g_terrainRaise) { // Test: wie mit dem Werkzeug geklickt
@@ -1239,6 +1314,46 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 std::fprintf(stderr, "[TinyTown] Fahrzeugmodell fehlt im Kit: %s\n", name);
             }
         }
+        // Leute: Figuren mit Skelett (assets/kit/tt_people.glb), je Modell eine Instanzliste, Knochen je Bild
+        tt::SkinnedModelSet peopleModels;
+        tt::People people;
+        std::vector<tt::InstanceHandle> peopleInstances;
+        std::vector<uint32_t> peopleSkinBase;
+        std::vector<std::vector<tt::InstanceData>> peopleData;
+        std::vector<glm::vec4> peopleBones;
+        {
+            std::string err;
+            const std::string path = std::string(TT_ASSET_DIR) + "/kit/tt_people.glb";
+            if (peopleModels.load(path, &peopleRole, err) && people.setModels(&peopleModels, err)) {
+                for (const tt::SkinnedMesh& sm : peopleModels.meshes()) {
+                    peopleSkinBase.push_back(renderer.addSkinVertices(sm.skin));
+                    peopleInstances.push_back(renderer.createInstances({}));
+                    tt::SceneObject obj;
+                    obj.mesh = renderer.createMesh(sm.mesh);
+                    obj.instances = peopleInstances.back();
+                    obj.size = glm::vec3(1.0f);
+                    scene.push_back(obj);
+                }
+                std::vector<int> pals;
+                const auto& all = tt::builtinPalettes();
+                for (size_t i = 0; i < all.size(); ++i) {
+                    if (all[i].family == "Leute") {
+                        pals.push_back(static_cast<int>(i));
+                    }
+                    if (all[i].family == "Schneemann") {
+                        people.setSnowPalette(static_cast<int>(i));
+                    }
+                }
+                people.setPalettes(pals);
+                people.setSceneTest(g_peopleScene);
+                people.rebuild(roads, lots, kit);
+                if (g_testPeople >= 0) {
+                    people.setFixedCount(g_testPeople);
+                }
+            } else {
+                std::fprintf(stderr, "[TinyTown] Leute nicht geladen: %s\n", err.c_str());
+            }
+        }
         const tt::InstanceHandle vehicleGlowInstances = renderer.createInstances({});
         std::vector<tt::InstanceData> vehicleGlow;
         // Blaulichter je Modell: Mitte der linken und rechten Blaulicht-Hauben (Rolle "Tuer" im Fahrzeug-Kit)
@@ -1535,6 +1650,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 terrain.setCorridors(roads.corridors());
                 traffic.rebuild(roads); // neues Spurnetz (Fahrzeuge auf unveränderten Straßen bleiben)
                 traffic.updatePlaces(lots, roads);
+                people.rebuild(roads, lots, kit);
             }
             if (lots.version() != lotVersion) {
                 lotVersion = lots.version();
@@ -1542,6 +1658,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 renderer.updateMesh(lotMesh, lots.mesh());
                 uploadPieces();
                 traffic.updatePlaces(lots, roads);
+                people.rebuild(roads, lots, kit);
             } else if (nature.version() != natureVersion) {
                 uploadPieces();
             }
@@ -1885,6 +2002,81 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 for (size_t k = 0; k < vehicleInstances.size(); ++k) {
                     renderer.updateInstances(vehicleInstances[k], vehicleData[k]);
                 }
+                // Leute: gehen, schauen, plaudern ... (Gaffer bei Einsätzen)
+                if (!people.hasModels() || g_peopleShow) { // ohne Leute: Autos fahren ohne Fahrer-Figur los
+                    for (const tt::Traffic::DoorEvent& e : traffic.takeDoorEvents()) {
+                        if (!e.arrive) {
+                            traffic.driverBoarded(e.car);
+                        }
+                    }
+                }
+                if (people.hasModels()) {
+                    static bool peopleStarted = false;
+                    if (!peopleStarted) {
+                        peopleStarted = true;
+                        if (g_peopleShow) {
+                            people.showcase(g_peopleShowAt);
+                        } else if (g_testPeople >= 0) {
+                            people.prefill(300, timeOfDay.hour);
+                        }
+                    }
+                    int pw = 0;
+                    int ph = 0;
+                    SDL_GetWindowSize(window, &pw, &ph);
+                    const float pAspect = ph > 0 ? static_cast<float>(pw) / static_cast<float>(ph) : 16.0f / 9.0f;
+                    people.setViewer(tt::cameraProjection(params.camera, pAspect) * tt::cameraView(params.camera),
+                                     params.camera.eye, params.camera.target);
+                    std::vector<glm::vec3> spots;
+                    for (const tt::EventMarker& m : emergency.markers()) {
+                        spots.push_back(m.position);
+                    }
+                    if (!g_peopleShow) {
+                        // Ein-/Aussteigen: Verkehr meldet Autotüren, Leute melden eingestiegene Fahrer
+                        {
+                            std::vector<tt::People::CarDoor> doors;
+                            for (const tt::Traffic::DoorEvent& e : traffic.takeDoorEvents()) {
+                                doors.push_back({e.car, e.arrive, e.door, e.forward});
+                            }
+                            people.carDoors(doors);
+                        }
+                        // Einsätze: Leute dazu (Gestürzte, Dieb, Bewohner, Unfallbeteiligte)
+                        {
+                            std::vector<tt::People::EmergencyInfo> infos;
+                            for (const tt::EventMarker& m : emergency.markers()) {
+                                tt::People::EmergencyInfo e;
+                                e.id = m.id;
+                                e.kind = static_cast<int>(m.kind);
+                                e.ground = m.ground;
+                                e.outward = m.outward;
+                                e.focus = m.position - glm::vec3(0.0f, 2.5f, 0.0f);
+                                e.medicHere = m.medicHere;
+                                e.policeHere = m.policeHere;
+                                infos.push_back(e);
+                            }
+                            people.emergencies(infos, dt * g_simSpeed);
+                        }
+                        people.update(dt * g_simSpeed, timeOfDay.hour, allViews, spots);
+                        for (uint32_t car : people.takeBoarded()) {
+                            traffic.driverBoarded(car);
+                        }
+                        traffic.setZebraBusy(people.zebraBusy());
+                    } else {
+                        people.update(dt, timeOfDay.hour, {}, {});
+                    }
+                    for (auto& list : peopleData) {
+                        list.clear();
+                    }
+                    peopleBones.clear();
+                    people.buildDraw(peopleData, peopleBones, peopleSkinBase, 220.0f);
+                    for (size_t k = 0; k < peopleInstances.size() && k < peopleData.size(); ++k) {
+                        renderer.updateInstances(peopleInstances[k], peopleData[k]);
+                    }
+                    static float peopleReport = 5.0f;
+                    if ((g_testPeople >= 0 || g_peopleShow || g_peopleLog) && params.time > peopleReport) {
+                        peopleReport += 5.0f;
+                        std::fprintf(stderr, "[Leute] t=%.0f %s\n", params.time, people.stats().c_str());
+                    }
+                }
                 // Ampeln: leuchtende Lampe als Leuchtstern (auch tagsüber), nachts mit farbigem Schein
                 tt::g_watchStage = 24;
                 syncTrafficProps();
@@ -1942,6 +2134,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             tt::g_watchStage = 19;
             buildSites = construction.shaderSites(params.time);
             params.buildSites = buildSites;
+            params.bones = peopleBones;
 
             tt::g_watchStage = 20;
             renderer.drawFrame(params, scene, uiDrawData);
@@ -1985,6 +2178,8 @@ int main(int argc, char* argv[]) {
             styleTest = true;
         } else if (std::strcmp(argv[i], "--selectdemo") == 0) {
             g_selectDemo = true;
+        } else if (std::strcmp(argv[i], "--walktest") == 0) {
+            g_walkTest = true;
         } else if (std::strcmp(argv[i], "--roadtest") == 0) {
             g_roadTest = true;
         } else if (std::strcmp(argv[i], "--cities") == 0) {
@@ -2038,10 +2233,23 @@ int main(int argc, char* argv[]) {
             g_testCircles.emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr),
                                        std::strtof(argv[i + 3], nullptr), std::strtof(argv[i + 4], nullptr));
             i += 4;
+        } else if (std::strcmp(argv[i], "--peoplelog") == 0) {
+            g_peopleLog = true;
+        } else if (std::strcmp(argv[i], "--people") == 0 && i + 1 < argc) {
+            g_testPeople = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--peoplescene") == 0 && i + 1 < argc) {
+            g_peopleScene = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--peopleshow") == 0 && i + 2 < argc) {
+            g_peopleShow = true;
+            g_peopleShowAt = glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr));
+            i += 2;
         } else if (std::strcmp(argv[i], "--vehicleshow") == 0) {
             g_vehicleShow = true;
         } else if (std::strcmp(argv[i], "--lanes") == 0 && i + 3 < argc) {
             g_testLanes.emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr));
+            i += 3;
+        } else if (std::strcmp(argv[i], "--oneway") == 0 && i + 3 < argc) {
+            g_testOneWays.emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr));
             i += 3;
         } else if (std::strcmp(argv[i], "--junction") == 0 && i + 4 < argc) {
             g_testJunctions.push_back({glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr)), std::atoi(argv[i + 3]), std::atoi(argv[i + 4])});

@@ -208,6 +208,7 @@ bool Emergency::startEvent(EventKind kind, int hitIndex, glm::vec2 roadSpot, Lot
     e.baseY = h.baseY;
     e.topY = h.topY;
     const glm::vec2 front = h.center - h.axisY * h.halfSize.y;
+    e.front = front;
     switch (kind) {
     case EventKind::HouseFire:
         e.fire = 0.3f;
@@ -673,6 +674,17 @@ std::vector<EventMarker> Emergency::markers() const {
             status += (status.empty() ? "" : "\n") + line;
         }
         m.status = status;
+        if (e.kind == EventKind::CarCrash || e.kind == EventKind::IceFall) {
+            m.ground = glm::vec3(e.focus.x, e.baseY, e.focus.z);
+            if (e.kind == EventKind::IceFall) {
+                m.ground.y = e.focus.y - 0.5f;
+            }
+        } else {
+            m.ground = glm::vec3(e.front.x, e.baseY, e.front.y);
+        }
+        m.outward = -e.axisY;
+        m.medicHere = onScene(e, Service::Medic) > 0;
+        m.policeHere = onScene(e, Service::Police) > 0;
         out.push_back(std::move(m));
     }
     return out;

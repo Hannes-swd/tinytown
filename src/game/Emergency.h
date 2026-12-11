@@ -49,6 +49,12 @@ struct EventMarker {
     std::string status;        // z. B. "Feuerwehr unterwegs"
     bool unreachable = false;  // keine Wache in Reichweite
     float fire = 0.0f;         // 0..1
+    // Für die Leute (src/game/People): Ort am Boden (vor der Haustür bzw. Unfall-/Sturzstelle),
+    // Richtung von der Haustür nach draußen, und wer schon vor Ort ist
+    glm::vec3 ground{0.0f};
+    glm::vec2 outward{0.0f, 1.0f};
+    bool medicHere = false;
+    bool policeHere = false;
 };
 
 // Wache (Feuerwehr, Krankenhaus, Polizei) für Anzeige und Infofeld
@@ -105,6 +111,7 @@ private:
         EventKind kind = EventKind::HouseFire;
         glm::vec2 pos{0.0f};   // Ort am Boden (Haus-Mitte bzw. Unfallstelle)
         glm::vec3 focus{0.0f}; // wo es brennt / wohin gelöscht wird
+        glm::vec2 front{0.0f}; // vor der Haustür (Hausereignisse)
         uint32_t lot = 0;
         uint32_t house = 0;
         // Hausbox (für Flammen und Rauch)

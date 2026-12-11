@@ -194,6 +194,28 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
             p.line(x, 0.4f, x, 0.7f);
         }
         break;
+    case Icon::StreetWalk: // Straße mit Gehwegkanten außen
+        p.line(-0.45f, -0.85f, -0.45f, 0.85f);
+        p.line(0.45f, -0.85f, 0.45f, 0.85f);
+        p.line(0.0f, -0.6f, 0.0f, -0.3f);
+        p.line(0.0f, 0.3f, 0.0f, 0.6f);
+        p.fillRect(-0.92f, -0.85f, -0.7f, 0.85f, 0.03f);
+        p.fillRect(0.7f, -0.85f, 0.92f, 0.85f, 0.03f);
+        break;
+    case Icon::AvenueWalk:
+        p.line(-0.6f, -0.85f, -0.6f, 0.85f);
+        p.line(0.6f, -0.85f, 0.6f, 0.85f);
+        p.fillRect(-0.07f, -0.85f, 0.07f, 0.85f, 0.03f);
+        p.fillRect(-0.95f, -0.85f, -0.78f, 0.85f, 0.03f);
+        p.fillRect(0.78f, -0.85f, 0.95f, 0.85f, 0.03f);
+        break;
+    case Icon::Footpath: // Gehwegplatten
+        p.line(-0.35f, -0.85f, -0.35f, 0.85f);
+        p.line(0.35f, -0.85f, 0.35f, 0.85f);
+        for (float y : {-0.5f, 0.0f, 0.5f}) {
+            p.line(-0.35f, y, 0.35f, y);
+        }
+        break;
     case Icon::CurveMode: // geschwungene Linie mit runden Punkten
         p.arc(-0.35f, 0.15f, 0.45f, 180.0f, 360.0f);
         p.arc(0.55f, 0.15f, 0.45f, 0.0f, 180.0f);

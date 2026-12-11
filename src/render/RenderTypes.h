@@ -91,6 +91,9 @@ struct FrameParams {
     // Bauanimation: je Baustelle zwei vec4: (Mitte x/z, Achse x), (halbe Größe x/z, Baukante y, Boden y).
     // Im Grundriss wird oberhalb der Baukante nichts gezeichnet (Haus wächst von unten).
     std::span<const glm::vec4> buildSites;
+    // Skelett-Animation: Knochen-Matrizen aller Figuren, je Knochen 3 vec4 (Zeilen einer 3x4-Matrix,
+    // Instanz-Raum <- Bindungs-Pose). Höchstens Renderer::kMaxBones.
+    std::span<const glm::vec4> bones;
 };
 
 } // namespace tt

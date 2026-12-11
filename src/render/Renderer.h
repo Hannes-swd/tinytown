@@ -50,6 +50,13 @@ public:
     InstanceHandle createInstances(std::span<const InstanceData> data);
     void updateInstances(InstanceHandle handle, std::span<const InstanceData> data);
 
+    // Skelett-Modelle: Haut-Daten je Ecke (x = 4 Knochen-Indizes à 8 Bit, y = 4 Gewichte à 8 Bit).
+    // Liefert den Anfang im gemeinsamen Haut-Puffer; die Instanz trägt ihn in model[0].w,
+    // den Anfang ihrer Knochen in FrameParams::bones in model[1].w und markiert sich mit model[3].w = 2.
+    static constexpr uint32_t kMaxBones = 32768;
+    static constexpr uint32_t kMaxSkinVertices = 262144;
+    uint32_t addSkinVertices(std::span<const glm::uvec2> data);
+
     // Vom Fenster gemeldet; Swapchain wird beim nächsten Frame neu gebaut.
     void notifyResized() { m_resized = true; }
 
@@ -69,6 +76,7 @@ private:
         VkFence inFlight = VK_NULL_HANDLE;
         Buffer sceneUniforms;
         Buffer lights; // Punktlichter + Raster (shaders/lights.glsl)
+        Buffer bones;  // Knochen-Matrizen der Skelett-Modelle (shaders/skin.glsl)
         VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
     };
 
@@ -107,6 +115,8 @@ private:
     VkSampler m_shadowSampler = VK_NULL_HANDLE;
 
     Buffer m_paletteTable;
+    Buffer m_skinVertices;
+    uint32_t m_skinUsed = 0;
     VkDescriptorSetLayout m_setLayout = VK_NULL_HANDLE;
     VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
     VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;

@@ -1256,16 +1256,38 @@ void Ui::buildTrafficPanel(BuildTools& tools) {
         hint(buf);
         ImGui::Spacing();
         if (maxLanes(edge->type) <= 1) {
-            hint("Gassen haben in jeder Richtung genau eine Spur.");
+            hint(edge->oneWay ? "Einbahn-Gassen haben zwei Spuren in Fahrtrichtung."
+                              : "Gassen haben in jeder Richtung genau eine Spur.");
         } else {
-            std::snprintf(buf, sizeof(buf), "%d", edge->lanes);
-            const int step = stepperRow("lanes", "Spuren je Richtung", buf, edge->lanes > 1,
-                                        edge->lanes < maxLanes(edge->type), "Eine Spur weniger", "Eine Spur mehr");
+            std::snprintf(buf, sizeof(buf), "%d", edge->oneWay ? 2 * edge->lanes : edge->lanes);
+            const int step = stepperRow("lanes", edge->oneWay ? "Spuren (Einbahn)" : "Spuren je Richtung", buf,
+                                        edge->lanes > 1, edge->lanes < maxLanes(edge->type),
+                                        edge->oneWay ? "Zwei Spuren weniger" : "Eine Spur weniger",
+                                        edge->oneWay ? "Zwei Spuren mehr" : "Eine Spur mehr");
             if (step != 0) {
                 tools.setSelectedRoadLanes(edge->lanes + step);
             }
             hint("Mehr Spuren machen die Straße breiter; Grundstücke daneben werden zurückgeschnitten. "
                  "Langsame Fahrzeuge werden links überholt.");
+        }
+        // Einbahnstraße: an/aus, Richtung umdrehen
+        ImGui::Spacing();
+        {
+            const float w = (right - ImGui::GetCursorPosX() - 6.0f) * 0.5f;
+            if (pillButton("##oneway", "Einbahnstraße", edge->oneWay, w, 34.0f,
+                           edge->oneWay ? "Wieder in beide Richtungen befahrbar machen"
+                                        : "Nur noch in eine Richtung befahrbar (alle Spuren zeigen in eine Richtung)")) {
+                tools.setSelectedRoadOneWay(!edge->oneWay);
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::BeginDisabled(!edge->oneWay);
+            if (pillButton("##reverse", "Richtung umdrehen", false, w, 34.0f, "Autos fahren danach andersherum")) {
+                tools.reverseSelectedRoad();
+            }
+            ImGui::EndDisabled();
+        }
+        if (edge->oneWay) {
+            hint("Die Pfeile auf der Fahrbahn zeigen die Fahrtrichtung.");
         }
         ImGui::End();
         return;
@@ -1865,15 +1887,21 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
     switch (m_tab) {
     case Tab::Transport: {
         const bool roadTool = tools.tool() == Tool::Road;
-        const RoadType types[] = {RoadType::Alley, RoadType::Street, RoadType::Avenue};
-        const Icon icons[] = {Icon::Alley, Icon::Street, Icon::Avenue};
-        for (int i = 0; i < 3; ++i) {
+        const RoadType types[] = {RoadType::Alley,  RoadType::Street, RoadType::Avenue,
+                                  RoadType::Street, RoadType::Avenue, RoadType::Footpath};
+        const bool walks[] = {false, false, false, true, true, false};
+        const Icon icons[] = {Icon::Alley, Icon::Street, Icon::Avenue, Icon::StreetWalk, Icon::AvenueWalk, Icon::Footpath};
+        const char* names[] = {"Gasse", "Straße", "Hauptstraße", "Straße mit Gehweg", "Hauptstraße mit Gehweg", "Gehweg"};
+        for (int i = 0; i < 6; ++i) {
             ImGui::PushID(i);
-            if (tool("##road", icons[i], roadTool && tools.roadType() == types[i], roadTypeName(types[i]),
-                     "Linksklick setzt Punkte\nEnter / Rechtsklick = fertig  ·  rastet an Straßen und "
-                     "Grundstücken ein")) {
+            const char* help = i == 5 ? "Nur für Fußgänger, z. B. neben Straßen ohne Gehweg\nQuer über eine Straße "
+                                        "gezogen wird er zum Zebrastreifen (Autos warten)"
+                                      : "Linksklick setzt Punkte\nEnter / Rechtsklick = fertig  ·  rastet an Straßen und "
+                                        "Grundstücken ein";
+            if (tool("##road", icons[i], roadTool && tools.roadType() == types[i] && tools.roadSidewalk() == walks[i],
+                     names[i], help)) {
                 use(Tool::Road);
-                tools.setRoadType(types[i]);
+                tools.setRoadType(types[i], walks[i]);
             }
             ImGui::PopID();
         }
@@ -1892,6 +1920,20 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                     tools.setRoadLanes(n);
                 }
                 ImGui::PopID();
+            }
+        }
+        // Einbahnstraße: Fahrtrichtung = Zeichenrichtung (Gasse, Straße, Hauptstraße, auch mit Gehweg)
+        if (roadTool && isCarRoad(tools.roadType())) {
+            next();
+            vSeparator(kToolSize);
+            firstTool = true;
+            next();
+            const char* label = "Einbahn";
+            const float w = ImGui::CalcTextSize(label).x + 22.0f;
+            if (pillButton("##oneway", label, tools.roadOneWay(), w, kToolSize,
+                           "Einbahnstraße: Autos fahren nur in Zeichenrichtung (vom ersten zum letzten Punkt)\n"
+                           "Alle Spuren zeigen in eine Richtung. Später: Straße anklicken = umdrehen oder ausschalten")) {
+                tools.setRoadOneWay(!tools.roadOneWay());
             }
         }
         curveToggle();

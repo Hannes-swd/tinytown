@@ -84,6 +84,7 @@ struct VehicleView {
     float length = 4.2f;
     float width = 1.8f;
     bool braking = false;
+    float speed = 0.0f; // m/s
     int indicator = 0; // -1 Blinker links, +1 rechts, 0 aus
     bool siren = false; // Blaulicht blinkt
     uint32_t id = 0;
@@ -147,6 +148,25 @@ public:
     void refreshHeights(const RoadNetwork& roads);
     // Simulation; hour = Tageszeit (Berufsverkehr morgens/abends, nachts wenig)
     void update(float dt, float hour);
+
+    // Zebrastreifen (Index wie RoadNetwork::zebras()): busy = jemand geht darüber oder wartet am Rand.
+    // Autos halten dann vor dem Streifen, wenn sie noch bequem bremsen können.
+    void setZebraBusy(std::vector<uint8_t> busy) { m_zebraBusy = std::move(busy); }
+    // Ein-/Aussteigen (für People): ein abgestelltes Auto lässt jemanden aussteigen (arrive), ein Auto,
+    // das losfahren will und gesehen wird, wartet auf seinen Fahrer (arrive = false) bis driverBoarded().
+    // door = Tür auf der Bordsteinseite (Boden), forward = Fahrtrichtung.
+    struct DoorEvent {
+        uint32_t car = 0;
+        bool arrive = true;
+        glm::vec3 door{0.0f};
+        glm::vec3 forward{0.0f, 0.0f, 1.0f};
+    };
+    std::vector<DoorEvent> takeDoorEvents() {
+        std::vector<DoorEvent> out;
+        out.swap(m_doorEvents);
+        return out;
+    }
+    void driverBoarded(uint32_t car);
 
     // Test: feste Anzahl Fahrzeuge (statt automatisch nach Größe der Stadt), -1 = automatisch
     void setFixedCount(int count) { m_fixedCount = count; }
@@ -343,6 +363,8 @@ private:
         bool siren = false;   // Blaulicht an (am Einsatzort)
         float yaw = 0.0f;     // Unfallwagen: schräg gedreht (rad)
         bool inLane = false;  // steht auf der Fahrbahn statt am Bordstein
+        uint8_t driver = 0;   // 0 = ohne Fahrer-Figur, 1 = wartet auf den Fahrer, 2 = Fahrer ist eingestiegen
+        float driverWait = 0.0f;
     };
     struct Place {
         glm::vec2 pos{0.0f};
@@ -381,7 +403,9 @@ private:
     bool replan(Vehicle& v);
     bool access(glm::vec2 p, int& lane, float& s) const;
     bool trySpawn();                        // neues Fahrzeug außer Sicht am Bordstein
-    bool tryDepart();                       // ein lange stehendes Fahrzeug fährt wieder los
+    bool tryDepart(bool boardedOnly = false);
+    bool parkedDoor(const Parked& q, glm::vec3& door, glm::vec3& forward) const; // Bordstein-Tür
+    std::vector<DoorEvent> m_doorEvents;                       // ein lange stehendes Fahrzeug fährt wieder los
     void setupVehicle(Vehicle& v, int model); // Maße, Fahrverhalten, Farbe nach Katalog
     int pickModel(bool shopDest, bool alleyOk);
     // freier Platz am Bordstein nahe s (Fahrzeuglänge len), -1 = keiner
@@ -422,9 +446,18 @@ private:
     int laneSignal(int lane) const; // Ampel einer ankommenden Spur: -1 keine, 0 grün, 1 gelb, 2 rot
 
     std::vector<Seg> m_segs;
+    struct ZebraStop {
+        int zebra = 0;
+        float s = 0.0f;    // Mitte des Streifens auf der Spur
+        float half = 1.5f; // halbe Breite des Streifens
+    };
+    std::vector<std::vector<ZebraStop>> m_segZebras; // je Spur
+    std::vector<uint8_t> m_zebraBusy;
+    void buildZebraStops(const RoadNetwork& roads);
     std::vector<std::vector<int>> m_groups;           // Gruppe -> Spuren (nach laneIndex)
     std::map<std::pair<uint32_t, bool>, int> m_groupOf; // (Straße, vorwärts) -> Gruppe
-    std::map<uint32_t, std::pair<int, int>> m_edgeLanes; // Straße -> (äußere Spur a->b, äußere Spur b->a)
+    std::map<uint32_t, std::pair<int, int>> m_edgeLanes; // Straße -> (äußere Spur a->b, äußere Spur b->a; -1 = Einbahn)
+    std::map<uint32_t, std::pair<uint32_t, bool>> m_edgeSig; // Straße -> (Anfang a, Einbahn): geändert = Fahrzeuge darauf weg
     std::map<uint32_t, std::vector<int>> m_nodeConnectors;
     std::vector<std::vector<Entry>> m_entries; // je Stück: Fahrzeuge darauf (auch Hecks)
     std::vector<Vehicle> m_vehicles;

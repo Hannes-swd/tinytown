@@ -85,7 +85,8 @@ set(SHADER_INCLUDES
     shaders/common.glsl
     shaders/materials.glsl
     shaders/interior.glsl
-    shaders/lights.glsl)
+    shaders/lights.glsl
+    shaders/skin.glsl)
 
 set(SHADER_OUT_DIR ${CMAKE_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT_DIR})
@@ -135,6 +136,11 @@ add_executable(TinyTown
     src/city/RoadNetwork.cpp
     src/assets/Kit.h
     src/assets/Kit.cpp
+    src/assets/SkinnedModel.h
+    src/assets/SkinnedModel.cpp
+    src/game/People.h
+    src/game/People.cpp
+    src/game/PeopleScenes.cpp
     src/city/HouseStyle.h
     src/city/HouseStyle.cpp
     src/city/HouseBuilder.h

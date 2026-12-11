@@ -23,7 +23,7 @@ namespace tt {
 namespace {
 
 constexpr uint32_t kMagic = 0x56535454u; // "TTSV"
-constexpr uint32_t kVersion = 2;    // 2: Ruinen (Lot::ruins)
+constexpr uint32_t kVersion = 4;    // 2: Ruinen (Lot::ruins), 3: Gehwege an Straßen, 4: Einbahnstraßen
 constexpr uint32_t kOldestVersion = 1; // ältere Stände lassen sich noch laden
 const char* const kExtension = ".ttsave";
 
@@ -168,6 +168,12 @@ void io(Archive& a, RoadNetwork::Edge& e) {
     io(a, e.type);
     io(a, e.width);
     io(a, e.lanes);
+    if (a.version >= 3) {
+        io(a, e.sidewalk);
+    }
+    if (a.version >= 4) {
+        io(a, e.oneWay);
+    }
 }
 
 // --- Häuser ------------------------------------------------------------------
