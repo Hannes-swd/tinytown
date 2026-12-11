@@ -77,11 +77,11 @@ const std::vector<VehicleModel>& vehicleModels() {
         {"car_sports", "Sportwagen", VehicleKind::Car, 4.40f, 1.94f, 0.58f, 0.7f, 1.12f, 3.4f, false, 1.0f, sportColors()},
         {"car_classic", "Oldtimer", VehicleKind::Car, 4.40f, 1.78f, 0.72f, 0.5f, 0.8f, 1.4f, false, 1.0f, classicColors()},
         {"van_delivery", "Lieferwagen", VehicleKind::Van, 5.20f, 1.98f, 0.72f, 5.0f, 0.9f, 1.5f, false, 5.0f, deliveryColors()},
-        {"van_ambulance", "Rettungswagen", VehicleKind::Service, 6.00f, 2.10f, 0.78f, 0.5f, 0.95f, 1.6f, true, 1.0f, {{"Rettungswagen", 1}}},
+        {"van_ambulance", "Rettungswagen", VehicleKind::Service, 6.00f, 2.10f, 0.78f, 0.0f, 0.95f, 1.6f, true, 1.0f, {{"Rettungswagen", 1}}},
         {"truck_box", "Koffer-Lkw", VehicleKind::Truck, 7.60f, 2.45f, 1.08f, 2.0f, 0.8f, 1.0f, true, 4.0f, truckColors()},
         {"truck_garbage", "Müllwagen", VehicleKind::Truck, 8.40f, 2.50f, 1.08f, 0.8f, 0.7f, 0.9f, true, 1.0f, {{"Müllabfuhr", 1}}},
         {"truck_plow", "Winterdienst", VehicleKind::Truck, 8.00f, 2.50f, 1.08f, 1.2f, 0.7f, 0.9f, true, 1.0f, {{"Winterdienst", 1}}},
-        {"truck_fire", "Löschfahrzeug", VehicleKind::Service, 8.20f, 2.50f, 1.08f, 0.25f, 0.85f, 1.0f, true, 1.0f, {{"Feuerwehr", 1}}},
+        {"truck_fire", "Löschfahrzeug", VehicleKind::Service, 8.20f, 2.50f, 1.08f, 0.0f, 0.85f, 1.0f, true, 1.0f, {{"Feuerwehr", 1}}},
         {"bus_city", "Stadtbus", VehicleKind::Bus, 10.0f, 2.45f, 0.85f, 4.0f, 0.8f, 1.1f, true, 1.0f,
          {{"Bus gelb", 1}, {"Bus rot", 1}, {"Bus blau-weiß", 1}}},
     };
@@ -119,4 +119,16 @@ int pickVehiclePalette(const VehicleModel& model, float r) {
     return vehiclePaletteIndex(model.colors.back().palette);
 }
 
+} // namespace tt
+
+namespace tt {
+int vehicleModelIndex(const char* piece) {
+    const auto& all = vehicleModels();
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (std::string(all[i].piece) == piece) {
+            return static_cast<int>(i);
+        }
+    }
+    return 0;
+}
 } // namespace tt

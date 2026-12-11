@@ -15,6 +15,7 @@
 #include <ctime>
 #include <fstream>
 #include <map>
+#include <set>
 #include <type_traits>
 
 namespace tt {
@@ -22,7 +23,8 @@ namespace tt {
 namespace {
 
 constexpr uint32_t kMagic = 0x56535454u; // "TTSV"
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;    // 2: Ruinen (Lot::ruins)
+constexpr uint32_t kOldestVersion = 1; // ältere Stände lassen sich noch laden
 const char* const kExtension = ".ttsave";
 
 // ---------------------------------------------------------------------------
@@ -34,6 +36,7 @@ public:
     Archive(const uint8_t* data, size_t size) : m_in(data), m_size(size) {}
     bool reading() const { return m_out == nullptr; }
     bool ok() const { return m_ok; }
+    uint32_t version = kVersion; // Version der gelesenen Datei (ab dem Kopf gültig)
     size_t remaining() const { return m_size - m_pos; }
     void fail() { m_ok = false; }
     void raw(void* p, size_t n) {
@@ -119,6 +122,14 @@ void io(Archive& a, std::vector<T>& v) {
         if (!a.ok()) {
             return;
         }
+    }
+}
+template <class T>
+void io(Archive& a, std::set<T>& s) {
+    std::vector<T> v(s.begin(), s.end());
+    io(a, v);
+    if (a.reading()) {
+        s = std::set<T>(v.begin(), v.end());
     }
 }
 template <class K, class V>
@@ -241,6 +252,9 @@ void io(Archive& a, Lot& l) {
     io(a, l.shapes);
     io(a, l.facades);
     io(a, l.plaza);
+    if (a.version >= 2) {
+        io(a, l.ruins);
+    }
 }
 
 // --- Natur, Gelände, Verkehr -------------------------------------------------
@@ -314,10 +328,11 @@ struct CityData {
 };
 void io(Archive& a, CityData& c) {
     io(a, c.header);
-    if (!a.ok() || c.header.magic != kMagic || c.header.version != kVersion) {
+    if (!a.ok() || c.header.magic != kMagic || c.header.version < kOldestVersion || c.header.version > kVersion) {
         a.fail();
         return;
     }
+    a.version = c.header.version;
     io(a, c.view.target);
     io(a, c.view.yaw);
     io(a, c.view.pitch);
@@ -416,7 +431,7 @@ std::vector<SaveInfo> listSaves() {
             Archive a(data.data(), data.size());
             Header h;
             io(a, h);
-            info.valid = a.ok() && h.magic == kMagic && h.version == kVersion;
+            info.valid = a.ok() && h.magic == kMagic && h.version >= kOldestVersion && h.version <= kVersion;
             info.time = h.time;
             info.lots = h.lots;
             info.roads = h.roads;
@@ -497,7 +512,7 @@ bool loadCity(const std::filesystem::path& path, CityRefs& city, ViewState& view
     io(a, c);
     if (!a.ok()) {
         error = c.header.magic != kMagic       ? "Keine TinyTown-Datei"
-                : c.header.version != kVersion ? "Spielstand aus einer anderen Version"
+                : (c.header.version < kOldestVersion || c.header.version > kVersion) ? "Spielstand aus einer anderen Version"
                                                : "Datei ist beschädigt";
         return false;
     }

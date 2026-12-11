@@ -6,6 +6,7 @@
 #include "city/RoadNetwork.h"
 #include "game/BuildTools.h"
 #include "game/DayNight.h"
+#include "game/Emergency.h"
 #include "game/SaveGame.h"
 #include "game/Traffic.h"
 #include "render/RenderTypes.h"
@@ -14,6 +15,7 @@
 #include "ui/Icons.h"
 
 #include <SDL3/SDL.h>
+#include <glm/gtc/constants.hpp>
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
@@ -1006,7 +1008,25 @@ void Ui::buildSelectionPanel(BuildTools& tools, LotCollection& lots) {
         firstChip = false;
         chip(id, icon, text, tip);
     };
-    char buf[64];
+    char buf[96];
+
+    // Abgebrannt: nur Wiederaufbau (sofort oder automatisch nach einer Weile)
+    if (hit->ruin) {
+        header("Ruine");
+        hint("Das Haus ist abgebrannt, weil keine Feuerwehr rechtzeitig kam.");
+        const float left = m_emergency ? m_emergency->rebuildIn(ref.lot, ref.house) : -1.0f;
+        if (left >= 0.0f) {
+            std::snprintf(buf, sizeof(buf), "Wird in %d:%02d Min. von selbst neu gebaut", static_cast<int>(left) / 60,
+                          static_cast<int>(left) % 60);
+            hint(buf);
+        }
+        ImGui::Spacing();
+        if (cardButton("##rebuild", kAccent, "Jetzt wieder aufbauen")) {
+            lots.setRuin(ref.lot, ref.house, false);
+        }
+        ImGui::End();
+        return;
+    }
 
     // Öffentliche Gebäude: eigene Ausbaustufen statt Geschosse/Typwechsel
     if (const Lot* civicLot = lots.lot(ref.lot); civicLot && civicLot->civic != CivicType::None) {
@@ -1020,6 +1040,16 @@ void Ui::buildSelectionPanel(BuildTools& tools, LotCollection& lots) {
         std::snprintf(buf, sizeof(buf), "%.0f x %.0f m", hit->halfSize.x * 2.0f, hit->halfSize.y * 2.0f);
         flowChip("##a", Icon::Area, buf, "Grundfläche");
         flowChip("##s", Icon::Palette, lots.cityStyleName(hit->lot), "Stadt-Stil");
+        // Wachen: Einsatzbereich (Kreis am Boden) und Fahrzeuge
+        if (const StationInfo* st = m_emergency ? m_emergency->station(ref.lot) : nullptr) {
+            std::snprintf(buf, sizeof(buf), "%.0f m", st->radius);
+            flowChip("##r", Icon::Area, buf, "Reichweite (Kreis am Boden). Ausbauen vergrößert sie.");
+            std::snprintf(buf, sizeof(buf), "%d / %d frei", st->vehicles - std::min(st->busy, st->vehicles), st->vehicles);
+            flowChip("##v", civicLot->civic == CivicType::FireStation ? Icon::Fire
+                            : civicLot->civic == CivicType::Hospital  ? Icon::Hospital
+                                                                       : Icon::Police,
+                     buf, "Einsatzfahrzeuge (mehr durch Ausbauen und größere Fläche)");
+        }
         ImGui::Spacing();
         ImGui::Spacing();
 
@@ -2445,5 +2475,117 @@ void Ui::buildGardenMarkers(BuildTools& tools, LotCollection& lots, const Camera
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Einsätze: Symbol über jedem Einsatzort (Tooltip mit Stand), Reichweite der ausgewählten Wache
+// ---------------------------------------------------------------------------
+void Ui::drawEmergencies(const BuildTools& tools, const LotCollection& lots, const Camera& camera, float windowW,
+                         float windowH) {
+    if (!m_emergency || windowW <= 0.0f || windowH <= 0.0f) {
+        return;
+    }
+    (void)lots;
+    const glm::mat4 viewProj = cameraProjection(camera, windowW / windowH) * cameraView(camera);
+    auto project = [&](glm::vec3 p, ImVec2& out, bool strict) {
+        const glm::vec4 clip = viewProj * glm::vec4(p, 1.0f);
+        if (clip.w <= 0.1f) {
+            return false;
+        }
+        const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+        if (strict && (std::abs(ndc.x) > 1.05f || std::abs(ndc.y) > 1.05f)) {
+            return false;
+        }
+        out = ImVec2((ndc.x * 0.5f + 0.5f) * windowW, (ndc.y * 0.5f + 0.5f) * windowH);
+        return true;
+    };
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    auto serviceColor = [](Service s, float a) {
+        return s == Service::Fire    ? ImGui::GetColorU32(rgb(0.86f, 0.18f, 0.12f, a))
+               : s == Service::Medic ? ImGui::GetColorU32(rgb(0.15f, 0.62f, 0.38f, a))
+                                     : ImGui::GetColorU32(rgb(0.16f, 0.36f, 0.82f, a));
+    };
+
+    // Reichweite der ausgewählten Wache: halbdurchsichtige Fläche am Boden mit kräftigem Rand
+    if (tools.selected()) {
+        if (const StationInfo* st = m_emergency->station(tools.selected()->lot)) {
+            constexpr int kSeg = 96;
+            std::vector<ImVec2> ring;
+            bool all = true;
+            for (int k = 0; k < kSeg; ++k) {
+                const float a = glm::two_pi<float>() * static_cast<float>(k) / static_cast<float>(kSeg);
+                const glm::vec3 p(st->position.x + std::cos(a) * st->radius, st->baseY + 0.3f,
+                                  st->position.y + std::sin(a) * st->radius);
+                ImVec2 s;
+                if (project(p, s, false)) {
+                    ring.push_back(s);
+                } else {
+                    all = false;
+                    ring.push_back(ImVec2(-1e5f, -1e5f));
+                }
+            }
+            if (all) {
+                draw->AddConvexPolyFilled(ring.data(), kSeg, serviceColor(st->service, 0.16f));
+            }
+            for (int k = 0; k < kSeg; ++k) {
+                const ImVec2 a = ring[static_cast<size_t>(k)];
+                const ImVec2 b = ring[static_cast<size_t>((k + 1) % kSeg)];
+                if (a.x > -1e4f && b.x > -1e4f && (k / 3) % 2 == 0) { // gestrichelt
+                    draw->AddLine(a, b, serviceColor(st->service, 0.9f), 3.0f);
+                }
+            }
+            ImVec2 c;
+            if (project(glm::vec3(st->position.x, st->baseY + 0.3f, st->position.y), c, true)) {
+                draw->AddCircleFilled(c, 5.0f, serviceColor(st->service, 0.95f), 16);
+            }
+        }
+    }
+
+    // Einsatzorte
+    const ImU32 paper = ImGui::GetColorU32(rgb(0.98f, 0.97f, 0.95f));
+    const ImU32 ink = ImGui::GetColorU32(kBlack);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const float t = static_cast<float>(ImGui::GetTime());
+    for (const EventMarker& m : m_emergency->markers()) {
+        ImVec2 c;
+        const float d = glm::distance(m.position, camera.eye);
+        if (d > 450.0f || !project(m.position, c, true)) {
+            continue;
+        }
+        const float s = std::clamp(80.0f / d, 0.65f, 1.25f);
+        const float r = 15.0f * s;
+        const bool fire = m.kind == EventKind::HouseFire || m.kind == EventKind::ChimneyFire;
+        const bool medic = m.kind == EventKind::Medical || m.kind == EventKind::IceFall;
+        const Service svc = fire ? Service::Fire : medic ? Service::Medic : m.kind == EventKind::CarCrash ? Service::Fire : Service::Police;
+        // pulsierender Ring, damit man den Einsatz in der Stadt findet
+        const float pulse = std::fmod(t * 0.8f, 1.0f);
+        draw->AddCircle(c, r * (1.0f + pulse * 0.9f), serviceColor(svc, 0.7f * (1.0f - pulse)), 32, 2.5f);
+        draw->AddCircleFilled(ImVec2(c.x + 1.0f, c.y + 2.0f), r, IM_COL32(0, 0, 0, 70), 32);
+        draw->AddCircleFilled(c, r, m.unreachable ? ImGui::GetColorU32(rgb(0.85f, 0.84f, 0.82f)) : paper, 32);
+        draw->AddCircle(c, r, serviceColor(svc, 1.0f), 32, 2.2f);
+        if (m.kind == EventKind::CarCrash) {
+            // Warndreieck mit Ausrufezeichen
+            const float h = r * 0.62f;
+            draw->AddTriangleFilled(ImVec2(c.x, c.y - h), ImVec2(c.x + h * 1.05f, c.y + h * 0.75f),
+                                    ImVec2(c.x - h * 1.05f, c.y + h * 0.75f), serviceColor(Service::Fire, 1.0f));
+            draw->AddRectFilled(ImVec2(c.x - 1.4f * s, c.y - h * 0.35f), ImVec2(c.x + 1.4f * s, c.y + h * 0.3f), paper);
+            draw->AddCircleFilled(ImVec2(c.x, c.y + h * 0.52f), 1.6f * s, paper, 8);
+        } else {
+            const Icon icon = fire ? Icon::Fire : medic ? Icon::Hospital : Icon::Police;
+            drawIcon(draw, icon, c, r * 1.15f, serviceColor(svc, 1.0f));
+        }
+        if (m.unreachable) { // kleines rotes Ausrufezeichen: keine Wache in Reichweite
+            const ImVec2 b(c.x + r * 0.8f, c.y - r * 0.8f);
+            draw->AddCircleFilled(b, 6.5f * s, ImGui::GetColorU32(rgb(0.86f, 0.18f, 0.12f)), 16);
+            draw->AddRectFilled(ImVec2(b.x - 1.1f * s, b.y - 3.8f * s), ImVec2(b.x + 1.1f * s, b.y + 1.0f * s), paper);
+            draw->AddCircleFilled(ImVec2(b.x, b.y + 2.8f * s), 1.2f * s, paper, 8);
+        }
+        const float dx = mouse.x - c.x;
+        const float dy = mouse.y - c.y;
+        if (dx * dx + dy * dy < r * r && !ImGui::GetIO().WantCaptureMouse) {
+            tooltip(eventName(m.kind), m.status.empty() ? "Einsatz läuft" : m.status.c_str());
+        }
+        (void)ink;
+    }
+}
 
 } // namespace tt

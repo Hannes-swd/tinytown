@@ -7,6 +7,7 @@
 //                  um den sichtbaren Bereich, die mit der Kamera wandert; jede Flocke fällt und wird
 //                  oben wieder eingesetzt (in der Welt bleiben die Flocken dabei ruhig).
 //  obj.size.w = 3: Rauch. model[3] = Oberkante des Schornsteins, color.r = Phase, g = Zufall, b = Stärke.
+//  obj.size.w = 4: Baustaub/Einsatz-Effekte: model[3] = Lage, color = Deckkraft, Zufall, Größe, Art (vTint).
 
 layout(location = 0) in vec3 inPosition;
 layout(location = 3) in vec4 iModel0;
@@ -20,10 +21,12 @@ layout(location = 1) out vec3 vWorld;
 layout(location = 2) out float vAlpha;
 layout(location = 3) flat out float vKind; // 0 = Schnee, 1 = Rauch
 layout(location = 4) flat out float vSeed;
+layout(location = 5) flat out float vTint; // Baustaub-Art: 0..1 Staub..dunkler Rauch, 2..3 Flamme, -1 Wasser
 
 void main() {
     float t = scene.sunColor.w;
     vec3 cam = scene.cameraPos.xyz;
+    vTint = 0.0;
     vec3 center;
     float size;
     float alpha;
@@ -59,6 +62,7 @@ void main() {
         size = iColor.b;
         alpha = iColor.r;
         vKind = 2.0;
+        vTint = iColor.a;
     } else {
         // ---- Rauchwolke ----
         vec3 base = iModel3.xyz;

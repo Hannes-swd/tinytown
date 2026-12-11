@@ -38,5 +38,8 @@ const std::vector<VehicleModel>& vehicleModels();
 int pickVehiclePalette(const VehicleModel& model, float r);
 // Palettenindex über den Namen, -1 = unbekannt
 int vehiclePaletteIndex(const char* name);
+// Modellindex über den Bauteilnamen (z. B. "truck_fire"), 0 = unbekannt
+int vehicleModelIndex(const char* piece);
+// Einsatzfahrzeuge (Rettungswagen, Löschfahrzeug) haben Gewicht 0: sie fahren nur zu Einsätzen
 
 } // namespace tt

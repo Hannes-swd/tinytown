@@ -127,6 +127,7 @@ add_executable(TinyTown
     src/game/Traffic.cpp
     src/game/VehicleCatalog.h
     src/game/VehicleCatalog.cpp
+    src/game/Emergency.cpp
     src/game/SaveGame.h
     src/game/SaveGame.cpp
     src/game/Picking.h

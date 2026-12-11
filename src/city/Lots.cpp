@@ -476,6 +476,25 @@ void LotCollection::resetHouse(uint32_t lotId, uint32_t house) {
     }
 }
 
+bool LotCollection::setRuin(uint32_t lotId, uint32_t house, bool ruin) {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || it->second.civic != CivicType::None || house >= it->second.layout.houses.size()) {
+        return false;
+    }
+    Lot& lot = it->second;
+    if (ruin == (lot.ruins.count(house) > 0)) {
+        return false;
+    }
+    if (ruin) {
+        lot.ruins.insert(house);
+    } else {
+        lot.ruins.erase(house);
+        m_fresh.push_back({lotId, house}); // Wiederaufbau mit Bauanimation
+    }
+    rebuildMesh();
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Haus formen
 // ---------------------------------------------------------------------------
@@ -2794,6 +2813,78 @@ void LotCollection::rebuildMesh() {
                     box.halfSize = ph;
                     appendHouse(m_mesh, box, baseY);
                 }
+                continue;
+            }
+            if (lot.civic == CivicType::None && lot.ruins.count(static_cast<uint32_t>(houseIndex)) > 0) {
+                // Abgebrannt: verkohlte Außenmauern mit gezackter Oberkante, Schutt und Balken im Inneren
+                const float fullH = 3.0f * static_cast<float>(std::max(1, house.floors)) + 1.0f;
+                uint32_t rs = id * 2654435761u + static_cast<uint32_t>(houseIndex) * 40503u + 7u;
+                auto rf = [&rs] {
+                    rs = rs * 1664525u + 1013904223u;
+                    return static_cast<float>((rs >> 8) & 0xFFFF) / 65535.0f;
+                };
+                const glm::vec3 soot(0.17f, 0.15f, 0.14f);
+                const glm::vec3 scorched(0.32f, 0.29f, 0.27f);
+                const glm::vec3 charWood(0.12f, 0.09f, 0.07f);
+                float top = baseY + 1.0f;
+                const size_t stoneStart = m_mesh.vertices.size();
+                for (const auto& [pc, ph] : parts) {
+                    // Schuttboden
+                    appendOrientedBox(m_mesh, pc, house.axisX, house.axisY, ph - 0.1f, baseY, baseY + 0.35f, soot);
+                    for (int side = 0; side < 4; ++side) {
+                        const bool alongX = side < 2;
+                        const float sgn = (side % 2 == 0) ? -1.0f : 1.0f;
+                        const glm::vec2 dir = alongX ? house.axisX : house.axisY;
+                        const glm::vec2 nrm = alongX ? house.axisY : house.axisX;
+                        const float halfLen = alongX ? ph.x : ph.y;
+                        const float offN = (alongX ? ph.y : ph.x) - 0.14f;
+                        const int pieces = std::max(2, static_cast<int>(halfLen * 2.0f / 1.1f));
+                        const float w = halfLen * 2.0f / static_cast<float>(pieces);
+                        for (int k = 0; k < pieces; ++k) {
+                            const float along = -halfLen + w * (static_cast<float>(k) + 0.5f);
+                            float h = fullH * (0.25f + 0.55f * rf());
+                            if (k == 0 || k == pieces - 1) {
+                                h = std::max(h, fullH * 0.7f); // Ecken stehen länger
+                            }
+                            if (rf() < 0.12f) {
+                                h = 0.6f; // eingestürzt
+                            }
+                            const glm::vec2 c = pc + dir * along + nrm * (sgn * offN);
+                            appendOrientedBox(m_mesh, c, dir, nrm, glm::vec2(w * 0.5f + 0.01f, 0.14f), baseY,
+                                              baseY + h, rf() < 0.5f ? soot : scorched);
+                            top = std::max(top, baseY + h);
+                        }
+                    }
+                }
+                m_mesh.setMaterial(stoneStart, materialValue(Material::Stone));
+                // verkohlte Balken quer über dem Schutt
+                const size_t woodStart = m_mesh.vertices.size();
+                for (const auto& [pc, ph] : parts) {
+                    const int beams = 2 + static_cast<int>(rf() * 3.0f);
+                    for (int b = 0; b < beams; ++b) {
+                        const float ang = rf() * 3.14159f;
+                        const glm::vec2 d = house.axisX * std::cos(ang) + house.axisY * std::sin(ang);
+                        const glm::vec2 n(-d.y, d.x);
+                        const glm::vec2 c = pc + house.axisX * ((rf() - 0.5f) * ph.x) + house.axisY * ((rf() - 0.5f) * ph.y);
+                        const float len = std::min(ph.x, ph.y) * (0.5f + 0.4f * rf());
+                        const float y0 = baseY + 0.3f + 0.25f * static_cast<float>(b % 2);
+                        appendOrientedBox(m_mesh, c, d, n, glm::vec2(len, 0.11f), y0, y0 + 0.2f, charWood);
+                    }
+                }
+                m_mesh.setMaterial(woodStart, materialValue(Material::Wood));
+                HouseHit hit;
+                hit.lot = id;
+                hit.house = static_cast<uint32_t>(houseIndex);
+                hit.center = house.center;
+                hit.axisX = house.axisX;
+                hit.axisY = house.axisY;
+                hit.baseY = baseY;
+                hit.halfSize = house.halfSize;
+                hit.topY = top;
+                hit.type = house.type;
+                hit.floors = house.floors;
+                hit.ruin = true;
+                m_hits.push_back(hit);
                 continue;
             }
             if (lot.civic != CivicType::None) {

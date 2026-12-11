@@ -1254,16 +1254,22 @@ void RoadNetwork::applyHeights() {
     };
 
     // 2) Knotenhöhen: Stufe des Geländes, an Kreuzungen ein ebenes Stück
-    auto flatZone = [&](uint32_t node) {
+    // Ebenes Stück einer Straße am Knoten: mindestens bis dorthin, wo ihre Fahrbahn an der Kreuzungsfläche
+    // beginnt (bei breiten, schräg zusammentreffenden Straßen weit draußen), sonst entsteht dort eine Stufe
+    auto flatZone = [&](uint32_t node, uint32_t eid) {
         const Node& nd = m_nodes.at(node);
-        return nd.edges.size() >= 2 ? trimRadius(node) + 1.5f : 0.0f;
+        if (nd.edges.size() < 2) {
+            return 0.0f;
+        }
+        const Edge& e = m_edges.at(eid);
+        return std::max(trimRadius(node), edgeTrim(eid, e.a == node)) + 1.5f;
     };
     for (const auto& [nid, nd] : m_nodes) {
         float h = static_cast<float>(terrain.levelAt(nd.position)) * Terrain::kStep;
         for (uint32_t eid : nd.edges) {
             const Edge& e = m_edges.at(eid);
             const float len = m_profiles[eid].arcs.back();
-            const float s = e.a == nid ? std::min(flatZone(nid), len) : std::max(len - flatZone(nid), 0.0f);
+            const float s = e.a == nid ? std::min(flatZone(nid, eid), len) : std::max(len - flatZone(nid, eid), 0.0f);
             h = std::max(h, deckRamp(eid, s));
         }
         m_nodeHeights[nid] = h;
@@ -1291,16 +1297,30 @@ void RoadNetwork::applyHeights() {
         }
         const float ha = m_nodeHeights[e.a];
         const float hb = m_nodeHeights[e.b];
-        const float fa = flatZone(e.a);
-        const float fb = flatZone(e.b);
+        const float fa = flatZone(e.a, id);
+        const float fb = flatZone(e.b, id);
+        // Übergang zum Gelände: normal 10 m; ist die Straße zwischen den ebenen Stücken kürzer, teilen sich
+        // beide Enden den Rest (sonst würde das eine Ende das andere überschreiben)
         constexpr float kBlend = 10.0f;
+        const float gap = len - fa - fb;
+        const float blend = std::min(kBlend, gap * 0.5f);
+        // Reicht es nicht einmal für beide ebenen Stücke: gleichmäßige Rampe zwischen den Kreuzungskanten
+        const float ta = m_nodes.at(e.a).edges.size() >= 2 ? edgeTrim(id, true) : 0.0f;
+        const float tb = m_nodes.at(e.b).edges.size() >= 2 ? edgeTrim(id, false) : 0.0f;
         for (size_t i = 0; i < n; ++i) {
             const float s = pr.arcs[i];
-            const float wa = std::clamp(1.0f - (s - fa) / kBlend, 0.0f, 1.0f);
-            const float wb = std::clamp(1.0f - (len - s - fb) / kBlend, 0.0f, 1.0f);
             float h = pr.heights[i];
-            h = glm::mix(h, ha, wa);
-            h = glm::mix(h, hb, wb);
+            if (blend <= 0.05f) {
+                const float s0 = std::min(ta, len);
+                const float s1 = std::max(len - tb, s0);
+                const float t = s1 - s0 > 1e-3f ? std::clamp((s - s0) / (s1 - s0), 0.0f, 1.0f) : 0.5f;
+                h = glm::mix(ha, hb, t);
+            } else {
+                const float wa = std::clamp(1.0f - (s - fa) / blend, 0.0f, 1.0f);
+                const float wb = std::clamp(1.0f - (len - s - fb) / blend, 0.0f, 1.0f);
+                h = glm::mix(h, ha, wa);
+                h = glm::mix(h, hb, wb);
+            }
             pr.heights[i] = std::max(h, deckRamp(id, s));
         }
         for (const Span& sp : spans[id]) {

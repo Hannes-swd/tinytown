@@ -14,6 +14,7 @@ namespace tt {
 class VulkanContext;
 class BuildTools;
 class LotCollection;
+class Emergency;
 struct TimeOfDay;
 struct Camera;
 
@@ -50,6 +51,10 @@ public:
     void openCategory(int index);
     // Blickrichtung der Kamera am Boden (für die Skizze der Kreuzung im Kreuzungsfenster)
     void setViewForward(float x, float z) { m_viewX = x; m_viewZ = z; }
+    // Einsätze: Symbole über den Einsatzorten, Reichweite der ausgewählten Wache, Ruinen im Hausfenster
+    void setEmergency(const Emergency* emergency) { m_emergency = emergency; }
+    void drawEmergencies(const BuildTools& tools, const LotCollection& lots, const Camera& camera, float windowW,
+                         float windowH);
     ImDrawData* endFrame();
 
     // Spielstände: das Fenster stellt Anfragen, main führt sie aus und meldet das Ergebnis
@@ -95,6 +100,7 @@ private:
     double m_saveStatusTime = -100.0;
     std::string m_confirm;          // Rückfrage: "load:Name", "delete:Name", "new"
     SaveRequest m_saveRequest;
+    const Emergency* m_emergency = nullptr;
 };
 
 } // namespace tt

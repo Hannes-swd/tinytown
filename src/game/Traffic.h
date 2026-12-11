@@ -6,6 +6,7 @@
 
 #include <glm/glm.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -13,6 +14,10 @@
 #include <vector>
 
 namespace tt {
+
+// Test-Wachhund: wo die Simulation gerade steckt (nur zur Fehlersuche bei Hängern)
+inline std::atomic<int> g_watchStage{0};
+inline std::atomic<int> g_watchVehicle{-1};
 
 class RoadNetwork;
 class LotCollection;
@@ -80,6 +85,8 @@ struct VehicleView {
     float width = 1.8f;
     bool braking = false;
     int indicator = 0; // -1 Blinker links, +1 rechts, 0 aus
+    bool siren = false; // Blaulicht blinkt
+    uint32_t id = 0;
 };
 
 // Verkehrsschilder und Ampeln, die an den Kreuzungen stehen
@@ -149,6 +156,29 @@ public:
     // Ohne Kamera (Tests vor dem ersten Bild) gilt alles als unsichtbar.
     void setViewer(const glm::mat4& viewProj, glm::vec3 eye);
     bool isVisible(glm::vec3 p, float radius) const;
+
+    // --- Einsätze (Feuerwehr, Rettung, Polizei) ------------------------
+    // Einsatzfahrzeug fährt vom Bordstein nahe `from` (Wache) zum Bordstein nahe `to` und bleibt dort
+    // stehen, bis sendTo oder release. 0 = geht nicht (kein Weg, kein Platz).
+    uint32_t dispatch(int model, int palette, glm::vec2 from, glm::vec2 to, bool siren);
+    // Stehendes Einsatzfahrzeug fährt nach `to` und verschwindet dort (fährt in die Halle)
+    bool sendTo(uint32_t id, glm::vec2 to, bool siren);
+    enum class MissionState { Driving, Arrived, Gone };
+    MissionState missionState(uint32_t id) const;
+    // Lage eines Fahrzeugs (fahrend oder stehend); false = gibt es nicht mehr
+    bool vehiclePose(uint32_t id, glm::vec3& pos, glm::vec3& forward) const;
+    // Blaulicht eines stehenden Einsatzfahrzeugs an/aus
+    void setSiren(uint32_t id, bool on);
+    // Unfallwagen: steht schräg am Bordstein nahe `near`, bis release. 0 = kein Platz
+    uint32_t placeWreck(int model, int palette, glm::vec2 near, float yaw);
+    // Freigeben: das Fahrzeug verschwindet, sobald es länger niemand sieht
+    void release(uint32_t id);
+    // Zufälliger Punkt am Bordstein (Unfallort), möglichst außer Sicht; false = keiner
+    bool randomRoadSpot(glm::vec2& pos, bool unseenOnly);
+    // Nächster Punkt am Bordstein, den man von p aus erreicht (Haltepunkt der Einsatzfahrzeuge)
+    bool curbPoint(glm::vec2 p, glm::vec3& out) const;
+    std::string debugDescribe(uint32_t id) const; // Test: Zustand eines Fahrzeugs als Text
+    std::string debugStuck(float minStuck) const; // Test: alle, die länger stehen
 
     std::vector<VehicleView> views() const;
     // Kurzer Zustandsbericht (Test): Anzahl, wartend, feststeckend
@@ -283,6 +313,17 @@ private:
         float lineStop = 0.0f;  // wie lange schon an der Haltelinie gestanden
         float arrival = -1.0f;  // wann an der Haltelinie angekommen (Stop an allen Zufahrten)
         bool done = false;
+        // Einsatz: 1 = fährt zum Einsatzort (bleibt dort stehen), 2 = fährt heim (verschwindet in der Halle)
+        int mission = 0;
+        bool inLane = false;  // Einsatz ohne freien Bordstein: hält auf der Fahrbahn (zweite Reihe)
+        bool startInLane = false; // fährt aus der zweiten Reihe los (nicht vom Bordstein)
+        bool waitPass = false;    // wartet vor einem Abgestellten, bis der Gegenverkehr vorbei ist
+        float passLat = 0.0f;     // Blaulicht: seitliches Ausscheren an Rand-Autos vorbei (negativ = links)
+        float guardWait = 0.0f;   // wie lange die Kollisions-Sicherung schon bremst
+        float avoidK = 0.0f;      // wie weit das Ausweichen um Abgestellte schon eingeblendet ist (sanft beim Losfahren)
+        bool siren = false; // Blaulicht: Vorrang an Kreuzungen
+        float pull = 0.0f;    // fährt für ein Blaulicht-Fahrzeug an den Rand (0..1)
+        bool yielding = false; // hinter mir kommt ein Blaulicht
     };
     // Am Bordstein abgestelltes Fahrzeug (nimmt nicht am Verkehr teil, andere fahren außen herum)
     struct Parked {
@@ -298,6 +339,10 @@ private:
         float age = 0.0f;     // wie lange es schon steht
         float departAt = 60.0f; // ab dann darf es wieder losfahren
         float unseen = 0.0f;  // wie lange schon außerhalb des Blickfelds
+        bool mission = false; // Einsatzfahrzeug oder Unfallwagen: bleibt, bis der Einsatz es freigibt
+        bool siren = false;   // Blaulicht an (am Einsatzort)
+        float yaw = 0.0f;     // Unfallwagen: schräg gedreht (rad)
+        bool inLane = false;  // steht auf der Fahrbahn statt am Bordstein
     };
     struct Place {
         glm::vec2 pos{0.0f};
@@ -343,7 +388,23 @@ private:
     float freeCurbSpot(int lane, float s, float len, uint32_t ignoreId) const;
     float curbOffset(int lane, float width) const; // seitlicher Abstand zur Spurmitte beim Parken
     float avoidParked(int lane, float s, float width, uint32_t selfId) const; // Ausweichen um Parker (negativ = links)
+    static void parkedExtent(const Parked& q, float& rear, float& front); // Länge am Bordstein (auch schräg)
+    float parkedLat(const Parked& q) const;                                // seitlicher Abstand von der Spurmitte
+    float clearAhead(int lane, float s, uint32_t selfId) const;  // freier Bordstein vor s
+    float clearBehind(int lane, float s, uint32_t selfId) const; // freier Bordstein hinter s
+    bool curbFree(int lane, float from, float to, uint32_t selfId) const;
+    float passBlock(const Vehicle& v) const; // Abstand bis zum Halt vor einem Abgestellten (Gegenverkehr) oder 1e9
+    bool oncomingBlocks(const Vehicle& v, int lane, float zoneA, float zoneB, float need) const;
+    float sirenPassTarget(const Vehicle& v) const; // gewünschtes Ausscheren des Blaulichts
+    bool wouldHit(int index, float ds, float passLat, float pull, float avoidK = -1.0f) const;     // würde nach ds Metern in ein anderes Fahrzeug ragen
+    float curbLimit(int lane, float s, float width, uint32_t selfId, float ignoreFrom) const;
+    float freeCurbAnywhere(int lane, float target, float len, uint32_t selfId) const; // nächste echte Lücke
     void park(const Vehicle& v);
+    // Einsätze: Spur am Punkt und Gegenspur derselben Straße (Spur, Lage)
+    std::vector<std::pair<int, float>> bothSides(glm::vec2 p) const;
+    // kürzeste Fahrt von einem der Starts zu einem der Ziele; füllt route, s, startLane, destLane, destS
+    bool shortestMission(const std::vector<std::pair<int, float>>& starts, const std::vector<std::pair<int, float>>& dests,
+                         Vehicle& v, bool startOnCurb);
     void updateVisibility(float dt);
     void step(float dt);
     void updateSignals(float dt);

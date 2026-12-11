@@ -1,6 +1,7 @@
 #include "city/GardenAddons.h"
 
 #include "city/HouseStyle.h"
+#include "game/VehicleCatalog.h"
 #include "render/Materials.h"
 
 #include <glm/gtc/constants.hpp>
@@ -721,6 +722,11 @@ void vehicle(Site& s, float x, float z, bool along, float len, float wid, float 
     }
 }
 void fireTruck(Site& s, float x, float z, bool along, bool ladder) {
+    // Löschfahrzeug aus dem Fahrzeug-Kit (wie im Straßenverkehr, Leiter ist schon dabei), auf 7,4 m verkleinert
+    if (s.piece("truck_fire", x, z, along ? facing(1.0f, 0.0f) : facing(0.0f, -1.0f), 0.9f,
+                vehiclePaletteIndex("Feuerwehr"), 0.03f)) {
+        return;
+    }
     vehicle(s, x, z, along, 7.4f, 2.4f, 2.7f, kRed, 2.0f, 2.9f, kWhite, true);
     if (ladder) { // Drehleiter auf dem Dach
         for (float b : {-0.45f, 0.45f}) {
@@ -946,11 +952,15 @@ void policeParking(Site& s, int level, uint32_t seed) {
     parkingLines(s, spots, 2.8f, x0, -S + 0.3f, std::min(5.0f, S * 2.0f - 0.6f));
     const int cars = std::min(spots, level == 1 ? 2 : (level == 2 ? 4 : spots));
     const glm::vec3 livery = (seed % 2 == 0) ? kBlue : hex("#2e8b57");
+    const int policePal = vehiclePaletteIndex("Polizei");
     for (int i = 0; i < cars; ++i) {
         const float x = x0 + 2.8f * (static_cast<float>(i) + 0.5f);
+        // Modelle aus dem Fahrzeug-Kit (rückwärts eingeparkt, Front zur Fahrgasse), sonst einfache Kästen
         if (level >= 2 && i == 1) { // Mannschaftswagen
-            vehicle(s, x, -S + 3.0f, false, 5.2f, 2.0f, 2.3f, kWhite, 1.5f, 2.1f, livery, true);
-        } else {
+            if (!s.piece("van_minibus", x, -S + 2.85f, facing(0.0f, 1.0f), 1.0f, policePal, 0.03f)) {
+                vehicle(s, x, -S + 3.0f, false, 5.2f, 2.0f, 2.3f, kWhite, 1.5f, 2.1f, livery, true);
+            }
+        } else if (!s.piece("car_police", x, -S + 2.75f, facing(0.0f, 1.0f), 1.0f, policePal, 0.03f)) {
             vehicle(s, x, -S + 2.6f, false, 4.4f, 1.8f, 1.25f, kWhite, 2.2f, 1.6f, livery, true);
         }
     }

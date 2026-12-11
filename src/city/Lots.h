@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -66,6 +67,8 @@ struct Lot {
     std::map<uint32_t, FacadeEdits> facades;
     // Runder Platz (Kreis-Werkzeug): gepflastert, Brunnen in der Mitte, Bäume rundum, keine Häuser
     bool plaza = false;
+    // Abgebrannte Häuser (Index in layout.houses): stehen als verkohlte Ruine, bis sie neu gebaut werden
+    std::set<uint32_t> ruins;
 };
 
 class LotCollection {
@@ -155,6 +158,8 @@ public:
     // Zur nächsten Stufe ausbauen (muss in stageInfo(typ).next stehen)
     bool upgradeTo(uint32_t lot, uint32_t house, BuildingType type);
     // Ausbau zurücknehmen: wieder wie vom Haus-Algorithmus gebaut
+    // Haus abbrennen lassen (Ruine) bzw. wieder aufbauen (mit Bauanimation); false = gibt es nicht
+    bool setRuin(uint32_t lot, uint32_t house, bool ruin);
     void resetHouse(uint32_t lot, uint32_t house);
     // Wachsen von selbst: ein zufälliges Haus, das noch nicht ganz hoch ist, bekommt ein Geschoss;
     // ist es schon ganz hoch, wächst es manchmal mit einem Nachbarn zusammen
@@ -275,6 +280,7 @@ public:
         int floors = 1;
         int palette = 0;
         int piece = -1; // geformte Häuser: Teil (Flügel bzw. Block, siehe pieceCount), sonst -1
+        bool ruin = false; // abgebrannt
     };
     const std::vector<HouseHit>& houseHits() const { return m_hits; }
 
