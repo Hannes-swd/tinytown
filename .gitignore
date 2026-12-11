@@ -1,4 +1,14 @@
+# Build-Ordner (Visual Studio / CMake)
 build/
+build-*/
 out/
 .vs/
 *.user
+
+# Fremd-Downloads (Quaternius-Figuren, CC0) - nur zum Neubauen der Kits in Blender nötig.
+# Selbst herunterladen: https://quaternius.itch.io/universal-base-characters
+assets/external/
+
+# Blender-Logs und Sicherungen
+assets/kit/*_log.txt
+*.blend1
