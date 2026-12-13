@@ -256,7 +256,7 @@ bool Emergency::trigger(EventKind kind, glm::vec2 p, LotCollection& lots, Traffi
             continue;
         }
         if (kind == EventKind::Shoplifting &&
-            (hits[i].house >= lot->layout.houses.size() || lot->layout.houses[hits[i].house].shop == LotLayout::Side::None)) {
+            !lots.isShop(hits[i].lot, hits[i].house)) { // auch Blöcke des Blockrands
             continue;
         }
         const float d = glm::distance(hits[i].center, p);
@@ -374,7 +374,7 @@ void Emergency::updateEvent(Event& e, float dt, LotCollection& lots, Traffic& tr
     // Haus abgerissen oder umgebaut? Dann ist der Einsatz vorbei
     if (e.kind != EventKind::CarCrash) {
         const Lot* lot = lots.lot(e.lot);
-        if (!lot || e.house >= lot->layout.houses.size() || lot->ruins.count(e.house) > 0) {
+        if (!lot || !lots.hasHouse(e.lot, e.house) || lot->ruins.count(e.house) > 0) { // Häuser und Blöcke
             finish(e, traffic);
             return;
         }
@@ -614,8 +614,7 @@ void Emergency::update(float dt, float now, LotCollection& lots, Traffic& traffi
                 if (!lot || lot->civic != CivicType::None || h.ruin) {
                     continue;
                 }
-                const bool shop = h.house < lot->layout.houses.size() &&
-                                  lot->layout.houses[h.house].shop != LotLayout::Side::None;
+                const bool shop = lots.isShop(h.lot, h.house); // Häuser und Blöcke des Blockrands
                 if (kind == EventKind::Shoplifting && !shop) {
                     kind = EventKind::Burglary;
                 }

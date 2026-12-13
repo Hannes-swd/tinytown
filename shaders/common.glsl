@@ -12,6 +12,7 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 camUp;
     vec4 weather;     // xyz: Kameraziel (Mitte des Schneefalls), w: Schneefall-Stärke 0..1
     vec4 skyColor;    // rgb: Himmel/Dunst (linear), w: Dunst-Stärke
+    vec4 view;        // x: Sichtweite um das Kameraziel (dort Übergang in den Dunst), y: Dunst-Bezugsentfernung, z: Schattenradius
     vec4 build[48];   // Bauanimation: je Baustelle (Mitte x/z, Achse x), (halbe Größe, Baukante y, Boden y); Anzahl in screen.w
 } scene;
 

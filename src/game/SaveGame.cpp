@@ -23,7 +23,13 @@ namespace tt {
 namespace {
 
 constexpr uint32_t kMagic = 0x56535454u; // "TTSV"
-constexpr uint32_t kVersion = 4;    // 2: Ruinen (Lot::ruins), 3: Gehwege an Straßen, 4: Einbahnstraßen
+constexpr uint32_t kVersion = 12;   // 2: Ruinen (Lot::ruins), 3: Gehwege an Straßen, 4: Einbahnstraßen, 5: Kreisverkehr,
+                                    // 6: Leitungen (Strom/Wasser) an Straßen,
+                                    // 7: Blöcke des Blockrands in upgrades/facades/ruins (Schlüssel kBlockFlag | Nr.;
+                                    //    Format gleich, ältere Programme sollen solche Stände aber nicht laden),
+                                    // 8: Stadtwerte (Geld, Belegung der Häuser), 9: Einwohner je Haus statt Belegung,
+                                    // 10: Sandkasten (unbegrenztes Geld), 11: was je Teil bezahlt wurde (Abriss),
+                                    // 12: Haushalt (Steuersätze, Kredite)
 constexpr uint32_t kOldestVersion = 1; // ältere Stände lassen sich noch laden
 const char* const kExtension = ".ttsave";
 
@@ -173,6 +179,12 @@ void io(Archive& a, RoadNetwork::Edge& e) {
     }
     if (a.version >= 4) {
         io(a, e.oneWay);
+    }
+    if (a.version >= 5) {
+        io(a, e.ring);
+    }
+    if (a.version >= 6) {
+        io(a, e.utilities);
     }
 }
 
@@ -350,6 +362,27 @@ void io(Archive& a, CityData& c) {
     io(a, c.lots);
     io(a, c.nature);
     io(a, c.junctions);
+    if (a.version >= 8) {
+        io(a, c.view.money);
+        io(a, c.view.earned);
+        io(a, c.view.occupancy);
+        c.view.hasEconomy = a.ok();
+        c.view.occupancyIsFraction = a.version < 9;
+    }
+    if (a.version >= 10) {
+        io(a, c.view.sandbox);
+    }
+    if (a.version >= 11) {
+        io(a, c.view.paid);
+        c.view.hasPaid = a.ok();
+    }
+    if (a.version >= 12) {
+        for (float& t : c.view.taxes) {
+            io(a, t);
+        }
+        io(a, c.view.loans);
+        c.view.hasBudget = a.ok();
+    }
     uint32_t end = 0x444E45u; // "END": Datei vollständig
     io(a, end);
     if (end != 0x444E45u) {

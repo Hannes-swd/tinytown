@@ -24,10 +24,23 @@ enum class CivicType : uint8_t {
     Church,      // Kirche: Schiff, Turm mit Spitze, Querschiff, Apsis
     Library,     // Bibliothek: klassischer Bau mit Säulen
     Museum,      // Museum: hohe Säle, Säulenfront, Kuppel
+    // Versorgung (Strom, Wasser, Müll): Gebäude füllt die ganze Fläche, keine Hof-Plätze
+    PowerCoal,   // Heizkraftwerk: Kesselhaus, Schornsteine, Kohlenhalde, Kühlturm, Umspannwerk
+    PowerWind,   // Windpark: Windräder im Raster (mehr Fläche = mehr Windräder)
+    PowerSolar,  // Solarpark: Reihen von Solarmodulen (mehr Fläche = mehr Module)
+    WaterWorks,  // Wasserwerk: Pumpenhaus, Filterbecken, Wasserturm
+    WasteDepot,  // Müllhof: Halle, Container, Müllwagen; Verbrennung mit Schornstein
     Count
 };
 constexpr int kCivicTypes = static_cast<int>(CivicType::Count) - 1; // ohne None
 constexpr int kCivicMaxLevel = 3;
+
+// Was ein Versorgungsgebäude liefert
+enum class UtilityService : uint8_t { None, Power, Water, Waste };
+UtilityService utilityOf(CivicType type);
+// Leistung eines Versorgungsgebäudes: Strom/Wasser = Haushalte (Bedarfseinheiten), Müll = Müllwagen.
+// layout = Aufteilung der Fläche (Windräder und Solarmodule richten sich nach der Fläche)
+int civicCapacity(CivicType type, int level, const LotLayout& layout);
 
 struct CivicInfo {
     const char* name;

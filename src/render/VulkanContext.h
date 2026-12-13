@@ -11,6 +11,9 @@ struct SDL_Window;
 
 namespace tt {
 
+// Test (--novsync): Bilder sofort zeigen statt auf den Bildschirm zu warten (Bildrate messen)
+inline bool g_presentImmediate = false;
+
 // Besitzt Instance, Surface, Device und Swapchain.
 // Alles, was nur einmal pro Programm (oder pro Fenstergröße) existiert.
 class VulkanContext {

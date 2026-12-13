@@ -63,6 +63,8 @@ struct Camera {
     glm::vec3 eye{0.0f, 10.0f, 20.0f};
     glm::vec3 target{0.0f};
     float fovY = glm::radians(35.0f);
+    float nearZ = 0.5f; // Nah-/Fernebene: wachsen mit der Entfernung (weites Rauszoomen)
+    float farZ = 600.0f;
 };
 
 inline glm::mat4 cameraView(const Camera& camera) {
@@ -70,7 +72,7 @@ inline glm::mat4 cameraView(const Camera& camera) {
 }
 
 inline glm::mat4 cameraProjection(const Camera& camera, float aspect) {
-    glm::mat4 proj = glm::perspective(camera.fovY, aspect, 0.5f, 600.0f);
+    glm::mat4 proj = glm::perspective(camera.fovY, aspect, camera.nearZ, camera.farZ);
     proj[1][1] *= -1.0f; // Vulkan: Y zeigt im Bild nach unten
     return proj;
 }
@@ -87,6 +89,8 @@ struct FrameParams {
     glm::vec3 skyColor{0.10f, 0.07f, 0.16f}; // Hintergrund (linear)
     float snowfall = 1.0f; // Stärke des fallenden Schnees (0 = kein Schneefall)
     float haze = 1.0f;     // Winterdunst in der Ferne (0 = klar)
+    float viewRadius = 280.0f; // Sichtweite um das Kameraziel (Rand der Fern-Landschaft, dort Dunst)
+    float hazeFocus = 0.0f;    // Bezugsentfernung für den Dunst (0 = Abstand Kamera-Ziel)
     std::span<const PointLight> lights;
     // Bauanimation: je Baustelle zwei vec4: (Mitte x/z, Achse x), (halbe Größe x/z, Baukante y, Boden y).
     // Im Grundriss wird oberhalb der Baukante nichts gezeichnet (Haus wächst von unten).
@@ -94,6 +98,18 @@ struct FrameParams {
     // Skelett-Animation: Knochen-Matrizen aller Figuren, je Knochen 3 vec4 (Zeilen einer 3x4-Matrix,
     // Instanz-Raum <- Bindungs-Pose). Höchstens Renderer::kMaxBones.
     std::span<const glm::vec4> bones;
+    // Bodenhöhe um die Kamera (kGroundSide x kGroundSide Werte, Zeile für Zeile in z), damit Schneewehen
+    // am Fuß von Wänden auch in Senken und auf Terrassen am Boden liegen. groundInfo = (Ursprung x, Ursprung z,
+    // Zellgröße, Seitenlänge). Leer = keine Karte (Schneewehen dann auf absoluter Höhe 0).
+    std::span<const float> ground;
+    glm::vec4 groundInfo{0.0f};
+    // Übersichtskarte (Zufriedenheit, Sicherheit ...): kOverlaySide x kOverlaySide Werte 0..1 (< 0 = keine Angabe),
+    // Boden und Häuser werden danach rot-gelb-grün eingefärbt. overlayInfo wie groundInfo; leer = keine Karte.
+    std::span<const float> overlay;
+    glm::vec4 overlayInfo{0.0f};
 };
+
+constexpr uint32_t kGroundSide = 160;   // muss zu GROUND_CELLS in shaders/scene.frag passen
+constexpr uint32_t kOverlaySide = 96;
 
 } // namespace tt

@@ -25,6 +25,7 @@ layout(location = 7) flat in vec2 vRoomParams;
 layout(location = 8) flat in vec4 vRoomBox;
 layout(location = 9) flat in vec3 vRoomTangent;
 layout(location = 10) flat in vec3 vRoomOutward;
+layout(location = 11) flat in float vUnlit; // 1 = Haus ohne Strom
 
 // Was hinter einer Scheibe zu sehen ist (wird in main() berechnet)
 vec3 gInterior = vec3(0.0);
@@ -71,7 +72,13 @@ const vec2 kPoisson[16] = vec2[](
 float shadowFactor(vec3 worldPos, vec3 N, vec3 L, bool soft) {
     // Leicht entlang der Normalen versetzen gegen Schattenakne
     float slope = 1.0 - clamp(dot(N, L), 0.0, 1.0);
-    vec3 offsetPos = worldPos + N * (0.03 + 0.08 * slope);
+    // größere Schattenkarte (weit rausgezoomt) = gröbere Texel -> Versatz mitwachsen lassen
+    float texelScale = max(scene.view.z / 160.0, 1.0);
+    vec3 offsetPos = worldPos + N * ((0.03 + 0.08 * slope) * texelScale);
+    // weiche Schatten über viele grobe Texel: zur Sonne hin versetzen, sonst beschattet sich
+    // schräg beleuchteter Boden selbst (lila Fläche beim weiten Rauszoomen)
+    float texelWorld = 2.0 * scene.view.z * scene.screen.z;
+    offsetPos += L * (texelWorld * 4.0 * slope * clamp(texelScale - 1.0, 0.0, 1.0));
 
     vec4 lc = scene.lightViewProj * vec4(offsetPos, 1.0);
     vec3 p = lc.xyz / lc.w;
@@ -79,9 +86,12 @@ float shadowFactor(vec3 worldPos, vec3 N, vec3 L, bool soft) {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || p.z > 1.0) {
         return 1.0;
     }
+    // Am Rand der Schattenkarte weich ausblenden (weit rausgezoomt sonst harte Kante)
+    vec2 edgeD = abs(uv - 0.5) * 2.0;
+    float edgeFade = smoothstep(0.85, 1.0, max(edgeD.x, edgeD.y));
 
     if (!soft) {
-        return texture(shadowMap, vec3(uv, p.z));
+        return mix(texture(shadowMap, vec3(uv, p.z)), 1.0, edgeFade);
     }
 
     // Weiche Miniatur-Schatten: viele Proben, leicht gedreht pro Pixel
@@ -92,7 +102,7 @@ float shadowFactor(vec3 worldPos, vec3 N, vec3 L, bool soft) {
     for (int i = 0; i < 16; ++i) {
         sum += texture(shadowMap, vec3(uv + rot * kPoisson[i] * radius, p.z));
     }
-    return sum / 16.0;
+    return mix(sum / 16.0, 1.0, edgeFade);
 }
 
 // ---------------------------------------------------------------------------
@@ -112,6 +122,92 @@ float edgeMask(vec3 localPos, vec3 size, float width) {
 // Winter
 // ---------------------------------------------------------------------------
 
+// Bodenhöhe um die Kamera (Renderer: binding 6). info = (Ursprung x, Ursprung z, Zellgröße, Seitenlänge)
+layout(std430, set = 0, binding = 6) readonly buffer GroundData {
+    vec4 groundInfo;
+    float groundH[];
+};
+
+// Bodenhöhe unter einer Stelle (bilinear); ohne Karte oder außerhalb: 0
+float groundAt(vec2 p) {
+    float side = groundInfo.w;
+    if (side < 2.0) {
+        return 0.0;
+    }
+    vec2 g = (p - groundInfo.xy) / groundInfo.z - 0.5;
+    if (any(lessThan(g, vec2(0.0))) || any(greaterThan(g, vec2(side - 1.001)))) {
+        return 0.0;
+    }
+    ivec2 i = ivec2(floor(g));
+    vec2 f = g - vec2(i);
+    int n = int(side);
+    float h00 = groundH[i.y * n + i.x];
+    float h10 = groundH[i.y * n + i.x + 1];
+    float h01 = groundH[(i.y + 1) * n + i.x];
+    float h11 = groundH[(i.y + 1) * n + i.x + 1];
+    return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+}
+
+// Übersichtskarte (Zufriedenheit usw.) liegt im selben Puffer hinter den Höhen:
+// vec4 Kopf (Ursprung x, Ursprung z, Zellgröße, Seitenlänge) + Werte 0..1 (< 0 = keine Angabe).
+// Muss zu kGroundSide in src/render/RenderTypes.h passen.
+#define GROUND_CELLS (160 * 160)
+
+// x = Wert, y = Deckung (0 = keine Angabe)
+vec2 overlayAt(vec2 p) {
+    int o = GROUND_CELLS;
+    vec4 info = vec4(groundH[o], groundH[o + 1], groundH[o + 2], groundH[o + 3]);
+    float side = info.w;
+    if (side < 2.0) {
+        return vec2(0.0);
+    }
+    vec2 g = (p - info.xy) / info.z - 0.5;
+    if (any(lessThan(g, vec2(0.0))) || any(greaterThan(g, vec2(side - 1.001)))) {
+        return vec2(0.0);
+    }
+    ivec2 i = ivec2(floor(g));
+    vec2 f = g - vec2(i);
+    int n = int(side);
+    int b = o + 4;
+    float v[4] = float[4](groundH[b + i.y * n + i.x], groundH[b + i.y * n + i.x + 1], groundH[b + (i.y + 1) * n + i.x],
+                          groundH[b + (i.y + 1) * n + i.x + 1]);
+    float w[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    float sum = 0.0;
+    float wsum = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        if (v[k] >= 0.0) {
+            sum += v[k] * w[k];
+            wsum += w[k];
+        }
+    }
+    if (wsum < 1e-3) {
+        return vec2(0.0);
+    }
+    return vec2(sum / wsum, smoothstep(0.0, 0.6, wsum));
+}
+
+// Übersichtskarte über die fertige Farbe legen: rot (schlecht) - gelb - grün (gut), feine Linien alle 10 %
+vec3 applyOverlay(vec3 color, vec3 wp) {
+    vec2 ov = overlayAt(wp.xz);
+    if (ov.y <= 0.0) {
+        return color;
+    }
+    float v = clamp(ov.x, 0.0, 1.0);
+    vec3 bad = vec3(0.86, 0.20, 0.14);
+    vec3 mid = vec3(0.98, 0.80, 0.22);
+    vec3 good = vec3(0.22, 0.74, 0.34);
+    vec3 ramp = v < 0.5 ? mix(bad, mid, v * 2.0) : mix(mid, good, (v - 0.5) * 2.0);
+    float lum = dot(color, vec3(0.299, 0.587, 0.114));
+    // Helligkeit der Szene behalten (Formen bleiben lesbar), nachts etwas aufhellen
+    vec3 tinted = ramp * (0.55 + 0.6 * min(lum, 1.2));
+    // Linien gleicher Werte (wie Höhenlinien)
+    float band = v * 10.0;
+    float fw = max(fwidth(band), 1e-4);
+    float line = 1.0 - smoothstep(0.0, fw * 1.2, min(fract(band), 1.0 - fract(band)));
+    tinted *= 1.0 - 0.22 * line;
+    return mix(color, tinted, 0.8 * ov.y);
+}
+
 // Wie viel Schnee auf einer Fläche liegt: alles, was nach oben zeigt, mit unregelmäßigem Rand.
 // Ng = Flächennormale (ohne Relief).
 float snowCover(vec3 wp, vec3 Ng, int mat) {
@@ -127,7 +223,10 @@ float snowCover(vec3 wp, vec3 Ng, int mat) {
     float c = smoothstep(0.45, 0.62, up);
     // Schneewehen am Fuß von Mauern, Bordsteinen, Laternen (nicht an Türen und Läden)
     if (mat != MAT_WOOD && mat != MAT_PAINT) {
-        float foot = smoothstep(0.55, 0.05, wp.y - 0.16 + (big - 0.5) * 0.5) * (1.0 - abs(Ng.y));
+        // Höhe über dem Boden darunter (Senken, Terrassen, Hänge): etwas vor der Wand nachsehen, sonst läge
+        // die Probe in der Wand bzw. auf der höheren Terrasse dahinter
+        float ground = groundAt(wp.xz + normalize(Ng.xz + vec2(1e-4)) * 0.6);
+        float foot = smoothstep(0.55, 0.05, wp.y - ground - 0.16 + (big - 0.5) * 0.5) * (1.0 - abs(Ng.y));
         c = max(c, foot * 0.9);
     }
     if (mat == MAT_TURF) {
@@ -478,7 +577,11 @@ void main() {
     }
 
     // Lampenglas: tagsüber blass, nachts hell leuchtend
-    if (mat == MAT_EMISSIVE) {
+    // Licht-Code der Instanz: 1 = ohne Strom, 2..12 = Haus zu 0..10 Zehnteln bewohnt, +20 = ausgewählt
+    bool noPower = abs(vUnlit - 1.0) < 0.5;
+    float roomLit = vUnlit < 0.5 ? 0.55 : noPower ? 0.0 : clamp((mod(vUnlit, 20.0) - 2.0) / 10.0, 0.0, 1.0) * 0.9;
+    float roomShow = vUnlit > 19.5 ? 1.0 : 0.0;
+    if (mat == MAT_EMISSIVE && !noPower) { // ohne Strom bleibt die Lampe aus
         gEmission += albedo * (0.15 + 3.5 * scene.ambient.w);
     }
 
@@ -487,10 +590,13 @@ void main() {
 #ifdef FAST_GLASS
         float r = h12(vRoomOrigin.xz * 1.37 + vRoomOrigin.y * 3.1);
         float night = scene.ambient.w;
-        float lit = r > 0.45 ? 0.1 + 0.6 * night : 0.04;
-        gInterior = mix(vec3(0.05, 0.05, 0.06), vec3(1.0, 0.74, 0.45) * (0.4 + 1.2 * night), lit);
+        float lit = (1.0 - r < roomLit) ? 0.1 + 0.6 * max(night, roomShow) : 0.04;
+        gInterior = mix(vec3(0.05, 0.05, 0.06), vec3(1.0, 0.74, 0.45) * (0.4 + 1.2 * max(night, roomShow)), lit);
         gHasInterior = true;
 #else
+        gRoomUnlit = noPower ? 1.0 : 0.0;
+        gRoomLit = roomLit;
+        gRoomShow = roomShow;
         if (vRoomBox.w > 0.5) {
             gInterior = interiorColor(vWorldPos, vRoomOutward, vRoomTangent, scene.cameraPos.xyz, vRoomOrigin, vRoomParams,
                                       vRoomBox);
@@ -507,11 +613,15 @@ void main() {
 
     // ---- Winterdunst: die Ferne und der Rand des geladenen Geländes verschwimmen im Himmel ----
     float distCam = length(vWorldPos - scene.cameraPos.xyz);
-    float focus = length(scene.weather.xyz - scene.cameraPos.xyz);
-    float haze = (1.0 - exp(-max(distCam - focus * 0.6, 0.0) * 0.003)) * 0.45;
-    // endlose Welt: am Rand der geladenen Chunks (mind. ~290 m um den Blickpunkt) in den Dunst übergehen
-    float worldEdge = smoothstep(200.0, 280.0, length(vWorldPos.xz - scene.weather.xz));
+    float focus = scene.view.y;
+    // weit rausgezoomt: Dunst dünner (sonst verschwindet die ganze Stadt im Weiß)
+    float hazeDensity = 0.003 * 160.0 / max(focus, 160.0);
+    float haze = (1.0 - exp(-max(distCam - focus * 0.6, 0.0) * hazeDensity)) * 0.45;
+    // endlose Welt: am Rand der Fern-Landschaft in den Dunst übergehen
+    float R = scene.view.x;
+    float worldEdge = smoothstep(R * 0.7, R, length(vWorldPos.xz - scene.weather.xz));
     float fog = clamp(max(haze * scene.skyColor.w, worldEdge), 0.0, 1.0);
     color = mix(color, scene.skyColor.rgb, fog);
+    color = applyOverlay(color, vWorldPos); // Übersichtskarte nach dem Dunst: auch in der Ferne deutlich
     outColor = vec4(max(color, 0.0), 1.0);
 }

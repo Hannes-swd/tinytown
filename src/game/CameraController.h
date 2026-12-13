@@ -4,6 +4,7 @@
 
 #include <glm/glm.hpp>
 
+#include <algorithm>
 #include <functional>
 
 union SDL_Event;
@@ -40,6 +41,8 @@ public:
 
     Camera camera() const;
     float distance() const { return m_current.distance; }
+    // Sichtweite um das Kameraziel bei dieser Entfernung (Fern-Landschaft, Dunst-Rand, Fernebene)
+    static float viewRadius(float distance) { return std::max(700.0f, distance * 2.5f + 400.0f); }
     // Ziel-Ansicht (für den Spielstand)
     void view(glm::vec3& target, float& yaw, float& pitch, float& distance) const {
         target = m_goal.target;

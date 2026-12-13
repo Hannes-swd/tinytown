@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,6 +38,7 @@ enum class Tool {
     River,    // Fluss zeichnen (Punkte wie bei Straßen)
     RiverFill, // Fluss auffüllen (Pinsel: Klicken oder Ziehen)
     Circle,    // Kreisverkehr, Sternplatz oder runder Platz (Mitte klicken, Radius ziehen, klicken)
+    Utility,   // Leitung (Strom/Wasser) auf Straßen legen oder entfernen (Klicken oder Ziehen)
 };
 
 // Bau-Werkzeuge: Eingaben -> Änderungen an Straßen und Grundstücken.
@@ -128,6 +130,20 @@ public:
     std::string baseStatusText() const;
     // Warum die geplante Straße nicht gebaut werden kann (leer = alles in Ordnung)
     std::string problemText() const;
+
+    // --- Geld (siehe game/Budget.h) ---
+    // Reicht das Geld für cost? (nicht gesetzt: immer)
+    void setBudget(std::function<bool(double)> canAfford) { m_canAfford = std::move(canAfford); }
+    bool canAfford(double cost) const { return !m_canAfford || m_canAfford(cost); }
+    // Kosten der laufenden Planung (Straße, Grundstück, Fluss, Kreis; 0 = nichts geplant), ungefähr
+    double planCost() const { return m_planCost; }
+    bool planTooExpensive() const { return m_planCost > 0.0 && !canAfford(m_planCost); }
+    // Gelände und Flüsse haben keinen bleibenden Wert: Kosten der Aktionen seit dem letzten Aufruf
+    double takeExtraCost() {
+        const double c = m_extraCost;
+        m_extraCost = 0.0;
+        return c;
+    }
 
     // --- Haus formen: Block am ausgewählten Haus ------------------------------------------
     // Ein Block hat vier Ecken. Klick auf eine Ecke (oder die Mitte = ganzer Block) wählt sie aus; daran
@@ -227,6 +243,19 @@ public:
     // Ausgewählte Straße: Einbahnstraße an/aus bzw. Fahrtrichtung umdrehen; false = geht nicht
     bool setSelectedRoadOneWay(bool oneWay);
     bool reverseSelectedRoad();
+    // Ausgewählte Straße: Leitung (RoadNetwork::kUtilityPower/-Water) an/aus; false = keine Änderung
+    bool setSelectedRoadUtility(uint8_t bit, bool on);
+
+    // --- Leitungs-Werkzeug: über Straßen klicken/ziehen = Leitung verlegen (bzw. entfernen) ---------
+    void setUtilityTool(uint8_t bit, bool erase) {
+        setTool(Tool::Utility);
+        m_utilityBit = bit;
+        m_utilityErase = erase;
+    }
+    uint8_t utilityBit() const { return m_utilityBit; }
+    bool utilityErase() const { return m_utilityErase; }
+    // Leitung auf die Straße bei p legen (bzw. entfernen); false = keine Straße dort / keine Änderung
+    bool paintUtility(glm::vec2 p);
     // Nur für Screenshots: Fahrweg Nummer arrow (Reihenfolge von Traffic::arrows) hervorheben,
     // drag >= 0: Ziehen von Anfasser Nummer drag zum Anfasser Nummer dragTo zeigen
     void debugJunction(int hoverArrow, int drag, int dragTo);
@@ -239,11 +268,19 @@ public:
     const std::vector<LotLayout::GardenSlot>& previewSlots() const { return m_previewSlots; }
     float previewLift() const { return m_previewLift; } // Höhe des Geländes unter der Grundstücks-Vorschau
     // Nur für Screenshots: Grundstück "wird gerade gezeichnet" mit diesen Ecken (letzte = Mauszeiger)
-    void debugLotPreview(const std::vector<glm::vec2>& corners);
+    void debugLotPreview(const std::vector<glm::vec2>& corners, bool curved = false);
+    // Nur für Tests: Mauszeiger rasterweise um die Vorschau bewegen, Rechenzeit der Vorschau je Stelle (stderr)
+    void debugLotSweep(float radius, float step);
     // Nur für Tests: Straße bei from anfassen und nach to ziehen (wie mit der Maus)
     bool debugRoadDrag(glm::vec2 from, glm::vec2 to);
 
 private:
+    std::function<bool(double)> m_canAfford;
+    double m_planCost = 0.0;
+    double m_extraCost = 0.0;
+    std::string m_moneyProblem; // zuletzt zu teuer (bis zur nächsten bezahlbaren Aktion)
+    // Geld prüfen und ggf. als Grund merken: false = zu teuer
+    bool afford(double cost, std::string* problem = nullptr);
     enum class SnapKind {
         None,
         Road,       // auf Straßenmitte (Einmündung)
@@ -285,6 +322,8 @@ private:
     CircleKind m_circleKind = CircleKind::Roundabout;
     struct CirclePlan {
         std::vector<std::vector<glm::vec2>> roads; // Bögen des Rings und Arme
+        size_t ringParts = 0;                     // die ersten so viele Teile sind der Ring (Kreisverkehr)
+        glm::vec2 center{0.0f};
         std::vector<glm::vec2> plaza;              // Ecken des Platzes (leer = keiner)
         float radius = 0.0f;
         bool ok = true;
@@ -293,6 +332,14 @@ private:
     CirclePlan planCircle(CircleKind kind, glm::vec2 center, float radius) const;
     std::optional<glm::vec2> m_lotProblem; // Stelle, an der das geplante Grundstück im Wasser läge
     std::optional<glm::vec2> lotProblem(const std::vector<glm::vec2>& corners, const std::vector<bool>& curved = {}) const;
+    // Grundstück läge über einer Straße (Ecke auf der Fahrbahn, Straße teilt es) oder der Umriss
+    // überschneidet sich selbst: Vorschau rot, Setzen gesperrt
+    struct LotBlock {
+        glm::vec2 at{0.0f};
+        const char* reason = "";
+    };
+    std::optional<LotBlock> m_lotBlock;
+    std::optional<LotBlock> lotRoadProblem(const std::vector<glm::vec2>& corners, const std::vector<bool>& curved) const;
     bool m_painting = false;          // linke Maustaste gehalten (Natur verteilen)
     glm::vec2 m_lastPaint{1e9f, 1e9f};
     uint32_t m_plantCounter = 0;
@@ -477,6 +524,8 @@ private:
     Traffic* m_traffic = nullptr;
     uint32_t m_junction = 0;   // ausgewählte Kreuzung (Knoten), 0 = keine
     uint32_t m_roadSel = 0;    // ausgewählte Straße, 0 = keine
+    uint8_t m_utilityBit = 1;  // Leitungs-Werkzeug: welche Leitung (RoadNetwork::kUtilityPower/-Water)
+    bool m_utilityErase = false;
     int m_phase = -1;          // gezeigte Ampelphase, -1 = Fahrwege
     int m_arrowHover = -1;     // Fahrweg unter der Maus (Index in Traffic::arrows)
     int m_handleHover = -1;    // Anfasser unter der Maus (Index in Traffic::handles)

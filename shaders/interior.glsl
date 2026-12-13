@@ -262,6 +262,9 @@ int centerKind(int room, int i) {
 
 // Zimmer einrichten. rnd(n) liefert verschiedene Zufallswerte pro Fenster.
 float gSeed = 0.0;
+float gRoomUnlit = 0.0; // 1 = Haus ohne Strom: keine Lampe im Zimmer
+float gRoomLit = 0.55;  // Anteil der Zimmer mit Licht (bewohnt)
+float gRoomShow = 0.0;  // 1 = Haus ausgewählt: bewohnte Zimmer auch tagsüber hell
 float rnd(float n) { return h12(vec2(gSeed * 17.31 + n * 3.7, n * 1.13 + gSeed)); }
 
 // Nachbarwände an den beiden Enden einer Wand (Anfang = kleineres u, Ende = größeres u)
@@ -537,7 +540,7 @@ vec3 interiorColor(vec3 wp, vec3 N, vec3 T, vec3 camPos, vec3 origin, vec2 param
     float r2 = h12(vec2(roomId * 0.0291, 5.11));
     float r3 = h12(origin.zx * 0.77 + 9.0); // pro Fenster: Vorhang-Öffnung, Gardine
     int motif = shop ? ROOM_SHOP : int(r1 * 4.999);
-    bool lampOn = shop || r2 > 0.45;
+    bool lampOn = (shop || 1.0 - r2 < gRoomLit) && gRoomUnlit < 0.5;
     gSeed = h12(vec2(roomId * 0.0117, 3.3)) * 100.0;
 
     // Startpunkt und Richtung: erst im Fensterrahmen (x entlang der Fassade, z in den Raum) ...
@@ -557,7 +560,8 @@ vec3 interiorColor(vec3 wp, vec3 N, vec3 T, vec3 camPos, vec3 origin, vec2 param
     vec3 curtainCol = mix(vec3(0.55, 0.12, 0.10), vec3(0.20, 0.30, 0.45), step(0.5, r2)) * (0.6 + 0.6 * r1);
     float night = scene.ambient.w;
     float daylight = 0.55 * (1.0 - 0.85 * night);
-    float lamp = lampOn ? 0.5 + 0.9 * night : 0.0;
+    float lampNight = max(night, gRoomShow);
+    float lamp = lampOn ? 0.5 + 0.9 * lampNight : 0.0;
     if (!shop && abs(xn) > open) {
         float folds = 0.72 + 0.28 * sin(pw.x * 48.0 + r1 * 10.0);
         return curtainCol * folds * (daylight + lamp);
@@ -655,7 +659,7 @@ vec3 interiorColor(vec3 wp, vec3 N, vec3 T, vec3 camPos, vec3 origin, vec2 param
         float dist2 = dot(h - lampPos, h - lampPos);
         // größere Räume: etwas hellere Lampe, damit die Ecken nicht absaufen
         float size = clamp(max(gHalf.x, gHalf.y) / 2.0, 1.0, 2.0);
-        light += lampCol * (shop ? 1.4 : 0.9) * size * (1.0 + 1.6 * night) / (1.0 + dist2 * 0.35);
+        light += lampCol * (shop ? 1.4 : 0.9) * size * (1.0 + 1.6 * lampNight) / (1.0 + dist2 * 0.35);
     }
     float corner = smoothstep(0.0, 0.45, edgeDist);
     vec3 color = albedo * light * face * mix(0.45, 1.0, corner) + albedo * lampCol * emit * (0.6 + night);
@@ -664,6 +668,10 @@ vec3 interiorColor(vec3 wp, vec3 N, vec3 T, vec3 camPos, vec3 origin, vec2 param
     if (!shop && r3 > 0.78 && pw.y < floorBelow + 1.0) {
         float lace = 0.75 + 0.25 * step(0.5, fract(pw.x * 14.0 + pw.y * 14.0)) * step(0.5, fract(pw.x * 14.0 - pw.y * 14.0));
         color = mix(color, vec3(0.85, 0.83, 0.78) * (daylight + lamp * 0.6) * lace, 0.6);
+    }
+    // ausgewähltes Haus: bewohnte Zimmer leuchten auch tagsüber deutlich (warm), leere bleiben dunkel
+    if (gRoomShow > 0.5) {
+        color = lampOn ? color * 1.3 + lampCol * 0.45 : color * 0.35;
     }
     return color;
 }

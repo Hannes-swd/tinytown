@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <array>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,20 @@ struct ViewState {
     float pitch = 0.0f;
     float distance = 0.0f;
     float hour = 12.0f;
+    // Stadtwerte (ab Version 8; ältere Stände: hasEconomy = false)
+    bool hasEconomy = false;
+    double money = 0.0;
+    double earned = 0.0;
+    std::map<uint64_t, float> occupancy; // (Grundstück << 32 | Haus) -> Einwohner (Version 8: Belegung 0..1)
+    bool occupancyIsFraction = false;
+    bool sandbox = false; // ab Version 10
+    // Was je Teil bezahlt wurde (Budget.h partKey), ab Version 11; ältere Stände: hasPaid = false
+    bool hasPaid = false;
+    std::map<uint64_t, float> paid;
+    // Haushalt, ab Version 12
+    bool hasBudget = false;
+    std::array<float, 3> taxes{9.0f, 9.0f, 9.0f};
+    std::vector<float> loans; // je Kredit: Betrag, Rest, Rate pro Minute
 };
 
 struct SaveInfo {

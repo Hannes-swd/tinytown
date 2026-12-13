@@ -6,6 +6,7 @@
 #include "render/Materials.h"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 
@@ -878,6 +879,229 @@ Terrain::ChunkMesh Terrain::buildChunk(ChunkKey key) const {
         flushRun(cx0 + kChunkCells);
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Ferne Landschaft
+// ---------------------------------------------------------------------------
+
+float Terrain::farHeightAt(glm::vec2 p) const { return farHeightAt(p, std::nanf("")); }
+
+float Terrain::farHeightAt(glm::vec2 p, float knownEdge) const {
+    // Fein berechnet nur, wenn der Chunk und alle Nachbarn ihr geglättetes Feld schon haben:
+    // sonst würde jede Abfrage am Rand weitere Chunks nach außen erzeugen
+    const ChunkKey k = chunkOf(p);
+    bool fine = true;
+    for (int dz = -1; dz <= 1 && fine; ++dz) {
+        for (int dx = -1; dx <= 1 && fine; ++dx) {
+            auto it = m_chunks.find(key64(k.x + dx, k.z + dz));
+            fine = it != m_chunks.end() && it->second->fieldValid;
+        }
+    }
+    if (fine) {
+        return heightAt(p);
+    }
+    const float e = std::isnan(knownEdge) ? generatedRiverEdge(p) : knownEdge;
+    float h = static_cast<float>(generatedLevel(p, e)) * kStep;
+    if (e < kShore) {
+        h = std::min(h, riverBed(e));
+    }
+    return h;
+}
+
+Terrain::FarJob Terrain::startFar(glm::vec2 origin, float cell, int n, const std::function<bool(ChunkKey)>& loaded) const {
+    FarJob job;
+    job.origin = origin;
+    job.cell = cell;
+    job.n = n;
+    job.version = m_version;
+    // Zellen: bedeckt von Detail-Chunks?
+    job.covered.assign(static_cast<size_t>(n * n), 0);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            const glm::vec2 lo = origin + glm::vec2(static_cast<float>(i), static_cast<float>(j)) * cell + 0.01f;
+            const glm::vec2 hi = lo + glm::vec2(cell - 0.02f);
+            const ChunkKey a = chunkOf(lo);
+            const ChunkKey b = chunkOf(hi);
+            bool all = true;
+            for (int z = a.z; z <= b.z && all; ++z) {
+                for (int x = a.x; x <= b.x && all; ++x) {
+                    all = loaded({x, z});
+                }
+            }
+            job.covered[static_cast<size_t>(j * n + i)] = all ? 1 : 0;
+        }
+    }
+    // gezeichnet: nicht bedeckt, oder bedeckt mit einem nicht bedeckten Nachbarn (Ring gegen Ritzen)
+    job.drawn.assign(job.covered.size(), 0);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            bool d = !job.isCovered(i, j);
+            for (int dz = -1; dz <= 1 && !d; ++dz) {
+                for (int dx = -1; dx <= 1 && !d; ++dx) {
+                    const int x = i + dx;
+                    const int z = j + dz;
+                    d = x >= 0 && z >= 0 && x < n && z < n && !job.isCovered(x, z);
+                }
+            }
+            job.drawn[static_cast<size_t>(j * n + i)] = d ? 1 : 0;
+        }
+    }
+    const int nv = n + 1;
+    job.rn.assign(static_cast<size_t>((nv + 2) * (nv + 2)), 0.0f);
+    job.hs.assign(static_cast<size_t>(nv * nv), 0.0f);
+    job.es.assign(job.hs.size(), 400.0f);
+    return job;
+}
+
+bool Terrain::stepFar(FarJob& job, double budgetMs) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto over = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >= budgetMs; };
+    const int n = job.n;
+    const int nv = n + 1;
+    const int nr = nv + 2;
+    const float cell = job.cell;
+    const glm::vec2 origin = job.origin;
+    // Phase 0: Fluss-Rauschen einmal je Punkt (mit Rand); die Steigung kommt aus den Nachbarpunkten
+    while (job.phase == 0) {
+        const int j = job.row;
+        for (int i = 0; i < nr; ++i) {
+            job.rn[static_cast<size_t>(j * nr + i)] =
+                riverNoise(origin + glm::vec2(static_cast<float>(i - 1), static_cast<float>(j - 1)) * cell);
+        }
+        if (++job.row == nr) {
+            job.phase = 1;
+            job.row = 0;
+        }
+        if (over()) {
+            return false;
+        }
+    }
+    // Phase 1: Höhen und Flussabstand an den Gitterpunkten
+    const float wet = cell * 0.2f; // Flüsse schmaler als eine Zelle bleiben sichtbar
+    const float drop = 0.05f + cell * 0.001f; // knapp unter dem Detail-Gelände (Ring darunter fällt steil ab)
+    while (job.phase == 1) {
+        const int j = job.row;
+        for (int i = 0; i < nv; ++i) {
+            const glm::vec2 p = origin + glm::vec2(static_cast<float>(i), static_cast<float>(j)) * cell;
+            const size_t idx = static_cast<size_t>(j * nv + i);
+            bool used = false; // nur Punkte an gezeichneten Zellen brauchen eine Höhe
+            for (int dz = -1; dz <= 0 && !used; ++dz) {
+                for (int dx = -1; dx <= 0 && !used; ++dx) {
+                    const int x = i + dx;
+                    const int z = j + dz;
+                    used = x >= 0 && z >= 0 && x < n && z < n && job.drawn[static_cast<size_t>(z * n + x)] != 0;
+                }
+            }
+            if (!used) {
+                continue;
+            }
+            auto r = [&](int x, int z) { return job.rn[static_cast<size_t>((z + 1) * nr + x + 1)]; };
+            const glm::vec2 grad((r(i + 1, j) - r(i - 1, j)) / (2.0f * cell), (r(i, j + 1) - r(i, j - 1)) / (2.0f * cell));
+            const float halfWidth = 4.0f + 3.5f * valueNoise(p / 260.0f, m_seed + 5u);
+            float e = std::min(std::abs(r(i, j)) / std::max(glm::length(grad), 0.0007f) - halfWidth, 400.0f);
+            if (e < wet + cell * 0.5f) {
+                e = generatedRiverEdge(p); // nahe am Fluss: genau (Gitter-Steigung ist zu grob)
+            }
+            float h = farHeightAt(p, e);
+            if (e < wet) {
+                h = std::min(h, riverBed(e - wet));
+            }
+            // Punkte mitten im bedeckten Bereich (alle Nachbarzellen bedeckt) tief absenken
+            const bool inner = job.isCovered(i - 1, j - 1) && job.isCovered(i, j - 1) && job.isCovered(i - 1, j) &&
+                               job.isCovered(i, j);
+            job.hs[idx] = h - drop - (inner ? 3.0f : 0.0f);
+            job.es[idx] = e;
+        }
+        if (++job.row == nv) {
+            job.phase = 2;
+            job.row = 0;
+        }
+        if (over()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Terrain::ChunkMesh Terrain::finishFar(const FarJob& job) const {
+    ChunkMesh out;
+    const float grass = materialValue(Material::Grass);
+    const float water = materialValue(Material::Water);
+    const int n = job.n;
+    const int nv = n + 1;
+    const float cell = job.cell;
+    const glm::vec2 origin = job.origin;
+    const float wet = cell * 0.2f;
+    const float drop = 0.05f + cell * 0.001f;
+    const std::vector<float>& hs = job.hs;
+    const std::vector<float>& es = job.es;
+    MeshData& mesh = out.ground;
+    std::vector<uint32_t> vid(hs.size(), UINT32_MAX);
+    auto vertex = [&](int i, int j) {
+        const size_t idx = static_cast<size_t>(j * nv + i);
+        if (vid[idx] != UINT32_MAX) {
+            return vid[idx];
+        }
+        auto h = [&](int x, int z) {
+            x = std::clamp(x, 0, nv - 1);
+            z = std::clamp(z, 0, nv - 1);
+            return hs[static_cast<size_t>(z * nv + x)];
+        };
+        const glm::vec3 nrm = glm::normalize(glm::vec3(h(i - 1, j) - h(i + 1, j), 2.0f * cell, h(i, j - 1) - h(i, j + 1)));
+        glm::vec3 color = glm::mix(kRockColor, kGrassColor, glm::smoothstep(0.80f, 0.97f, nrm.y));
+        if (hs[idx] < -0.05f - drop) {
+            color = glm::mix(color, kMudColor, 0.8f);
+        }
+        const glm::vec2 p = origin + glm::vec2(static_cast<float>(i), static_cast<float>(j)) * cell;
+        vid[idx] = static_cast<uint32_t>(mesh.vertices.size());
+        mesh.vertices.push_back({glm::vec3(p.x, hs[idx], p.y), nrm, color, grass});
+        return vid[idx];
+    };
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            if (!job.drawn[static_cast<size_t>(j * n + i)]) {
+                continue;
+            }
+            const uint32_t a = vertex(i, j);
+            const uint32_t b = vertex(i, j + 1);
+            const uint32_t c = vertex(i + 1, j + 1);
+            const uint32_t d = vertex(i + 1, j);
+            mesh.indices.insert(mesh.indices.end(), {a, b, c, a, c, d});
+            // Wasser über Zellen mit Fluss (nur außerhalb der Detail-Chunks, die haben eigenes Wasser)
+            if (job.isCovered(i, j)) {
+                continue;
+            }
+            float emin = 1e9f;
+            for (int dz = 0; dz <= 1; ++dz) {
+                for (int dx = 0; dx <= 1; ++dx) {
+                    emin = std::min(emin, es[static_cast<size_t>((j + dz) * nv + i + dx)]);
+                }
+            }
+            if (emin < wet) {
+                MeshData& wm = out.water;
+                const auto base = static_cast<uint32_t>(wm.vertices.size());
+                for (int dz = 0; dz <= 1; ++dz) {
+                    for (int dx = 0; dx <= 1; ++dx) {
+                        const glm::vec2 q = origin + glm::vec2(static_cast<float>(i + dx), static_cast<float>(j + dz)) * cell;
+                        const float e = es[static_cast<size_t>((j + dz) * nv + i + dx)] - wet;
+                        const float shore = std::clamp(-e / 8.0f, 0.0f, 1.0f);
+                        wm.vertices.push_back({glm::vec3(q.x, kWaterLevel - drop, q.y), glm::vec3(0.0f, 1.0f, 0.0f),
+                                               glm::vec3(shore, 1.0f, 0.5f), water});
+                    }
+                }
+                wm.indices.insert(wm.indices.end(), {base, base + 2, base + 3, base, base + 3, base + 1});
+            }
+        }
+    }
+    return out;
+}
+
+Terrain::ChunkMesh Terrain::buildFar(glm::vec2 origin, float cell, int n,
+                                      const std::function<bool(ChunkKey)>& loaded) const {
+    FarJob job = startFar(origin, cell, n, loaded);
+    stepFar(job, 1e9);
+    return finishFar(job);
 }
 
 // ---------------------------------------------------------------------------

@@ -116,6 +116,27 @@ glm::vec2 pointAtArc(const Polyline& line, float s) {
     return line.back();
 }
 
+// Pfeil auf der Fahrbahn (Fahrtrichtung entlang der Linie), Mitte bei Bogenlänge s
+void appendArrow(MeshData& mesh, const Polyline& line, float s, float y) {
+    const float total = polylineLength(line);
+    if (total < 3.0f) {
+        return;
+    }
+    s = std::clamp(s, 1.2f, total - 1.2f);
+    Polyline shaft{pointAtArc(line, s - 1.1f)};
+    const Polyline inner = interiorPointsBetween(line, s - 1.1f, s + 0.1f);
+    shaft.insert(shaft.end(), inner.begin(), inner.end());
+    shaft.push_back(pointAtArc(line, s + 0.1f));
+    appendRibbon(mesh, shaft, 0.2f, y, kCenterLine);
+    const glm::vec2 base = pointAtArc(line, s + 0.1f);
+    const glm::vec2 tip = pointAtArc(line, s + 1.0f);
+    const glm::vec2 dir = glm::length(tip - base) > 1e-4f ? glm::normalize(tip - base) : glm::vec2(1.0f, 0.0f);
+    const glm::vec2 side(-dir.y, dir.x);
+    // beide Umlaufrichtungen, damit die Spitze von oben sicher sichtbar ist
+    appendFlatQuad(mesh, base + side * 0.4f, base - side * 0.4f, tip, tip, y, kCenterLine);
+    appendFlatQuad(mesh, base - side * 0.4f, base + side * 0.4f, tip, tip, y, kCenterLine);
+}
+
 void appendDashes(MeshData& mesh, const Polyline& line, float y, float width = 0.3f) {
     constexpr float kDash = 2.5f;
     constexpr float kGap = 3.0f;
@@ -233,8 +254,16 @@ uint32_t RoadNetwork::splitEdge(uint32_t edgeId, size_t segment, glm::vec2 point
 
     removeEdge(edgeId);
     const uint32_t mid = addNode(point);
-    addEdge(e.a, mid, std::move(first), e.type, e.lanes, e.sidewalk, e.oneWay);
-    addEdge(mid, e.b, std::move(second), e.type, e.lanes, e.sidewalk, e.oneWay);
+    uint32_t ids[2] = {0, 0};
+    int k = 0;
+    ids[k++] = addEdge(e.a, mid, std::move(first), e.type, e.lanes, e.sidewalk, e.oneWay);
+    ids[k++] = addEdge(mid, e.b, std::move(second), e.type, e.lanes, e.sidewalk, e.oneWay);
+    for (uint32_t id : ids) {
+        if (id != 0) {
+            m_edges.at(id).ring = e.ring; // Kreisverkehr bleibt Kreisverkehr
+            m_edges.at(id).utilities = e.utilities; // Leitungen laufen weiter
+        }
+    }
     return mid;
 }
 
@@ -298,15 +327,42 @@ bool RoadNetwork::setLanes(uint32_t edge, int lanes) {
     return true;
 }
 
+bool RoadNetwork::setUtilities(uint32_t edge, uint8_t bits) {
+    const auto it = m_edges.find(edge);
+    if (it == m_edges.end() || it->second.utilities == bits) {
+        return false;
+    }
+    it->second.utilities = bits;
+    ++m_utilityVersion;
+    return true;
+}
+
 bool RoadNetwork::setOneWay(uint32_t edge, bool oneWay) {
     auto it = m_edges.find(edge);
     if (it == m_edges.end() || !isCarRoad(it->second.type) || it->second.oneWay == oneWay) {
         return false;
     }
     it->second.oneWay = oneWay;
+    if (!oneWay) {
+        it->second.ring = false; // ohne Einbahn kein Kreisverkehr mehr
+    }
     rebuild();
     return true;
 }
+void RoadNetwork::markRing(glm::vec2 center, float radius) {
+    for (auto& [id, e] : m_edges) {
+        if (!e.oneWay || e.path.size() < 2) {
+            continue;
+        }
+        bool onCircle = true;
+        for (const glm::vec2& p : e.path) {
+            onCircle = onCircle && std::abs(glm::distance(p, center) - radius) < 0.6f;
+        }
+        e.ring = e.ring || onCircle;
+    }
+    rebuild();
+}
+
 
 bool RoadNetwork::reverseEdge(uint32_t edge) {
     auto it = m_edges.find(edge);
@@ -1123,6 +1179,18 @@ void RoadNetwork::rebuild() {
             appendStrip(m_flatMesh, left, right, kRoadHeight, style(e.type).surface);
         }
         m_flatMesh.setMaterial(mark, roadMaterial(e.type));
+        if (e.ring) {
+            // Kreisverkehr: Pfeile auf jeder Spur zeigen die Fahrtrichtung
+            for (int k = 0; k < lanesPerDirection(e); ++k) {
+                const Polyline lane = offsetPolyline(center, laneOffset(e, k));
+                const float total = polylineLength(lane);
+                const int count = std::max(1, static_cast<int>(total / 9.0f));
+                for (int i = 0; i < count; ++i) {
+                    appendArrow(m_flatMesh, lane, total * (static_cast<float>(i) + 0.5f) / static_cast<float>(count),
+                                kRoadHeight + 0.012f);
+                }
+            }
+        }
         if (e.oneWay && e.lanes > 1) {
             // Einbahnstraße, mehrspurig: nur gestrichelte Linien zwischen den Fahrstreifen (keine Mittellinie)
             for (int k = 1; k < 2 * e.lanes; ++k) {

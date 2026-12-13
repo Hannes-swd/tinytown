@@ -114,6 +114,8 @@ const char* activityName(Activity a) {
     case Activity::Kneel: return "hockt";
     case Activity::Hug: return "umarmt";
     case Activity::Sing: return "singt";
+    case Activity::Car: return "steigt ein/aus";
+    case Activity::Sled: return "rodelt";
     case Activity::Count: break;
     }
     return "?";
@@ -1047,12 +1049,9 @@ void People::carDoors(const std::vector<CarDoor>& doors) {
             const uint32_t n = nearestNode(door, 6.0f);
             if (n != UINT32_MAX) {
                 if (e.arrive) {
-                    // Aussteigen: steht kurz an der Tür, dann geht es weiter
-                    const glm::vec2 out = m_nodes[n].p - door;
-                    const float h = glm::length(out) > 0.1f ? headingOf(out) : headingOf(glm::vec2(e.forward.x, e.forward.z));
-                    Person p = makePerson(door, m_nodes[n].y, h, 0.1f);
-                    p.activity = Activity::Idle;
-                    p.timer = rnd(1.0f, 2.2f);
+                    // Aussteigen: Tür auf, geduckt heraus, Tür zu, dann geht es weiter
+                    Person p = makePerson(door, m_nodes[n].y, 0.0f, 0.1f);
+                    setCarDoor(p, e, true);
                     m_people.push_back(p);
                     ++m_exitCount;
                     handled = true;
@@ -1072,6 +1071,8 @@ void People::carDoors(const std::vector<CarDoor>& doors) {
                         const Place& d = m_places[static_cast<size_t>(best)];
                         Person p = makePerson(d.p, d.y, headingOf(-d.facing), 0.0f);
                         p.boardCar = e.car;
+                        setCarDoor(p, e, false);
+                        p.activity = Activity::Walk;
                         m_people.push_back(p);
                         Person& np = m_people.back();
                         startWalk(np, door, m_nodes[n].y, -1, false);
@@ -1088,6 +1089,77 @@ void People::carDoors(const std::vector<CarDoor>& doors) {
             m_boarded.push_back(e.car); // niemand zu sehen: fährt einfach los
         }
     }
+}
+
+void People::setCarDoor(Person& p, const CarDoor& e, bool exiting) const {
+    glm::vec2 f(e.forward.x, e.forward.z);
+    f = glm::length(f) > 1e-4f ? glm::normalize(f) : glm::vec2(0.0f, 1.0f);
+    // Tür-Punkt vom Verkehr: Bordsteinseite, etwas vor der Wagenmitte -> Mitte der Türöffnung liegt etwas dahinter
+    // Seite: rechts in Fahrtrichtung (wie Traffic::parkedDoor)
+    const glm::vec2 side(-f.y, f.x);
+    const glm::vec2 door(e.door.x, e.door.z);
+    p.carFwd = f;
+    p.carSide = side;
+    p.carSpot = door - f * 0.25f;
+    p.carExit = exiting;
+    p.carT = 0.0f;
+
+    p.companion = 0;
+    p.carCar = e.car;
+    if (exiting) {
+        p.activity = Activity::Car;
+        p.boarding = true;
+        p.hidden = true;
+        p.duck = 1.0f;
+        p.pos = p.carSpot - side * 0.85f;
+        p.heading = headingOf(side);
+    }
+}
+
+float People::carDoorOpen(const Person& p) {
+    if (p.activity != Activity::Car) {
+        return 0.0f;
+    }
+    if (p.carExit) {
+        return smooth01(p.carT / 0.55f) * (1.0f - smooth01((p.carT - 2.0f) / 0.6f));
+    }
+    return smooth01(p.carT / 0.6f) * (1.0f - smooth01((p.carT - 1.75f) / 0.6f));
+}
+
+bool People::watchPos(Activity a, uint32_t& id, glm::vec3& pos) const {
+    const Person* found = nullptr;
+    for (const Person& p : m_people) {
+        if (!p.gone && id != 0 && p.id == id) {
+            found = &p;
+        }
+    }
+    if (!found) {
+        for (const Person& p : m_people) {
+            if (!p.gone && p.activity == a) {
+                found = &p;
+                id = p.id;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        id = 0;
+        return false;
+    }
+    pos = glm::vec3(found->pos.x, found->y, found->pos.y);
+    return true;
+}
+
+std::vector<People::DoorState> People::doorStates() const {
+    std::vector<DoorState> out;
+    for (const Person& p : m_people) {
+        const float o = carDoorOpen(p);
+        const uint32_t car = p.carCar;
+        if (o > 0.01f && car != 0) {
+            out.push_back({car, o, glm::vec3(p.carSide.x, 0.0f, p.carSide.y)});
+        }
+    }
+    return out;
 }
 
 glm::vec3 People::companionHand(const Person& p) const {
@@ -1126,6 +1198,9 @@ void People::updateCompanion(Person& p, float dt) {
     const glm::vec3 hand = handWorld(p);
     const glm::vec2 h2(hand.x, hand.z);
     const glm::vec2 old = c.pos;
+    if (p.activity == Activity::Sled && p.riding) {
+        return; // fährt: das Rodeln setzt den Schlitten selbst
+    }
     c.y = p.y;
     if (p.companion == 1 && m_dog.mesh >= 0) {
         // Hund läuft an der Leine auf dem Weg voraus, bleibt stehen und schnüffelt, wenn sein Mensch steht
@@ -1190,6 +1265,15 @@ void People::updateCompanion(Person& p, float dt) {
             c.pos = front - nf * (m_sled.start.z * c.scale);
         }
         c.curSpeed = glm::length(c.pos - old) / std::max(dt, 1e-4f);
+        if (p.activity == Activity::Sled && m_terrain) { // am Hang: Schlitten liegt auf dem Gelände
+            const glm::vec2 f = dirOf(c.heading) * (0.45f * c.scale);
+            const float hf = groundAt(c.pos + f, p.y);
+            const float hb = groundAt(c.pos - f, p.y);
+            c.y = 0.5f * (hf + hb);
+            c.pitch = std::clamp(std::atan2(hb - hf, glm::length(f) * 2.0f), -0.6f, 0.6f);
+        } else {
+            c.pitch = 0.0f;
+        }
     }
 }
 
@@ -1202,6 +1286,10 @@ bool People::spawn(bool unseenOnly) {
         const uint32_t di = m_doors[static_cast<size_t>(irand(static_cast<int>(m_doors.size())))];
         const Place& d = m_places[di];
         if (glm::length(d.p - center) > kActiveRadius) {
+            continue;
+        }
+        // leere oder unglückliche Häuser: seltener kommt jemand heraus
+        if (m_doorWeight && rnd(0.0f, 1.0f) > m_doorWeight(d.p)) {
             continue;
         }
         const glm::vec3 wp(d.p.x, d.y + 1.0f, d.p.y);
@@ -1389,7 +1477,8 @@ void People::update(float dt, float hour, const std::vector<VehicleView>& cars, 
     // Niemand steckt im anderen: zu nahe Paare auseinanderschieben (Gehende geben nach, Stehende kaum)
     {
         auto pinned = [](const Person& q) {
-            return q.lying > 0.05f || q.activity == Activity::Hug || q.boarding || q.activity == Activity::Fallen;
+            return q.lying > 0.05f || q.activity == Activity::Hug || q.boarding || q.activity == Activity::Fallen ||
+                   q.activity == Activity::Sled;
         };
         for (size_t i = 0; i < m_people.size(); ++i) {
             Person& a = m_people[i];
@@ -1512,11 +1601,13 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
                 p.gone = true;
                 return;
             }
-            if (p.boardCar != 0) { // an der Autotür: kurz stehen, dann einsteigen
-                p.activity = Activity::Idle;
-                p.timer = rnd(0.8f, 1.5f);
+            if (p.boardCar != 0) { // an der Autotür: Tür auf, geduckt hinein, Tür zu
+                p.activity = Activity::Car;
+                p.carExit = false;
+                p.carT = 0.0f;
                 p.boarding = true;
                 p.hasLook = false;
+                p.path.clear();
                 break;
             }
             if (p.goalPlace >= 0) {
@@ -1614,6 +1705,25 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
                 }
             }
         }
+        // Spieler zu Fuß (Ego-Modus): wie ein Hindernis, dem man früh ausweicht; kommt er entgegen, rechts halten
+        if (m_player) {
+            const glm::vec2 d = *m_player - p.pos;
+            const float dl = glm::length(d);
+            const bool standing = glm::length(m_playerVel) < 0.3f;
+            const float range = 3.0f;
+            const float ahead = glm::dot(d, to);
+            const float lat = glm::dot(d, side);
+            const float clear = 0.9f;
+            if (dl < range && dl > 1e-3f && ahead > -0.1f && std::abs(lat) < clear + 0.3f) {
+                const float w = (range - dl) / range;
+                const bool oncoming = !standing && glm::dot(glm::normalize(m_playerVel), to) < -0.3f;
+                const float push = oncoming ? 1.0f : (lat > 0.0f ? -1.0f : 1.0f);
+                avoid += side * push * w * 2.0f * (clear + 0.3f - std::abs(lat));
+                if (std::abs(lat) < 0.55f && dl < 1.1f && p.stuckT < 2.5f) {
+                    wantSpeed *= std::clamp((dl - 0.5f) / 0.6f, 0.1f, 1.0f);
+                }
+            }
+        }
         if (glm::length(avoid) > 1.2f) {
             avoid = glm::normalize(avoid) * 1.2f;
         }
@@ -1671,6 +1781,49 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
         }
         break;
     }
+    case Activity::Car: {
+        // Zeiten passend zu carDoorOpen: Tür geht auf, dann geduckt heraus bzw. hinein, Tür geht zu
+        p.carT += dt;
+        const glm::vec2 inside = p.carSpot - p.carSide * 0.85f;
+        const glm::vec2 outside = p.carSpot + p.carSide * 0.05f;
+        float u = p.carExit ? std::clamp((p.carT - 0.55f) / 1.15f, 0.0f, 1.0f)
+                            : 1.0f - std::clamp((p.carT - 0.6f) / 1.0f, 0.0f, 1.0f);
+        if (!p.carExit && p.carT < 0.6f) { // erst noch an die Öffnung treten
+            const glm::vec2 to = outside - p.pos;
+            const float d = glm::length(to);
+            if (d > 0.02f) {
+                p.pos += to * std::min(1.0f, dt * 3.0f);
+            }
+            u = 1.0f;
+        } else {
+            const glm::vec2 np = inside + (outside - inside) * smooth01(u);
+            p.curSpeed = std::min(1.2f, glm::length(np - p.pos) / std::max(dt, 1e-4f));
+            p.pos = np;
+        }
+        p.hidden = u < 0.1f;
+        p.duck = 1.0f - smooth01((u - 0.45f) / 0.5f);
+        const float face = headingOf(p.carExit ? p.carSide : -p.carSide);
+        p.heading = wrapAngle(p.heading + std::clamp(wrapAngle(face - p.heading), -6.0f * dt, 6.0f * dt));
+        {
+            const glm::vec2 fw = dirOf(p.heading);
+            const glm::vec2 rw(-fw.y, fw.x);
+            p.carHandRight = glm::dot(p.carFwd, rw) > 0.0f; // Tür (vorn am Wagen) auf dieser Seite
+        }
+        if (p.carExit && p.carT > 2.7f) {
+            p.activity = Activity::Idle;
+            p.boarding = false;
+            p.hidden = false;
+            p.duck = 0.0f;
+            p.timer = rnd(0.3f, 1.2f);
+        } else if (!p.carExit && p.carT > 2.45f) {
+            p.gone = true; // eingestiegen, Tür zu (das Auto fährt los, siehe takeBoarded)
+            ++m_boardCount;
+            return;
+        }
+        break;
+    }
+    case Activity::Sled:
+        break; // das Ereignis Rodeln bewegt die Kinder
     case Activity::Window:
     case Activity::Chat:
     case Activity::Watch:
@@ -2190,6 +2343,21 @@ void People::posePerson(const Person& p, std::vector<glm::vec4>& bones) const {
         hipShift += R * (0.025f * std::sin(t * 0.8f));
         break;
     }
+    case Activity::Sled:
+        break;
+    case Activity::Car: {
+        // geduckt durch die Türöffnung, eine Hand an der Tür
+        const float d = p.duck;
+        crouch = 0.32f * d;
+        spineLean = -6.0f - 40.0f * d;
+        headPitch = -12.0f * d;
+        headYaw = 0.0f;
+        const float hs = p.carHandRight ? 1.0f : -1.0f;
+        glm::vec3& h = p.carHandRight ? handTargetR : handTargetL;
+        (p.carHandRight ? reachR : reachL) = true;
+        h = F * 0.32f + R * (hs * 0.30f) - U * (0.12f + 0.12f * d);
+        break;
+    }
     case Activity::Count:
         break;
     }
@@ -2230,6 +2398,11 @@ void People::posePerson(const Person& p, std::vector<glm::vec4>& bones) const {
         reachL = reachR = true;
         handTargetL = -U * 0.40f - R * 0.17f + F * 0.10f;
         handTargetR = -U * 0.40f + R * 0.17f + F * 0.10f;
+        if (p.activity == Activity::Sled) { // selbst rodeln: Schnur vorn mit beiden Händen
+            handTargetL = F * 0.34f - U * 0.22f - R * 0.08f;
+            handTargetR = F * 0.34f - U * 0.22f + R * 0.08f;
+            spineLean = -2.0f;
+        }
     }
 
     // Hocke: Knie und Hüfte beugen (Becken sinkt unten von selbst mit, siehe Beinhöhe)
@@ -2338,6 +2511,19 @@ void People::posePerson(const Person& p, std::vector<glm::vec4>& bones) const {
     composePose(sk, pose, bones);
 }
 
+void People::collectNear(glm::vec2 center, float radius, std::vector<glm::vec3>& out, std::vector<float>& feetY) const {
+    for (const Person& p : m_people) {
+        if (p.gone || p.hidden) {
+            continue;
+        }
+        if (glm::distance(p.pos, center) > radius) {
+            continue;
+        }
+        out.emplace_back(p.pos.x, p.pos.y, 0.28f * p.scale);
+        feetY.push_back(p.y);
+    }
+}
+
 void People::buildDraw(std::vector<std::vector<InstanceData>>& perMesh, std::vector<glm::vec4>& bones,
                        const std::vector<uint32_t>& skinBase, float maxDistance) const {
     if (!m_models) {
@@ -2372,6 +2558,9 @@ void People::buildDraw(std::vector<std::vector<InstanceData>>& perMesh, std::vec
         if (lie > 0.001f) { // auf den Rücken fallen (Drehung um die Füße)
             m = glm::rotate(m, glm::radians(88.0f) * lie, glm::normalize(glm::cross(rig.forward, rig.up)));
         }
+        if (std::abs(p.pitch) > 0.001f) { // auf dem Schlitten am Hang: vorn tiefer
+            m = glm::rotate(m, -p.pitch, glm::normalize(glm::cross(rig.forward, rig.up)));
+        }
         m = glm::scale(m, glm::vec3(p.scale));
         std::vector<int> parts = p.meshes;
         if (p.carry && p.bagMesh >= 0 && p.activity != Activity::Shovel && p.companion == 0) {
@@ -2386,6 +2575,9 @@ void People::buildDraw(std::vector<std::vector<InstanceData>>& perMesh, std::vec
         return true;
     };
     for (const Person& p : m_people) {
+        if (p.hidden) {
+            continue; // sitzt im Auto
+        }
         const glm::vec3 base(p.pos.x, p.y, p.pos.y);
         if (glm::length(base - m_eye) > maxDistance) {
             continue;
@@ -2405,6 +2597,9 @@ void People::buildDraw(std::vector<std::vector<InstanceData>>& perMesh, std::vec
             const Person::Companion& c = p.comp;
             glm::mat4 cm = glm::translate(glm::mat4(1.0f), glm::vec3(c.pos.x, c.y, c.pos.y));
             cm = glm::rotate(cm, c.heading, glm::vec3(0, 1, 0));
+            if (std::abs(c.pitch) > 0.001f) {
+                cm = glm::rotate(cm, c.pitch, glm::vec3(1, 0, 0)); // vorn tiefer
+            }
             cm = glm::scale(cm, glm::vec3(c.scale));
             const size_t cb = bones.size() / 3;
             poseProp(*pr, p, cm, bones);

@@ -16,6 +16,7 @@
 # (Abstände, Lichtkegel) – beide Stellen zusammen ändern. Die Ausgabe "TT_VEHICLE ..." listet sie.
 
 _VEHICLE_INFO = []  # (name, Länge, Breite, Scheinwerferhöhe)
+_CAR_DOORS = []     # Maße der Vordertür je Pkw (car_door_kit.py baut daraus die aufklappbare Tür)
 
 
 # ===========================================================================
@@ -410,6 +411,8 @@ def make_car(name, length, width, zb, r, wb, top, glass, light_z, b_pillars=(), 
     if extras:
         extras(p, dict(hw=hw, half=half, gw=gw, gwf=gwf, belt=belt, roof=roof, rt=rt, y_a=y_a, y_a2=y_a2,
                        y_c=y_c, y_c2=y_c2, hw_fn=hw_fn, zb=zb, r=r, wf=wf, wr=wr, yf=yf, yr=yr, light_z=light_z))
+    _CAR_DOORS.append(dict(name=name, hw_fn=hw_fn, gwf=gwf, y0=doors[0], y1=doors[1], zb=zb, belt=belt, roof=roof,
+                           y_a=y_a, y_a2=y_a2, y_c=y_c, y_c2=y_c2))
     _VEHICLE_INFO.append((name, length, width, light_z))
     return p.build(bevel=0.012)
 

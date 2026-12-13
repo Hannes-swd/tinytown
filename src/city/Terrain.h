@@ -121,6 +121,31 @@ public:
         MeshData water;
     };
     ChunkMesh buildChunk(ChunkKey key) const;
+    // Ferne Landschaft beim weiten Rauszoomen: grobes Gitter aus n x n Zellen à cell Metern ab origin.
+    // Zellen, die ganz von geladenen Detail-Chunks bedeckt sind (loaded), bleiben frei; ein Ring
+    // darum wird abgesenkt mitgezeichnet, damit an der Grenze keine Ritzen entstehen.
+    // Höhen: wo das Gelände schon fein berechnet ist, genau; sonst aus dem Rauschen (ohne Glättung).
+    ChunkMesh buildFar(glm::vec2 origin, float cell, int n, const std::function<bool(ChunkKey)>& loaded) const;
+    // Dasselbe in Häppchen über mehrere Bilder (kein Ruckeln): startFar, dann stepFar bis true, dann finishFar
+    struct FarJob {
+        glm::vec2 origin{0.0f};
+        float cell = 16.0f;
+        int n = 0;
+        uint32_t version = 0; // Geländestand beim Start (geändert = neu anfangen)
+        std::vector<uint8_t> covered, drawn;
+        std::vector<float> rn, hs, es;
+        int phase = 0;
+        int row = 0;
+        bool isCovered(int i, int j) const {
+            return i >= 0 && j >= 0 && i < n && j < n && covered[static_cast<size_t>(j * n + i)] != 0;
+        }
+    };
+    FarJob startFar(glm::vec2 origin, float cell, int n, const std::function<bool(ChunkKey)>& loaded) const;
+    bool stepFar(FarJob& job, double budgetMs) const; // true = fertig
+    ChunkMesh finishFar(const FarJob& job) const;
+    // Grobe Höhe für die Ferne (erzeugt keine Chunks)
+    float farHeightAt(glm::vec2 p) const;
+    float farHeightAt(glm::vec2 p, float knownRiverEdge) const; // Flussabstand schon bekannt
     // Chunks, deren Mesh sich seit dem letzten Aufruf geändert hat; leert die Liste
     std::vector<ChunkKey> takeDirtyChunks();
     uint32_t version() const { return m_version; }

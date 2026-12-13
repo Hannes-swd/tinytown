@@ -6,6 +6,8 @@
 
 #include "game/People.h"
 
+#include "city/Terrain.h"
+
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
@@ -21,6 +23,19 @@ constexpr float kPi = 3.14159265f;
 glm::vec2 dirOf(float heading) { return glm::vec2(std::sin(heading), std::cos(heading)); }
 float headingOf(glm::vec2 d) { return std::atan2(d.x, d.y); }
 glm::vec2 perp(glm::vec2 d) { return glm::vec2(-d.y, d.x); }
+float smooth01(float x) {
+    x = std::clamp(x, 0.0f, 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+float wrapAngle(float a) {
+    while (a > kPi) {
+        a -= 2.0f * kPi;
+    }
+    while (a < -kPi) {
+        a += 2.0f * kPi;
+    }
+    return a;
+}
 
 } // namespace
 
@@ -35,6 +50,7 @@ const char* sceneName(SceneKind k) {
     case SceneKind::SledRace: return "Schlittenrennen";
     case SceneKind::Carol: return "Saenger";
     case SceneKind::Crowd: return "Menschentraube";
+    case SceneKind::Sledding: return "Rodeln";
     case SceneKind::Count: break;
     }
     return "?";
@@ -121,6 +137,118 @@ int People::spawnFromDoor(glm::vec2 near, float radius, float childChance, bool 
 }
 
 glm::vec2 People::throwHand(const Person& p) const { return p.pos + dirOf(p.heading) * (0.3f * p.scale); }
+
+float People::groundAt(glm::vec2 p, float fallback) const {
+    return m_terrain ? m_terrain->heightAt(p) : fallback;
+}
+
+// Rodelhang suchen: Gelände fällt auf 3..18 m um mindestens 1 m, nicht zu steil, danach ein ebener Auslauf;
+// alles abseits von Straßen, Grundstücken und Wasser, Platz für drei Bahnen nebeneinander, unten ein Gehweg.
+bool People::findHill(glm::vec2 center, float radius, bool test, glm::vec2& top, glm::vec2& bottom, glm::vec2& runOut,
+                      uint32_t& node) const {
+    if (!m_terrain || !m_built) {
+        return false;
+    }
+    const Terrain& T = *m_terrain;
+    std::mt19937 rng(static_cast<uint32_t>(center.x * 13.0f + center.y * 7.0f) + static_cast<uint32_t>(m_sceneCount[0] * 31));
+    std::uniform_real_distribution<float> U01(0.0f, 1.0f);
+    auto clear = [&](glm::vec2 q) { return !m_built(q, 1.5f) && T.riverEdgeAt(q) > 1.5f; };
+    float best = -1e9f;
+    const int tries = test ? 400 : 160;
+    for (int i = 0; i < tries; ++i) {
+        const float a = U01(rng) * 6.2832f;
+        const float r = std::sqrt(U01(rng)) * radius;
+        const glm::vec2 p = center + glm::vec2(std::cos(a), std::sin(a)) * r;
+        const glm::vec2 g((T.heightAt(p + glm::vec2(0.8f, 0.0f)) - T.heightAt(p - glm::vec2(0.8f, 0.0f))) / 1.6f,
+                          (T.heightAt(p + glm::vec2(0.0f, 0.8f)) - T.heightAt(p - glm::vec2(0.0f, 0.8f))) / 1.6f);
+        if (glm::length(g) < 0.22f || !clear(p)) {
+            continue;
+        }
+        const glm::vec2 d = -glm::normalize(g); // bergab
+        const glm::vec2 side(-d.y, d.x);
+        bool ok = true;
+        float steep = 0.0f;
+        // hinauf bzw. hinunter, auch über schmale Terrassen (Geländestufen) hinweg, bis es 4 m eben bleibt
+        auto march = [&](glm::vec2 from, float sign, int maxSteps) {
+            glm::vec2 cur = from;
+            glm::vec2 last = from;
+            int flat = 0;
+            for (int k = 0; k < maxSteps; ++k) {
+                const glm::vec2 q = cur + d * (0.5f * sign);
+                const float dh = (T.heightAt(cur) - T.heightAt(q)) * sign; // + = in Fahrtrichtung bergab
+                if (!clear(q)) {
+                    if (flat == 0) {
+                        ok = false;
+                    }
+                    break;
+                }
+                cur = q;
+                if (dh > 0.03f) {
+                    steep = std::max(steep, dh / 0.5f);
+                    last = cur;
+                    flat = 0;
+                } else if (dh < -0.05f || ++flat > 8) {
+                    break; // geht wieder bergauf bzw. bleibt eben
+                }
+            }
+            return last;
+        };
+        const glm::vec2 t = march(p, -1.0f, 40);
+        const glm::vec2 b = ok ? march(p, 1.0f, 50) : p;
+        const float drop = T.heightAt(t) - T.heightAt(b);
+        const float len = glm::length(b - t);
+        if (!ok || drop < 1.0f || len < 1.5f || len > 24.0f || steep > 1.9f) {
+            continue;
+        }
+        // Auslauf: mindestens 3 m eben und frei
+        glm::vec2 o = b;
+        for (int k = 0; k < 10; ++k) {
+            const glm::vec2 q = o + d * 0.5f;
+            if (!clear(q) || std::abs(T.heightAt(q) - T.heightAt(o)) > 0.12f) {
+                break;
+            }
+            o = q;
+        }
+        if (glm::length(o - b) < 3.0f) {
+            continue;
+        }
+        // Bahnen links und rechts auch frei und abschüssig
+        for (float off : {-1.8f, 1.8f}) {
+            for (float u = 0.0f; u <= 1.0f && ok; u += 0.1f) {
+                ok = clear(t + (o - t) * u + side * off);
+            }
+            ok = ok && T.heightAt(t + side * off) - T.heightAt(b + side * off) > 0.6f;
+        }
+        if (!ok) {
+            continue;
+        }
+        // Zugang vom Gehweg: gerader Weg ohne Grundstück/Straße (die ersten Meter liegen am Gehweg)
+        const uint32_t n = nearestNode(o, 22.0f);
+        if (n == UINT32_MAX || m_nodes[n].crossing) {
+            continue;
+        }
+        const glm::vec2 np = m_nodes[n].p;
+        const float al = glm::length(b - np);
+        for (float u = 0.0f; u <= al && ok; u += 0.6f) {
+            const glm::vec2 q = np + (b - np) * (u / std::max(al, 1e-3f));
+            if (u > 2.5f && (m_built(q, 0.3f) || T.riverEdgeAt(q) < 0.5f)) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        const float score = drop * 2.0f + std::min(len, 10.0f) * 0.3f - glm::length(p - center) * (test ? 0.3f : 0.04f) - al * 0.08f;
+        if (score > best) {
+            best = score;
+            top = t;
+            bottom = b;
+            runOut = o;
+            node = n;
+        }
+    }
+    return best > -1e8f;
+}
 
 // ---------------------------------------------------------------------------
 // Ereignis starten
@@ -476,6 +604,55 @@ bool People::startScene(SceneKind kind, bool test) {
         s.dur = 40.0f;
         break;
     }
+    case SceneKind::Sledding: {
+        if (m_sled.mesh < 0) {
+            return false;
+        }
+        glm::vec2 top, bottom, runOut;
+        uint32_t n = 0;
+        if (!findHill(center, test ? 45.0f : 70.0f, test, top, bottom, runOut, n)) {
+            if (test) {
+                std::fprintf(stderr, "[Leute] Rodeln: kein Hang gefunden\n");
+            }
+            return false;
+        }
+        if (!test && !visible(glm::vec3(bottom.x, groundAt(bottom, 0.0f) + 1.0f, bottom.y), 2.0f)) {
+            return false;
+        }
+        const std::vector<uint32_t> kids = gather(m_nodes[n].p, 2 + irand(2), true);
+        if (kids.size() < 2) {
+            return false;
+        }
+        s.top = top;
+        s.at = bottom;
+        s.runOut = runOut;
+        s.dir = glm::normalize(runOut - top);
+        s.access = m_nodes[n].p;
+        s.accessY = m_nodes[n].y;
+        s.y = groundAt(bottom, m_nodes[n].y);
+        for (size_t k = 0; k < kids.size(); ++k) {
+            Person* p = findPerson(kids[k]);
+            if (!p) {
+                continue;
+            }
+            join(*p);
+            s.runs.push_back(0);
+            s.maxRuns.push_back(2 + irand(3));
+            p->companion = 2;
+            p->carry = false;
+            p->comp = Person::Companion{};
+            p->comp.pos = p->pos - dirOf(p->heading) * 1.5f;
+            p->comp.y = p->y;
+            p->comp.heading = p->heading;
+            p->comp.scale = 0.85f;
+            p->comp.palette = m_palettes.empty() ? 0 : m_palettes[static_cast<size_t>(irand(static_cast<int>(m_palettes.size())))];
+            goTo(*p, s.access, s.accessY);
+        }
+        s.dur = 260.0f;
+        std::fprintf(stderr, "[Leute] Rodelhang oben %.1f,%.1f unten %.1f,%.1f Gefaelle %.1f m, %zu Kinder\n", top.x, top.y,
+                     bottom.x, bottom.y, groundAt(top, 0.0f) - groundAt(bottom, 0.0f), s.members.size());
+        break;
+    }
     case SceneKind::Carol:
     case SceneKind::Crowd: {
         int pi = spotPlace(m_shops, spotR + 10.0f);
@@ -786,6 +963,138 @@ bool People::sceneStep(Scene& s, float dt) {
         }
         return alive > 0 && done < alive;
     }
+    case SceneKind::Sledding: {
+        // je Kind: 0 zum Gehweg-Punkt, 1 querfeldein zum Hangfuß, 2 Schlitten hochziehen, 3 oben umdrehen und
+        // hinsetzen, 4 hinunterfahren, 5 aufstehen, 6 zurück zum Gehweg, 7 fertig
+        const glm::vec2 side(-s.dir.y, s.dir.x);
+        const bool late = s.t > s.dur;
+        int active = 0;
+        for (size_t k = 0; k < m.size(); ++k) {
+            Person* p = m[k];
+            if (!p || p->scene != s.id) {
+                continue;
+            }
+            int& st = s.team[k];
+            const float off = (static_cast<float>(k) - 0.5f * static_cast<float>(m.size() - 1)) * 1.7f;
+            const glm::vec2 lTop = s.top + side * off;
+            const glm::vec2 lBot = s.at + side * off;
+            auto walkTo = [&](glm::vec2 to, float speed) { // querfeldein, Höhe vom Gelände
+                const glm::vec2 d = to - p->pos;
+                const float l = glm::length(d);
+                p->activity = Activity::Sled;
+                p->path.clear();
+                if (l > 0.05f) {
+                    const float stepLen = std::min(l, speed * dt);
+                    p->pos += d / l * stepLen;
+                    const float dh = wrapAngle(headingOf(d) - p->heading);
+                    p->heading = wrapAngle(p->heading + std::clamp(dh, -4.0f * dt, 4.0f * dt));
+                    p->curSpeed = speed;
+                } else {
+                    p->curSpeed = 0.0f;
+                }
+                const float fromAccess = glm::length(p->pos - s.access);
+                p->y = glm::mix(s.accessY, groundAt(p->pos, p->y), smooth01(fromAccess / 2.5f));
+                return l < 0.25f;
+            };
+            if (late && st >= 1 && st <= 3) {
+                st = 6;
+            }
+            switch (st) {
+            case 0:
+                if (arrived(*p) || (p->activity != Activity::Walk && glm::length(p->pos - s.access) < 2.0f)) {
+                    p->hasTarget = false;
+                    st = 1;
+                }
+                break;
+            case 1:
+                if (walkTo(lBot, 1.1f)) {
+                    st = 2;
+                }
+                break;
+            case 2:
+                if (walkTo(lTop, 0.75f)) { // bergauf langsamer
+                    st = 3;
+                    s.until[k] = s.t + rnd(0.8f, 1.8f);
+                }
+                break;
+            case 3: { // oben: umdrehen, Schlitten vor sich legen, hinsetzen
+                p->curSpeed = 0.0f;
+                const float want = headingOf(s.dir);
+                const float dh = wrapAngle(want - p->heading);
+                p->heading = wrapAngle(p->heading + std::clamp(dh, -3.0f * dt, 3.0f * dt));
+                if (s.t > s.until[k] && std::abs(dh) < 0.15f) {
+                    p->heading = want;
+                    p->riding = true;
+                    p->sledV = 0.0f;
+                    p->comp.heading = want;
+                    p->comp.pos = p->pos + s.dir * (0.1f * p->comp.scale);
+                    st = 4;
+                }
+                break;
+            }
+            case 4: { // hinunter: Hangabtrieb minus Reibung, im Auslauf bremsen
+                const glm::vec2 c0 = p->comp.pos;
+                const float h0 = groundAt(c0, p->y);
+                const float h1 = groundAt(c0 + s.dir * 0.6f, h0);
+                const float slope = (h0 - h1) / 0.6f; // + = bergab
+                const float sinA = slope / std::sqrt(1.0f + slope * slope);
+                const float cosA = 1.0f / std::sqrt(1.0f + slope * slope);
+                float a = 9.8f * (sinA - 0.09f * cosA) - 0.04f * p->sledV * p->sledV;
+                if (slope < 0.05f && glm::dot(c0 - s.at, s.dir) > 0.0f) {
+                    a -= 1.2f; // im Auslauf mit den Füßen bremsen
+                }
+                p->sledV = std::clamp(p->sledV + a * dt, 0.0f, 7.5f);
+                glm::vec2 next = c0 + s.dir * (p->sledV * dt);
+                const bool stop = glm::dot(next - s.runOut, s.dir) > 0.0f || m_built(next, 0.6f);
+                if (stop) {
+                    next = c0;
+                    p->sledV = 0.0f;
+                }
+                p->comp.pos = next;
+                p->comp.y = groundAt(next, h0);
+                p->comp.pitch = std::clamp(std::atan(slope), -0.6f, 0.6f);
+                p->pos = next - s.dir * (0.1f * p->comp.scale);
+                p->y = p->comp.y + 0.205f * p->comp.scale;
+                p->pitch = p->comp.pitch;
+                p->curSpeed = 0.0f;
+                const bool pastSlope = glm::dot(next - s.at, s.dir) > -0.5f;
+                if (stop || (pastSlope && p->sledV < 0.05f)) {
+                    st = 5;
+                    s.until[k] = s.t + rnd(0.8f, 1.5f);
+                }
+                break;
+            }
+            case 5: // aufstehen, Schnur nehmen
+                p->riding = false;
+                p->pitch = 0.0f;
+                p->comp.pitch = 0.0f;
+                p->pos = p->comp.pos + side * (0.45f * (off >= 0.0f ? 1.0f : -1.0f)) + s.dir * 0.3f;
+                p->y = groundAt(p->pos, p->y);
+                p->curSpeed = 0.0f;
+                if (s.t > s.until[k]) {
+                    ++s.runs[k];
+                    st = (s.runs[k] >= s.maxRuns[k] || late) ? 6 : 2;
+                }
+                break;
+            case 6:
+                p->riding = false;
+                p->pitch = 0.0f;
+                if (walkTo(s.access, 1.1f)) {
+                    p->activity = Activity::Idle;
+                    p->timer = 0.5f;
+                    p->y = s.accessY;
+                    st = 7;
+                    release(*p);
+                    continue;
+                }
+                break;
+            default:
+                break;
+            }
+            ++active;
+        }
+        return active > 0;
+    }
     case SceneKind::Carol:
     case SceneKind::Crowd: {
         if (s.place < 0 || s.place >= static_cast<int>(m_places.size())) {
@@ -895,6 +1204,7 @@ void People::updateScenes(float dt) {
             w[static_cast<int>(SceneKind::SnowFight)] = day ? 1.0f : 0.0f;
             w[static_cast<int>(SceneKind::Snowman)] = day ? 0.8f : 0.0f;
             w[static_cast<int>(SceneKind::SledRace)] = day ? 0.5f : 0.0f;
+            w[static_cast<int>(SceneKind::Sledding)] = day ? 1.0f : 0.0f;
             w[static_cast<int>(SceneKind::Carol)] = evening ? 1.2f : (night ? 0.0f : 0.15f);
             w[static_cast<int>(SceneKind::Crowd)] = (m_hour > 9.0f && m_hour < 19.0f) ? 0.7f : 0.0f;
             for (int attempt = 0; attempt < 4 && !started; ++attempt) {

@@ -77,6 +77,7 @@ private:
         Buffer sceneUniforms;
         Buffer lights; // Punktlichter + Raster (shaders/lights.glsl)
         Buffer bones;  // Knochen-Matrizen der Skelett-Modelle (shaders/skin.glsl)
+        Buffer ground; // Bodenhöhe um die Kamera (Schneewehen, shaders/scene.frag)
         VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
     };
 

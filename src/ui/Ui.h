@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <algorithm>
 #include <string>
 
 struct SDL_Window;
@@ -15,6 +16,10 @@ class VulkanContext;
 class BuildTools;
 class LotCollection;
 class Emergency;
+class Utilities;
+class RoadNetwork;
+class CityStats;
+enum class StatMap : uint8_t;
 struct TimeOfDay;
 struct Camera;
 
@@ -55,6 +60,32 @@ public:
     void setEmergency(const Emergency* emergency) { m_emergency = emergency; }
     void drawEmergencies(const BuildTools& tools, const LotCollection& lots, const Camera& camera, float windowW,
                          float windowH);
+    // Versorgung: Symbole über unversorgten Häusern, Versorgungs-Ansicht (Leitungen eingefärbt),
+    // Umkreis des ausgewählten Müllhofs
+    void setUtilities(const Utilities* utilities) { m_utilities = utilities; }
+    void drawUtilities(const BuildTools& tools, const RoadNetwork& roads, const Camera& camera, float windowW,
+                       float windowH);
+    bool utilityView() const { return m_utilityView; }
+    void setUtilityView(bool on) { m_utilityView = on; }
+    // Stadtwerte: Anzeige oben (Einwohner, Geld, Zufriedenheit), Legende der Karte, Gesichter über Häusern
+    void setCityStats(CityStats* stats); // Haushaltsfenster ändert Steuersätze und Kredite
+    // Kosten der laufenden Planung (Straße, Grundstück ...), am Mauszeiger angezeigt
+    // Spieltempo: 0 = Pause, 1x / 2x / 3x (wirkt auf alles: Wachsen, Geld, Verkehr, Uhr)
+    float gameSpeed() const { return static_cast<float>(m_gameSpeed); }
+    void setGameSpeed(int s) {
+        if (s == 0 && m_gameSpeed > 0) {
+            m_speedBeforePause = m_gameSpeed;
+        }
+        m_gameSpeed = std::clamp(s, 0, 3);
+    }
+    void togglePause() { setGameSpeed(m_gameSpeed == 0 ? m_speedBeforePause : 0); }
+    void setPlanCost(double cost, bool tooExpensive) {
+        m_planCost = cost;
+        m_planTooExpensive = tooExpensive;
+    }
+    void drawCityStats(const Camera& camera, float windowW, float windowH);
+    StatMap statMap() const { return m_statMap; }
+    void setStatMap(StatMap m) { m_statMap = m; }
     ImDrawData* endFrame();
 
     // Spielstände: das Fenster stellt Anfragen, main führt sie aus und meldet das Ergebnis
@@ -62,6 +93,7 @@ public:
         enum class Kind { None, Save, Load, Delete, NewCity };
         Kind kind = Kind::None;
         std::string name;
+        bool sandbox = false; // NewCity: Sandkasten (unbegrenztes Geld)
     };
     SaveRequest takeSaveRequest();
     void setSaveResult(const std::string& text, bool error);
@@ -70,12 +102,23 @@ public:
     void openSaves() { m_savesOpen = true; }
     // Strg+S: unter dem aktuellen Namen speichern, ohne Namen das Fenster öffnen
     void quickSave();
+    // Test: Seite des Hausfensters vorwählen (0 Form, 1 Fenster, 2 Deko, 3 Dach, 4 Ausbau)
+    void requestHousePage(int page) { m_housePageRequest = page; }
+    // Ego-Modus: Knopf "Zu Fuß" wurde gedrückt (einmal abholen)
+    bool takeWalkRequest() {
+        const bool r = m_walkRequest;
+        m_walkRequest = false;
+        return r;
+    }
+    // Anzeige im Ego-Modus statt des Baumenüs: Fadenkreuz und Tastenhinweise
+    void drawWalkHud(bool lampOn, bool running, float windowW, float windowH);
 
 private:
-    enum class Tab { Transport, Buildings, Civic, Nature, Terrain, Water, Demolish, View };
+    enum class Tab { Transport, Buildings, Civic, Utility, Nature, Terrain, Water, Demolish, View, Maps };
 
     void applyStyle();
     void buildSelectionPanel(BuildTools& tools, LotCollection& lots);
+    int m_housePageRequest = -1; // Test: Seite des Hausfensters, die beim nächsten Bild vorne ist
     // Ausgewählte Kreuzung (Regel, Vorfahrt, Ampelphasen, Fahrwege) oder Straße (Spuren)
     void buildTrafficPanel(BuildTools& tools);
     void buildSavePanel();
@@ -93,6 +136,12 @@ private:
     float m_viewX = 0.0f;
     float m_viewZ = -1.0f;
     bool m_savesOpen = false;
+    bool m_newSandbox = false; // Neue Stadt als Sandkasten (unbegrenztes Geld)
+    double m_planCost = 0.0;
+    int m_gameSpeed = 1;      // 0 Pause, 1..3
+    int m_speedBeforePause = 1;
+    bool m_planTooExpensive = false;
+    bool m_walkRequest = false;
     char m_saveName[64] = "";
     std::string m_currentSave;      // zuletzt gespeichert oder geladen
     std::string m_saveStatus;
@@ -101,6 +150,15 @@ private:
     std::string m_confirm;          // Rückfrage: "load:Name", "delete:Name", "new"
     SaveRequest m_saveRequest;
     const Emergency* m_emergency = nullptr;
+    const Utilities* m_utilities = nullptr;
+    bool m_utilityView = false; // Versorgungs-Ansicht (Leitungen und Häuser eingefärbt)
+    const CityStats* m_stats = nullptr;
+    CityStats* m_statsEdit = nullptr;
+    bool m_budgetOpen = false;  // Haushaltsfenster (Klick auf die Stadtkasse)
+    bool m_historyOpen = false; // Statistik-Fenster (Verläufe)
+    void drawBudgetWindow();
+    void drawHistoryWindow();
+    StatMap m_statMap{};         // gezeigte Übersichtskarte (None = keine)
 };
 
 } // namespace tt

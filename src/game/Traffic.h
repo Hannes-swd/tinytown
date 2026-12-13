@@ -11,6 +11,7 @@
 #include <map>
 #include <string>
 #include <utility>
+#include <optional>
 #include <vector>
 
 namespace tt {
@@ -152,6 +153,8 @@ public:
     // Zebrastreifen (Index wie RoadNetwork::zebras()): busy = jemand geht darüber oder wartet am Rand.
     // Autos halten dann vor dem Streifen, wenn sie noch bequem bremsen können.
     void setZebraBusy(std::vector<uint8_t> busy) { m_zebraBusy = std::move(busy); }
+    // Spieler zu Fuß (Ego-Modus): Autos halten vor ihm an, wenn er auf ihrer Spur steht (nullopt = keiner)
+    void setWalker(std::optional<glm::vec2> p);
     // Ein-/Aussteigen (für People): ein abgestelltes Auto lässt jemanden aussteigen (arrive), ein Auto,
     // das losfahren will und gesehen wird, wartet auf seinen Fahrer (arrive = false) bis driverBoarded().
     // door = Tür auf der Bordsteinseite (Boden), forward = Fahrtrichtung.
@@ -213,6 +216,7 @@ public:
     bool isJunction(uint32_t node) const;
     // Einstellungen lesen / ändern (Änderung danach mit applyJunction übernehmen)
     const JunctionSettings& junction(uint32_t node) const;
+    std::vector<uint32_t> ringEdges(uint32_t node) const; // Kreisverkehr-Straßen an diesem Knoten
     JunctionSettings& editJunction(uint32_t node) { return m_junctions[node]; }
     // Spielstand: alle Kreuzungs-Einstellungen; setzen entfernt auch alle Fahrzeuge (neue Stadt)
     const std::map<uint32_t, JunctionSettings>& junctions() const { return m_junctions; }
@@ -258,6 +262,15 @@ public:
 
     // Debug-Linien (Spuren und Verbinder) für Tests
     std::vector<Polyline> debugLines() const;
+
+private:
+public:
+    struct Box { // Grundriss eines Fahrzeugs am Boden
+        glm::vec2 c{0.0f};
+        glm::vec2 f{0.0f, 1.0f};
+        float hl = 2.0f;
+        float hw = 0.9f;
+    };
 
 private:
     struct Seg {
@@ -340,6 +353,9 @@ private:
         bool waitPass = false;    // wartet vor einem Abgestellten, bis der Gegenverkehr vorbei ist
         float passLat = 0.0f;     // Blaulicht: seitliches Ausscheren an Rand-Autos vorbei (negativ = links)
         float guardWait = 0.0f;   // wie lange die Kollisions-Sicherung schon bremst
+        uint32_t holdFor = 0;     // wartet (ggf. nach Zurücksetzen) auf diesen Entgegenkommenden
+        float holdTime = 0.0f;
+        float reverseLeft = 0.0f; // noch so viele Meter zurücksetzen
         float avoidK = 0.0f;      // wie weit das Ausweichen um Abgestellte schon eingeblendet ist (sanft beim Losfahren)
         bool siren = false; // Blaulicht: Vorrang an Kreuzungen
         float pull = 0.0f;    // fährt für ein Blaulicht-Fahrzeug an den Rand (0..1)
@@ -363,6 +379,12 @@ private:
         bool siren = false;   // Blaulicht an (am Einsatzort)
         float yaw = 0.0f;     // Unfallwagen: schräg gedreht (rad)
         bool inLane = false;  // steht auf der Fahrbahn statt am Bordstein
+        bool ownLat = false;  // steht seitlich genau dort, wo er angehalten hat (lat)
+        float lat = 0.0f;     // seitlich vorn (ownLat)
+        float latRear = 0.0f; // seitlich hinten (ownLat)
+        bool homePending = false; // soll losfahren, sobald der Platz daneben frei ist
+        bool homeSiren = false;
+        glm::vec2 homeTo{0.0f};
         uint8_t driver = 0;   // 0 = ohne Fahrer-Figur, 1 = wartet auf den Fahrer, 2 = Fahrer ist eingestiegen
         float driverWait = 0.0f;
     };
@@ -420,7 +442,11 @@ private:
     float passBlock(const Vehicle& v) const; // Abstand bis zum Halt vor einem Abgestellten (Gegenverkehr) oder 1e9
     bool oncomingBlocks(const Vehicle& v, int lane, float zoneA, float zoneB, float need) const;
     float sirenPassTarget(const Vehicle& v) const; // gewünschtes Ausscheren des Blaulichts
-    bool wouldHit(int index, float ds, float passLat, float pull, float avoidK = -1.0f) const;     // würde nach ds Metern in ein anderes Fahrzeug ragen
+    Box vehicleBox(const Vehicle& v) const;  // Grundriss wie gezeichnet
+    Box parkedBox(const Parked& q) const;
+    bool boxBlocked(const Box& box, float margin, uint32_t ignore, bool parkedToo = true) const; // ragt in ein Fahrzeug (außer ignore)
+    int departMission(size_t parkedIndex, glm::vec2 to, bool siren); // 0 kein Weg, 1 losgefahren, 2 Platz belegt
+    bool wouldHit(int index, float ds, float passLat, float pull, float avoidK = -1.0f, uint32_t* hitId = nullptr) const;     // würde nach ds Metern in ein anderes Fahrzeug ragen
     float curbLimit(int lane, float s, float width, uint32_t selfId, float ignoreFrom) const;
     float freeCurbAnywhere(int lane, float target, float len, uint32_t selfId) const; // nächste echte Lücke
     void park(const Vehicle& v);
@@ -453,6 +479,8 @@ private:
     };
     std::vector<std::vector<ZebraStop>> m_segZebras; // je Spur
     std::vector<uint8_t> m_zebraBusy;
+    std::optional<glm::vec2> m_walker;
+    std::vector<std::pair<int, float>> m_walkerOn; // Spuren, auf denen der Spieler steht (Segment, Lage entlang)
     void buildZebraStops(const RoadNetwork& roads);
     std::vector<std::vector<int>> m_groups;           // Gruppe -> Spuren (nach laneIndex)
     std::map<std::pair<uint32_t, bool>, int> m_groupOf; // (Straße, vorwärts) -> Gruppe

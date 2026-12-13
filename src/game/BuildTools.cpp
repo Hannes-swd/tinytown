@@ -1,4 +1,5 @@
 #include "game/BuildTools.h"
+#include "game/Budget.h"
 
 #include "city/RoadNetwork.h"
 #include "game/Traffic.h"
@@ -7,6 +8,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <utility>
@@ -18,6 +20,7 @@ namespace {
 const glm::vec3 kPreviewRoad(1.00f, 0.84f, 0.45f);
 const glm::vec3 kPreviewLot(1.00f, 0.90f, 0.62f);
 const glm::vec3 kPreviewLine(0.98f, 0.62f, 0.35f);
+const glm::vec3 kBlockedLot(0.95f, 0.45f, 0.42f); // Grundstücks-Vorschau, die so nicht gesetzt werden kann
 const glm::vec3 kMarkerFree(1.00f, 0.98f, 0.92f);
 const glm::vec3 kMarkerSnapped(0.45f, 0.90f, 0.55f);
 const glm::vec3 kMarkerAligned(0.40f, 0.80f, 1.00f);
@@ -428,6 +431,9 @@ void BuildTools::plantAt(glm::vec2 p) {
         item.scale = 1.0f;
         item.palette = 0;
     }
+    if (!afford(naturePrice(item.piece))) {
+        return; // nicht genug Geld
+    }
     m_nature.add(item);
     m_lastPaint = p;
 }
@@ -447,6 +453,7 @@ bool BuildTools::nextCurved() const {
 }
 
 void BuildTools::setTool(Tool tool) {
+    m_moneyProblem.clear();
     cancel();
     clearTrafficSelection();
     m_tool = tool;
@@ -1325,6 +1332,9 @@ void BuildTools::onWindowsLeftDown() {
     }
     if (m_addKind) {
         if (m_addGhost && m_selected) {
+            if (!afford(kWindowPrice, &m_windowProblem)) {
+                return;
+            }
             const int index = m_lots.addWindow(m_selected->lot, m_selected->house, *m_addGhost);
             if (index >= 0) {
                 m_windowSel = WindowSel{index, *m_addGhost}; // bleibt beim Hinzufügen: weitere Klicks setzen weitere
@@ -1635,7 +1645,9 @@ void BuildTools::flushDeco(bool force) {
         if (have + m_decoPending.size() > 4000) {
             m_decoPending.resize(have >= 4000 ? 0 : 4000 - have);
         }
-        m_lots.addDeco(m_selected->lot, m_selected->house, m_decoPending);
+        if (afford(kDecoPrice * static_cast<double>(m_decoPending.size()))) {
+            m_lots.addDeco(m_selected->lot, m_selected->house, m_decoPending);
+        }
         m_decoPending.clear();
     }
 }
@@ -1891,6 +1903,9 @@ bool BuildTools::onRoofLeftDown() {
     if (m_roofAdd) {
         if (!m_roofGhost) {
             m_roofProblem = roofItemProblem(*m_roofAdd);
+            return true;
+        }
+        if (!afford(kRoofItemPrice, &m_roofProblem)) {
             return true;
         }
         const int i = m_lots.addRoofItem(lot, house, RoofItem{glm::vec2(m_roofGhost->pos.x, m_roofGhost->pos.z), *m_roofAdd});
@@ -2243,6 +2258,24 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
                                       : m_roads.planBend(m_roadGrab->id, m_roadGrab->arc, *ground - m_roadGrab->start);
     }
 
+    // Kosten der laufenden Planung (Straße, Fluss, Grundstück: bisherige Punkte + Maus)
+    m_planCost = 0.0;
+    if (drawing() && !m_points.empty() && (m_tool == Tool::Road || m_tool == Tool::River || m_tool == Tool::Lot)) {
+        std::vector<glm::vec2> pts = m_points;
+        std::vector<bool> sharp = m_sharp;
+        if (!(m_tool == Tool::Lot && m_snap.kind == SnapKind::Start)) {
+            pts.push_back(m_snap.point);
+            sharp.push_back(false);
+        }
+        if (m_tool == Tool::Lot) {
+            m_planCost = pts.size() >= 3 ? estimateLot(pts, m_civic) : 0.0;
+        } else if (pts.size() >= 2) {
+            const float len = polylineLength(samplePath(pts, sharp, 2.0f));
+            m_planCost = m_tool == Tool::Road ? len * roadPricePerMeter(m_roadType, roadLanes(), m_roadSidewalk)
+                                              : riverPrice(len, m_riverHalfWidth);
+        }
+    }
+
     // Geplante Straße (bisherige Punkte + Maus) laufend prüfen
     m_roadCheck = {};
     if (m_tool == Tool::Road && drawing()) {
@@ -2261,12 +2294,18 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
         m_riverProblem = riverProblem(samplePath(pts, sharp, 2.0f));
     }
     m_lotProblem.reset();
-    if (m_tool == Tool::Lot && drawing() && m_points.size() >= 2) {
+    m_lotBlock.reset();
+    if (m_tool == Tool::Lot && drawing() && !m_points.empty() && !m_drag) {
         std::vector<glm::vec2> pts = m_points;
         std::vector<bool> curved = curvedCorners(m_sharp);
-        pts.push_back(m_snap.point);
-        curved.push_back(nextCurved());
-        m_lotProblem = lotProblem(pts, curved);
+        if (m_snap.kind != SnapKind::Start) { // Klick auf den Startpunkt schließt, kein neuer Punkt
+            pts.push_back(m_snap.point);
+            curved.push_back(nextCurved());
+        }
+        m_lotBlock = lotRoadProblem(pts, curved);
+        if (!m_lotBlock && pts.size() >= 3) {
+            m_lotProblem = lotProblem(pts, curved);
+        }
     }
 
     if (m_drag) {
@@ -2274,8 +2313,16 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
     }
 
     // Auffüllen: beim Ziehen alle paar Meter
-    if (m_tool == Tool::RiverFill && m_painting && m_terrain && glm::distance(*ground, m_lastPaint) > m_brush * 0.4f) {
+    if (m_tool == Tool::RiverFill && m_painting && m_terrain && glm::distance(*ground, m_lastPaint) > m_brush * 0.4f &&
+        afford(fillPrice(m_brush))) {
+        m_extraCost += fillPrice(m_brush);
         m_terrain->fillRiver(*ground, m_brush);
+        m_lastPaint = *ground;
+    }
+
+    // Leitung verlegen: beim Ziehen jede überfahrene Straße
+    if (m_tool == Tool::Utility && m_painting && glm::distance(*ground, m_lastPaint) > 1.0f) {
+        paintUtility(*ground);
         m_lastPaint = *ground;
     }
 
@@ -2585,6 +2632,12 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
     }
 
     switch (m_tool) {
+    case Tool::Utility:
+        paintUtility(*m_cursor);
+        m_painting = true;
+        m_lastPaint = *m_cursor;
+        break;
+
     case Tool::Road:
         if (doubleClick && m_points.size() >= 2) {
             finish();
@@ -2628,14 +2681,16 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
         break;
 
     case Tool::Terrain:
-        if (m_terrain) { // Straßen und Grundstücke (mit 3 m Rand) bleiben, wie sie sind
+        if (m_terrain && afford(terrainPrice(m_brush))) { // Straßen und Grundstücke (mit 3 m Rand) bleiben, wie sie sind
+            m_extraCost += terrainPrice(m_brush);
             m_terrain->raise(*m_cursor, m_brush, m_terrainDelta,
                              [&](glm::vec2 p) { return nearBuilt(p, m_roads, m_lots, 3.0f); });
         }
         break;
 
     case Tool::RiverFill:
-        if (m_terrain) {
+        if (m_terrain && afford(fillPrice(m_brush))) {
+            m_extraCost += fillPrice(m_brush);
             m_terrain->fillRiver(*m_cursor, m_brush);
             m_lastPaint = *m_cursor;
             m_painting = true;
@@ -2717,6 +2772,9 @@ void BuildTools::commitRoadEdit() {
 
 bool BuildTools::finish() {
     uint32_t placedLot = 0; // neues Grundstück mit normalen Häusern: danach gleich formen
+    if (planTooExpensive()) {
+        return false; // nicht genug Geld: Planung bleibt, Hinweis steht in problemText
+    }
     if (m_tool == Tool::Road && m_points.size() >= 2) {
         // Nur gültige Straßen bauen (keine Überlagerung ohne Kreuzung)
         const RoadNetwork::RoadCheck check = m_roads.checkRoad(m_points, m_roadType, m_sharp, roadLanes(), m_roadSidewalk);
@@ -2730,8 +2788,8 @@ bool BuildTools::finish() {
         m_lots.rebuildOutlines(m_roads);
     } else if (m_tool == Tool::Lot && m_points.size() >= 3) {
         const std::vector<bool> curved = curvedCorners(m_sharp);
-        if (lotProblem(m_points, curved)) {
-            return false; // nicht ins Wasser bauen
+        if (lotRoadProblem(m_points, curved) || lotProblem(m_points, curved)) {
+            return false; // nicht über Straßen und nicht ins Wasser bauen
         }
         const uint32_t id = m_lots.add(m_points, m_roads, -1, m_civic, curved);
         if (m_civic == CivicType::None) {
@@ -2743,6 +2801,7 @@ bool BuildTools::finish() {
         if (riverProblem(path)) {
             return false;
         }
+        m_extraCost += riverPrice(polylineLength(path), m_riverHalfWidth);
         m_terrain->addRiver(path, m_riverHalfWidth);
     }
     m_points.clear();
@@ -2769,18 +2828,39 @@ bool BuildTools::finish() {
     return true;
 }
 
+bool BuildTools::afford(double cost, std::string* problem) {
+    if (canAfford(cost)) {
+        m_moneyProblem.clear();
+        return true;
+    }
+    m_moneyProblem = "Nicht genug Geld (kostet " + euro(cost) + ")";
+    if (problem) {
+        *problem = m_moneyProblem;
+    }
+    return false;
+}
+
 std::string BuildTools::problemText() const {
+    if (drawing() && planTooExpensive()) {
+        return "Nicht genug Geld (kostet etwa " + euro(m_planCost) + ")";
+    }
     if (m_tool == Tool::Road && drawing() && !m_roadCheck.ok) {
         return m_roadCheck.reason;
     }
     if (m_tool == Tool::River && drawing() && m_riverProblem) {
         return "Der Fluss würde durch ein Grundstück fließen";
     }
+    if (m_tool == Tool::Lot && drawing() && m_lotBlock) {
+        return m_lotBlock->reason;
+    }
     if (m_tool == Tool::Lot && drawing() && m_lotProblem) {
         return "Das Grundstück läge im Fluss: erst auffüllen (Wasser > Auffüllen)";
     }
     if (m_tool == Tool::None && m_selected && !m_shapeProblem.empty()) {
         return m_shapeProblem;
+    }
+    if (!m_moneyProblem.empty()) {
+        return m_moneyProblem;
     }
     return {};
 }
@@ -2811,6 +2891,10 @@ std::string BuildTools::roadKindName() const {
 
 std::string BuildTools::baseStatusText() const {
     switch (m_tool) {
+    case Tool::Utility:
+        return std::string(m_utilityBit == RoadNetwork::kUtilityWater ? "Wasserleitung" : "Stromleitung") +
+               (m_utilityErase ? ": Straße anklicken oder darüber ziehen = Leitung entfernen"
+                               : ": Straße anklicken oder darüber ziehen = Leitung verlegen  |  muss am Werk vorbeiführen");
     case Tool::Road: {
         const std::string type = roadKindName() + " (1 = Typ wechseln)";
         return drawing() ? type + ": weiter klicken, Punkt ziehen = verschieben  |  Enter / Rechtsklick = fertig  |  Rücktaste = zurück"
@@ -2930,6 +3014,37 @@ MeshData BuildTools::buildPreview() const {
 
     // Rahmen um ausgewähltes (gold) und überfahrenes (hell) Haus
     auto outlineHouse = [&](const HouseRef& ref, float width, glm::vec3 color, float margin) {
+        if (LotCollection::isBlock(ref.house)) {
+            // Block des Blockrands: Rahmen entlang seines Grundrisses (folgt Kurven und spitzen Ecken)
+            const Lot* lot = m_lots.lot(ref.lot);
+            const size_t b = LotCollection::blockIndex(ref.house);
+            if (lot == nullptr || b >= lot->layout.blocks.size()) {
+                return;
+            }
+            for (const LotCollection::HouseHit& h : m_lots.houseHits()) {
+                if (h.lot != ref.lot || h.house != ref.house) {
+                    continue;
+                }
+                const Polyline ring = insetPolygon(lot->layout.blocks[b].outline, -margin);
+                if (ring.size() < 3) {
+                    return;
+                }
+                appendRing(mesh, closed(ring), width, h.baseY + 0.06f, color);
+                for (size_t i = 0; i < ring.size(); ++i) {
+                    const glm::vec2 prev = ring[(i + ring.size() - 1) % ring.size()];
+                    const glm::vec2 next = ring[(i + 1) % ring.size()];
+                    const glm::vec2 d0 = ring[i] - prev;
+                    const glm::vec2 d1 = next - ring[i];
+                    // Pfosten nur an echten Ecken (nicht an jedem Kurvenpunkt)
+                    if (glm::length(d0) > 1e-3f && glm::length(d1) > 1e-3f &&
+                        glm::dot(glm::normalize(d0), glm::normalize(d1)) < 0.8f) {
+                        appendBox(mesh, toWorld(ring[i], h.baseY + 0.6f), glm::vec3(width, 1.2f, width), color);
+                    }
+                }
+                return;
+            }
+            return;
+        }
         if (const HouseShape* shape = m_lots.shapeOf(ref.lot, ref.house)) {
             // geformtes Haus: ein Rahmen um den ganzen Grundriss statt je Flügel
             std::optional<float> baseY;
@@ -3296,6 +3411,19 @@ MeshData BuildTools::buildPreview() const {
                                                                  : kMarkerSnapped;
 
     switch (m_tool) {
+    case Tool::Utility: {
+        // Straße unter der Maus hervorheben (gelb = Strom, blau = Wasser, rot = entfernen)
+        const glm::vec3 col = m_utilityErase ? kDemolish
+                              : m_utilityBit == RoadNetwork::kUtilityWater ? glm::vec3(0.30f, 0.62f, 1.0f)
+                                                                          : glm::vec3(1.0f, 0.82f, 0.15f);
+        if (const uint32_t edgeId = m_roads.edgeAt(*m_cursor)) {
+            const RoadNetwork::Edge* e = m_roads.edge(edgeId);
+            appendRibbon(mesh, e->path, RoadNetwork::outerWidth(*e) + 0.4f, RoadNetwork::kRoadHeight + 0.05f, col);
+        }
+        marker(*m_cursor, col, 0.7f);
+        break;
+    }
+
     case Tool::Road: {
         // Straße wird gerade verschoben: neue Lage zeigen (rot = so nicht möglich)
         if (m_roadGrab && m_grabDragging) {
@@ -3319,7 +3447,7 @@ MeshData BuildTools::buildPreview() const {
         if (pts.size() >= 2) {
             // Rot, wenn die Straße so nicht gebaut werden kann
             const Polyline planned = samplePath(pts, sharp, 2.0f);
-            appendRibbon(mesh, planned, roadBuildWidth(), 0.09f, m_roadCheck.ok ? kPreviewRoad : kDemolish);
+            appendRibbon(mesh, planned, roadBuildWidth(), 0.09f, m_roadCheck.ok && !planTooExpensive() ? kPreviewRoad : kDemolish);
             if (roadOneWay()) {
                 // Einbahnstraße: Pfeile in Fahrtrichtung (= Zeichenrichtung)
                 const float total = polylineLength(planned);
@@ -3358,7 +3486,20 @@ MeshData BuildTools::buildPreview() const {
             pts.push_back(m_snap.point);
             curved.push_back(nextCurved());
         }
-        if (pts.size() >= 3) {
+        if (pts.size() >= 3 && m_lotBlock) {
+            // Gesperrt (über der Straße / Rand überschneidet sich): ganzer gezeichneter Umriss rot, keine Aufteilung
+            const Polyline raw = LotCollection::computeOutline(pts, m_roads, curved);
+            float lift = 0.0f;
+            for (glm::vec2 p : raw) {
+                lift = std::max(lift, m_terrain ? m_terrain->heightAt(p) : 0.0f);
+            }
+            if (raw.size() >= 3 && isSimplePolygon(raw)) {
+                appendPolygon(mesh, raw, lift + LotCollection::kLotHeight + 0.06f, kBlockedLot);
+            }
+            appendRing(mesh, closed(raw), 0.35f * markerScale, lift + LotCollection::kLotHeight + 0.09f, kDemolish);
+            marker(m_lotBlock->at, kDemolish, 1.4f);
+            m_previewLift = lift;
+        } else if (pts.size() >= 3) {
             const Polyline outline = m_lots.previewOutline(pts, m_roads, curved);
             // Vorschau über dem Gelände (am Hang auf der höchsten Stelle)
             float lift = 0.0f;
@@ -3420,7 +3561,11 @@ MeshData BuildTools::buildPreview() const {
             }
         } else if (pts.size() == 2) {
             const float lift = m_terrain ? std::max(m_terrain->heightAt(pts[0]), m_terrain->heightAt(pts[1])) : 0.0f;
-            appendRibbon(mesh, pts, 0.35f * markerScale, lift + LotCollection::kLotHeight + 0.09f, kPreviewLine);
+            appendRibbon(mesh, pts, 0.35f * markerScale, lift + LotCollection::kLotHeight + 0.09f,
+                         m_lotBlock || planTooExpensive() ? kDemolish : kPreviewLine);
+            if (m_lotBlock) {
+                marker(m_lotBlock->at, kDemolish, 1.4f);
+            }
         }
         for (size_t i = 0; i < m_points.size(); ++i) { // runde Punkte blau, eckige wie bisher
             const bool round = i < m_sharp.size() && !m_sharp[i];
@@ -3485,7 +3630,7 @@ MeshData BuildTools::buildPreview() const {
         if (pts.size() >= 2) {
             const Polyline path = samplePath(pts, sharp, 2.0f);
             // Wasserband in Flussbreite über dem Gelände (rot, wenn es ein Grundstück trifft)
-            const glm::vec3 col = m_riverProblem ? kDemolish : glm::vec3(0.40f, 0.68f, 0.95f);
+            const glm::vec3 col = m_riverProblem || planTooExpensive() ? kDemolish : glm::vec3(0.40f, 0.68f, 0.95f);
             for (size_t i = 0; i + 1 < path.size(); ++i) {
                 const float y = m_terrain ? std::max(m_terrain->heightAt(path[i]), m_terrain->heightAt(path[i + 1])) : 0.0f;
                 const glm::vec2 d = glm::normalize(path[i + 1] - path[i] + glm::vec2(1e-6f)) * 0.3f;
@@ -3619,20 +3764,101 @@ std::optional<glm::vec2> BuildTools::lotProblem(const std::vector<glm::vec2>& co
     return std::nullopt;
 }
 
-void BuildTools::debugLotPreview(const std::vector<glm::vec2>& corners) {
+std::optional<BuildTools::LotBlock> BuildTools::lotRoadProblem(const std::vector<glm::vec2>& corners,
+                                                               const std::vector<bool>& curved) const {
+    // Ecke auf der Fahrbahn (am Rand eingerastete Ecken liegen genau auf der Kante, daher etwas Abstand)
+    constexpr float kInside = 0.3f;
+    for (glm::vec2 c : corners) {
+        for (const Polyline& area : m_roads.areas()) {
+            if (area.size() < 3 || !pointInPolygon(area, c)) {
+                continue;
+            }
+            if (closestPointOnPolyline(closed(area), c).distance > kInside) {
+                return LotBlock{c, "Das Grundstück läge auf der Straße"};
+            }
+        }
+    }
+    if (corners.size() < 3) {
+        return std::nullopt;
+    }
+    LotCollection::ClipReport report;
+    (void)m_lots.previewOutline(corners, m_roads, curved, &report);
+    if (!report.simple) {
+        return LotBlock{corners.back(), "Der Rand des Grundstücks überschneidet sich"};
+    }
+    if (!report.clipOk || report.roadPieces > 1) {
+        return LotBlock{corners.back(), "Das Grundstück läge über einer Straße"};
+    }
+    return std::nullopt;
+}
+
+void BuildTools::debugLotPreview(const std::vector<glm::vec2>& corners, bool curved) {
     if (corners.size() < 2) {
         return;
     }
     setTool(Tool::Lot);
+    m_curveMode = curved;
     // wie im Spiel: jede Ecke rastet an Straßenrändern/Grundstücken ein
     m_points.clear();
     for (size_t i = 0; i + 1 < corners.size(); ++i) {
         m_points.push_back(snap(corners[i]).point);
     }
-    m_sharp.assign(m_points.size(), true);
+    m_sharp.assign(m_points.size(), !curved);
     m_cursor = corners.back();
     m_snap = snap(corners.back());
-    m_lotProblem = lotProblem([&] { auto p = m_points; p.push_back(m_snap.point); return p; }());
+    std::vector<glm::vec2> pts = m_points;
+    std::vector<bool> round = curvedCorners(m_sharp);
+    pts.push_back(m_snap.point);
+    round.push_back(curved);
+    m_lotBlock = lotRoadProblem(pts, round);
+    m_lotProblem = lotProblem(pts, round);
+}
+
+void BuildTools::debugLotSweep(float radius, float step) {
+    if (m_points.empty()) {
+        return;
+    }
+    glm::vec2 mid(0.0f);
+    for (glm::vec2 p : m_points) {
+        mid += p / static_cast<float>(m_points.size());
+    }
+    const std::optional<glm::vec2> keepCursor = m_cursor;
+    const SnapResult keepSnap = m_snap;
+    double worst = 0.0;
+    glm::vec2 worstAt(0.0f);
+    int count = 0;
+    for (float z = mid.y - radius; z <= mid.y + radius; z += step) {
+        for (float x = mid.x - radius; x <= mid.x + radius; x += step) {
+            const glm::vec2 c(x, z);
+            std::fprintf(stderr, "[lotsweep] %.2f %.2f\n", c.x, c.y);
+            std::fflush(stderr);
+            const auto t0 = std::chrono::steady_clock::now();
+            m_cursor = c;
+            m_snap = snap(c);
+            std::vector<glm::vec2> pts = m_points;
+            std::vector<bool> round = curvedCorners(m_sharp);
+            pts.push_back(m_snap.point);
+            round.push_back(m_curveMode);
+            m_lotBlock = lotRoadProblem(pts, round);
+            m_lotProblem = lotProblem(pts, round);
+            (void)buildPreview();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > worst) {
+                worst = ms;
+                worstAt = c;
+            }
+            if (ms > 50.0) {
+                std::fprintf(stderr, "[lotsweep] LANGSAM %.1f ms bei %.2f %.2f (Snap %.2f %.2f)\n", ms, c.x, c.y,
+                             m_snap.point.x, m_snap.point.y);
+            }
+            ++count;
+        }
+    }
+    std::fprintf(stderr, "[lotsweep] fertig: %d Stellen, langsamste %.1f ms bei %.2f %.2f\n", count, worst, worstAt.x,
+                 worstAt.y);
+    std::fflush(stderr);
+    m_cursor = keepCursor;
+    m_snap = keepSnap;
 }
 
 } // namespace tt
@@ -3665,6 +3891,7 @@ BuildTools::CirclePlan BuildTools::planCircle(CircleKind kind, glm::vec2 center,
     const float width = roadBuildWidth();
     const float minR = kind == CircleKind::Plaza ? 6.0f : width + 5.0f;
     plan.radius = std::clamp(radius, minR, 45.0f);
+    plan.center = center;
     const float r = plan.radius;
     constexpr float kTau = 6.28318531f;
     auto at = [&](float angle, float rad) { return center + glm::vec2(std::cos(angle), std::sin(angle)) * rad; };
@@ -3679,7 +3906,10 @@ BuildTools::CirclePlan BuildTools::planCircle(CircleKind kind, glm::vec2 center,
                                      static_cast<float>(arcs),
                                  r));
             }
+            // Rechtsverkehr: gegen den Uhrzeigersinn (von oben), die Insel liegt links
+            std::reverse(arc.begin(), arc.end());
             plan.roads.push_back(std::move(arc));
+            plan.ringParts = plan.roads.size();
         }
         if (kind == CircleKind::Star) {
             const float len = std::max(18.0f, r * 1.2f);
@@ -3724,10 +3954,28 @@ bool BuildTools::buildCircle(CircleKind kind, glm::vec2 center, float radius) {
     if (!plan.ok) {
         return false;
     }
-    for (const std::vector<glm::vec2>& part : plan.roads) {
+    {
+        double cost = 0.0;
+        for (const std::vector<glm::vec2>& part : plan.roads) {
+            cost += polylineLength(samplePath(part, std::vector<bool>(part.size(), false), 2.0f)) *
+                    roadPricePerMeter(m_roadType, roadLanes(), m_roadSidewalk);
+        }
+        if (!plan.plaza.empty()) {
+            cost += estimateLot(plan.plaza, CivicType::None);
+        }
+        if (!afford(cost)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < plan.roads.size(); ++i) {
+        const std::vector<glm::vec2>& part = plan.roads[i];
         const std::vector<bool> sharp(part.size(), false);
-        m_roads.addRoad(part, m_roadType, sharp, roadLanes(), m_roadSidewalk);
+        const bool ring = i < plan.ringParts && m_roadType != RoadType::Footpath; // Ring: Einbahn gegen den Uhrzeigersinn
+        m_roads.addRoad(part, m_roadType, sharp, roadLanes(), m_roadSidewalk, ring);
         m_lots.cutByRoad(samplePath(part, sharp, 2.0f), roadBuildWidth() * 0.5f, m_roads);
+    }
+    if (plan.ringParts > 0) {
+        m_roads.markRing(plan.center, plan.radius);
     }
     if (!plan.roads.empty()) {
         m_lots.rebuildOutlines(m_roads);
@@ -3774,6 +4022,31 @@ void BuildTools::clearTrafficSelection() {
 
 bool BuildTools::setSelectedRoadOneWay(bool oneWay) {
     return m_roadSel != 0 && m_roads.setOneWay(m_roadSel, oneWay);
+}
+
+bool BuildTools::setSelectedRoadUtility(uint8_t bit, bool on) {
+    const RoadNetwork::Edge* e = m_roadSel != 0 ? m_roads.edge(m_roadSel) : nullptr;
+    if (e == nullptr) {
+        return false;
+    }
+    const auto bits = static_cast<uint8_t>(on ? (e->utilities | bit) : (e->utilities & ~bit));
+    if (on && !afford(polylineLength(e->path) * utilityPricePerMeter(static_cast<uint8_t>(bits & ~e->utilities)))) {
+        return false;
+    }
+    return m_roads.setUtilities(m_roadSel, bits);
+}
+
+bool BuildTools::paintUtility(glm::vec2 p) {
+    const uint32_t edgeId = m_roads.edgeAt(p);
+    const RoadNetwork::Edge* e = edgeId != 0 ? m_roads.edge(edgeId) : nullptr;
+    if (e == nullptr) {
+        return false;
+    }
+    const auto bits = static_cast<uint8_t>(m_utilityErase ? (e->utilities & ~m_utilityBit) : (e->utilities | m_utilityBit));
+    if (!m_utilityErase && !afford(polylineLength(e->path) * utilityPricePerMeter(static_cast<uint8_t>(bits & ~e->utilities)))) {
+        return false;
+    }
+    return m_roads.setUtilities(edgeId, bits);
 }
 
 bool BuildTools::reverseSelectedRoad() {

@@ -325,7 +325,29 @@ public:
         }
         // Winter: auf nicht zu steilen Dachflächen liegt eine dicke Schneedecke
         if (role == Role::Roof && normal.y > 0.5f) {
-            slab(top, kRoofSnow * normal.y, Role::Snow);
+            // An der Traufe ist der Schnee abgerutscht bzw. getaut: unten bleibt ein Streifen Deckung frei,
+            // damit man die Dachfarbe sieht. Steilere Dächer haben einen breiteren freien Streifen.
+            float minY = top[0].y;
+            float maxY = top[0].y;
+            for (const glm::vec3& p : top) {
+                minY = std::min(minY, p.y);
+                maxY = std::max(maxY, p.y);
+            }
+            const glm::vec3 upSlope = glm::vec3(0.0f, 1.0f, 0.0f) - normal * normal.y; // bergauf in der Fläche
+            const float upLen = glm::length(upSlope);
+            std::vector<glm::vec3> snow = top;
+            if (upLen > 0.05f && maxY - minY > 0.3f) {
+                const glm::vec3 dir = upSlope / upLen;
+                const float slopeLen = (maxY - minY) / dir.y;
+                const float steep = 1.0f - normal.y; // 0 flach .. 0.5 steil
+                const float clear = std::min(0.45f + steep * 2.6f, slopeLen * 0.4f);
+                for (glm::vec3& p : snow) {
+                    // je tiefer der Punkt, desto weiter nach oben (Traufe frei, First bleibt)
+                    const float t = 1.0f - (p.y - minY) / (maxY - minY);
+                    p += dir * clear * t;
+                }
+            }
+            slab(snow, kRoofSnow * normal.y, Role::Snow);
         }
     }
 

@@ -31,6 +31,7 @@ struct SceneUniforms {
     glm::vec4 camUp;
     glm::vec4 weather;   // xyz = Kameraziel, w = Schneefall-Stärke
     glm::vec4 skyColor;  // rgb = Himmel/Dunst, w = Dunst-Stärke
+    glm::vec4 view;      // x = Sichtweite um das Kameraziel, y = Dunst-Bezugsentfernung
     glm::vec4 build[kMaxBuildSites * 2]; // Bauanimation (Anzahl in screen.w), siehe FrameParams::buildSites
 };
 
@@ -40,7 +41,7 @@ struct SceneUniforms {
 constexpr uint32_t kMaxLights = 1024;
 constexpr uint32_t kGridSide = 32;
 constexpr float kGridCell = 10.0f;
-constexpr float kGridOrigin = -160.0f;
+constexpr float kGridHalf = 160.0f; // Raster reicht so weit um das Kameraziel (wandert mit)
 constexpr uint32_t kCellSlots = 40; // [0] = Anzahl, dann bis zu 39 Licht-Indizes
 struct LightHeader {
     glm::vec4 grid;  // xy = Ursprung, z = Zellgröße, w = Zellen pro Seite
@@ -52,6 +53,11 @@ constexpr VkDeviceSize kLightBufferBytes = sizeof(LightHeader) + kMaxLights * 3 
 // Skelett-Animation: Knochen je Bild (3 vec4 = Zeilen einer 3x4-Matrix) und Haut-Daten je Ecke
 // (Knochen-Indizes 4 x 8 Bit, Gewichte 4 x 8 Bit). Muss zu shaders/skin.glsl passen.
 constexpr VkDeviceSize kBoneBufferBytes = static_cast<VkDeviceSize>(Renderer::kMaxBones) * 3 * sizeof(glm::vec4);
+// Bodenhöhe um die Kamera (shaders/scene.frag GroundData): vec4 Kopf + kGroundSide² Höhen,
+// danach die Übersichtskarte: vec4 Kopf + kOverlaySide² Werte
+constexpr VkDeviceSize kGroundBufferBytes =
+    sizeof(glm::vec4) + static_cast<VkDeviceSize>(kGroundSide) * kGroundSide * sizeof(float) + sizeof(glm::vec4) +
+    static_cast<VkDeviceSize>(kOverlaySide) * kOverlaySide * sizeof(float);
 constexpr VkDeviceSize kSkinBufferBytes = static_cast<VkDeviceSize>(Renderer::kMaxSkinVertices) * sizeof(glm::uvec2);
 
 struct ObjectPush {
@@ -300,6 +306,7 @@ Renderer::~Renderer() {
         destroyBuffer(allocator, frame.sceneUniforms);
         destroyBuffer(allocator, frame.lights);
         destroyBuffer(allocator, frame.bones);
+        destroyBuffer(allocator, frame.ground);
         vkDestroyFence(device, frame.inFlight, nullptr);
         vkDestroySemaphore(device, frame.imageAvailable, nullptr);
         vkDestroyCommandPool(device, frame.commandPool, nullptr);
@@ -334,6 +341,8 @@ void Renderer::createFrames() {
         std::memset(frame.lights.mapped, 0, kLightBufferBytes);
         frame.bones = createHostBuffer(m_ctx.allocator(), kBoneBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         std::memset(frame.bones.mapped, 0, kBoneBufferBytes);
+        frame.ground = createHostBuffer(m_ctx.allocator(), kGroundBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::memset(frame.ground.mapped, 0, kGroundBufferBytes);
     }
 }
 
@@ -385,7 +394,11 @@ void Renderer::createDescriptors() {
     m_skinVertices = createHostBuffer(m_ctx.allocator(), kSkinBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     std::memset(m_skinVertices.mapped, 0, kSkinBufferBytes);
 
-    VkDescriptorSetLayoutBinding bindings[6]{};
+    VkDescriptorSetLayoutBinding bindings[7]{};
+    bindings[6].binding = 6; // Bodenhöhe (Schneewehen)
+    bindings[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[6].descriptorCount = 1;
+    bindings[6].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     for (uint32_t b = 4; b < 6; ++b) {
         bindings[b].binding = b; // 4 = Knochen je Bild, 5 = Haut-Daten der Ecken
         bindings[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -410,14 +423,14 @@ void Renderer::createDescriptors() {
     bindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = 6;
+    layoutInfo.bindingCount = 7;
     layoutInfo.pBindings = bindings;
     VK_CHECK(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &m_setLayout));
 
     VkDescriptorPoolSize poolSizes[3]{};
     poolSizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kFramesInFlight * 2};
     poolSizes[1] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFramesInFlight};
-    poolSizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight * 3};
+    poolSizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight * 4};
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = kFramesInFlight;
@@ -442,7 +455,14 @@ void Renderer::createDescriptors() {
         VkDescriptorBufferInfo boneInfo{frame.bones.buffer, 0, kBoneBufferBytes};
         VkDescriptorBufferInfo skinInfo{m_skinVertices.buffer, 0, kSkinBufferBytes};
 
-        VkWriteDescriptorSet writes[6]{};
+        VkDescriptorBufferInfo groundInfo{frame.ground.buffer, 0, kGroundBufferBytes};
+        VkWriteDescriptorSet writes[7]{};
+        writes[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[6].dstSet = frame.descriptorSet;
+        writes[6].dstBinding = 6;
+        writes[6].descriptorCount = 1;
+        writes[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[6].pBufferInfo = &groundInfo;
         for (uint32_t b = 4; b < 6; ++b) {
             writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[b].dstSet = frame.descriptorSet;
@@ -475,7 +495,7 @@ void Renderer::createDescriptors() {
         writes[1].descriptorCount = 1;
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         writes[1].pImageInfo = &imageInfo;
-        vkUpdateDescriptorSets(device, 6, writes, 0, nullptr);
+        vkUpdateDescriptorSets(device, 7, writes, 0, nullptr);
     }
 }
 
@@ -731,6 +751,9 @@ void Renderer::updateSceneUniforms(FrameData& frame, const FrameParams& params) 
     u.camUp = glm::vec4(view[0][1], view[1][1], view[2][1], 0.0f);
     u.weather = glm::vec4(params.camera.target, params.snowfall);
     u.skyColor = glm::vec4(params.skyColor, params.haze);
+    u.view = glm::vec4(params.viewRadius,
+                       params.hazeFocus > 0.0f ? params.hazeFocus : glm::length(params.camera.target - params.camera.eye),
+                       params.shadowRadius, 0.0f);
     const size_t sites = std::min(params.buildSites.size() / 2, static_cast<size_t>(kMaxBuildSites));
     for (size_t i = 0; i < sites * 2; ++i) {
         u.build[i] = params.buildSites[i];
@@ -738,6 +761,26 @@ void Renderer::updateSceneUniforms(FrameData& frame, const FrameParams& params) 
     u.screen.w = static_cast<float>(sites);
     std::memcpy(frame.sceneUniforms.mapped, &u, sizeof(u));
 
+    // Bodenhöhe: Kopf (Ursprung x/z, Zellgröße, Seitenlänge; Seitenlänge 0 = keine Karte) + Höhen
+    {
+        auto* g = static_cast<uint8_t*>(frame.ground.mapped);
+        const size_t n = static_cast<size_t>(kGroundSide) * kGroundSide;
+        const bool has = params.ground.size() == n;
+        const glm::vec4 info = has ? params.groundInfo : glm::vec4(0.0f);
+        std::memcpy(g, &info, sizeof(glm::vec4));
+        if (has) {
+            std::memcpy(g + sizeof(glm::vec4), params.ground.data(), n * sizeof(float));
+        }
+        // Übersichtskarte direkt hinter den Höhen
+        uint8_t* o = g + sizeof(glm::vec4) + n * sizeof(float);
+        const size_t m = static_cast<size_t>(kOverlaySide) * kOverlaySide;
+        const bool map = params.overlay.size() == m;
+        const glm::vec4 oinfo = map ? params.overlayInfo : glm::vec4(0.0f);
+        std::memcpy(o, &oinfo, sizeof(glm::vec4));
+        if (map) {
+            std::memcpy(o + sizeof(glm::vec4), params.overlay.data(), m * sizeof(float));
+        }
+    }
     // Punktlichter in die Rasterzellen eintragen, die sie erreichen
     if (!params.bones.empty()) {
         const size_t boneBytes = std::min(params.bones.size_bytes(), static_cast<size_t>(kBoneBufferBytes));
@@ -750,17 +793,20 @@ void Renderer::updateSceneUniforms(FrameData& frame, const FrameParams& params) 
     auto* cells = reinterpret_cast<uint32_t*>(bytes + sizeof(LightHeader) + kMaxLights * 3 * sizeof(glm::vec4));
     std::memset(cells, 0, kGridSide * kGridSide * kCellSlots * sizeof(uint32_t));
     const uint32_t count = std::min(static_cast<uint32_t>(params.lights.size()), kMaxLights);
-    header->grid = glm::vec4(kGridOrigin, kGridOrigin, kGridCell, static_cast<float>(kGridSide));
+    // Raster folgt dem Kameraziel (auf Zellen gerastert), damit Lichter überall in der endlosen Welt wirken
+    const float gox = std::floor(params.camera.target.x / kGridCell) * kGridCell - kGridHalf;
+    const float goz = std::floor(params.camera.target.z / kGridCell) * kGridCell - kGridHalf;
+    header->grid = glm::vec4(gox, goz, kGridCell, static_cast<float>(kGridSide));
     header->info = glm::uvec4(count, kCellSlots, 0, 0);
     for (uint32_t i = 0; i < count; ++i) {
         const PointLight& l = params.lights[i];
         lights[i * 3] = glm::vec4(l.position, l.radius);
         lights[i * 3 + 1] = glm::vec4(l.color, l.intensity);
         lights[i * 3 + 2] = glm::vec4(l.direction, l.cone);
-        const int x0 = static_cast<int>(std::floor((l.position.x - l.radius - kGridOrigin) / kGridCell));
-        const int x1 = static_cast<int>(std::floor((l.position.x + l.radius - kGridOrigin) / kGridCell));
-        const int z0 = static_cast<int>(std::floor((l.position.z - l.radius - kGridOrigin) / kGridCell));
-        const int z1 = static_cast<int>(std::floor((l.position.z + l.radius - kGridOrigin) / kGridCell));
+        const int x0 = static_cast<int>(std::floor((l.position.x - l.radius - gox) / kGridCell));
+        const int x1 = static_cast<int>(std::floor((l.position.x + l.radius - gox) / kGridCell));
+        const int z0 = static_cast<int>(std::floor((l.position.z - l.radius - goz) / kGridCell));
+        const int z1 = static_cast<int>(std::floor((l.position.z + l.radius - goz) / kGridCell));
         for (int z = std::max(z0, 0); z <= std::min(z1, static_cast<int>(kGridSide) - 1); ++z) {
             for (int x = std::max(x0, 0); x <= std::min(x1, static_cast<int>(kGridSide) - 1); ++x) {
                 uint32_t* cell = cells + (static_cast<uint32_t>(z) * kGridSide + static_cast<uint32_t>(x)) * kCellSlots;

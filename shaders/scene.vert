@@ -32,8 +32,10 @@ layout(location = 7) flat out vec2 vRoomParams; // x: Raumboden unter dem Urspru
 layout(location = 8) flat out vec4 vRoomBox;
 layout(location = 9) flat out vec3 vRoomTangent; // Fassadenrichtung des Fensters (Welt)
 layout(location = 10) flat out vec3 vRoomOutward; // aus dem Haus heraus (Welt)
+layout(location = 11) flat out float vUnlit; // Licht-Code (siehe unten): 1 = ohne Strom, 2..12 Belegung, +20 ausgewählt
 
 void main() {
+    vUnlit = 0.0;
     // Fenster tragen ihre Raumdaten in der sonst leeren 4. Zeile der Instanz-Matrix und
     // als negativen Wind-Wert (Wind <= 0 bewegt nichts); vor der Benutzung herausnehmen.
     // Skelett-Modelle (Leute) tragen dort stattdessen ihre Haut-/Knochen-Anfänge (siehe skin.glsl).
@@ -62,6 +64,8 @@ void main() {
     if (inColor.g < -0.5) {
         int role = int(inColor.r + 0.5);
         int pal = int(iColor.r + 0.5);
+        vUnlit = float(pal / 1000); // Palette + 1000 x Code: 1 ohne Strom, 2..12 Haus mit 0..10 Zehnteln bewohnt, +20 ausgewählt
+        pal = pal % 1000;
         vec4 entry = palettes.colors[clamp(pal, 0, 127) * 32 + clamp(role, 0, 31)];
         vColor = entry.rgb;
         vMaterial = entry.a; // Material steht in der Farbtabelle

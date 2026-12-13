@@ -23,7 +23,9 @@ enum class Icon {
     // Ansicht
     Dream, Realistic, Sun, Moon, Play, Pause, Fast, Snow, Help,
     // Spielstände
-    Save,
+    Save, Load, NewCity, Check,
+    // Straßen- und Kreuzungsfenster
+    Lanes1, Lanes2, Lanes3, OneWay, Reverse, RuleRight, RulePriority, RuleLight, RuleStop, Movements,
     // Hausfenster
     Close, Form, Window, Deco, Roof, Upgrade, Floors, Height, Area, Up, Down,
     // Hausfenster-Seiten: allgemeine Aktionen
@@ -34,6 +36,12 @@ enum class Icon {
     Brush, IvyGrow, Icicles, Eraser,
     // Dach
     Auto, RoofGable, RoofHip, RoofMansard, RoofFlat, RoofStepped, RidgeAlong, RidgeAcross, Dormer, Chimney, Skylight,
+    // Versorgung (Strom, Wasser, Müll)
+    Utility, PowerCoal, PowerWind, PowerSolar, WaterTower, Recycle, PowerLine, WaterPipe, Overlay, Bolt, Drop,
+    // Stadtwerte (Einwohner, Geld, Zufriedenheit, Karten)
+    Smile, Frown, People, Coin, Noise, Leisure, Clean, Map, Work, Van, Chart,
+    // Ego-Modus (zu Fuß durch die Stadt)
+    Walk,
 };
 
 // Symbol in ein Quadrat der Kantenlänge size um center zeichnen

@@ -1,6 +1,7 @@
 #include "city/Civic.h"
 
 #include "city/HouseStyle.h"
+#include "game/VehicleCatalog.h"
 #include "geometry/Polygon.h"
 #include "render/Materials.h"
 
@@ -44,6 +45,11 @@ glm::vec2 baseSize(CivicType type, int level) {
         {{10, 20}, {14, 26}, {18, 34}}, // Kirche (Schiff von der Straße weg)
         {{14, 12}, {20, 15}, {28, 18}}, // Bibliothek
         {{18, 14}, {28, 18}, {40, 24}}, // Museum
+        {{40, 30}, {50, 40}, {60, 46}}, // Heizkraftwerk (Versorgung: füllt ohnehin die Fläche)
+        {{40, 40}, {50, 50}, {60, 60}}, // Windpark
+        {{30, 24}, {40, 30}, {50, 36}}, // Solarpark
+        {{30, 24}, {40, 30}, {50, 36}}, // Wasserwerk
+        {{30, 24}, {40, 30}, {50, 36}}, // Müllhof
     };
     const int t = std::clamp(static_cast<int>(type) - 1, 0, kCivicTypes - 1);
     return kSizes[t][std::clamp(level, 1, kCivicMaxLevel) - 1];
@@ -220,6 +226,63 @@ public:
         spec.attic = attic;
         spec.noRooftop = true;
         return buildHouse(m_body, m_pieces, m_kit, style, palette, spec);
+    }
+    // Bauteil aus dem Kit (z. B. Schornstein-Aufsatz mit Rauch, Fahrzeug); vorne = +z des Bauteils
+    bool piece(const char* name, float x, float y, float z, float yaw, float scale, int palette) {
+        const int index = m_kit.pieceIndex(name);
+        if (index < 0) {
+            return false;
+        }
+        m_pieces.push_back({index, glm::scale(basis(x, y, z, yaw), glm::vec3(scale)), palette});
+        return true;
+    }
+    // Drehkörper um die senkrechte Achse bei (x, z): Profil (Radius, Höhe ab y0) von unten nach oben.
+    // inside = Innenwand (Normalen nach innen), z. B. im Kühlturm
+    void lathe(float x, float y0, float z, const std::vector<glm::vec2>& prof, glm::vec3 color, Material m,
+               int sides = 24, bool inside = false) {
+        MeshData s;
+        for (size_t i = 0; i + 1 < prof.size(); ++i) {
+            const glm::vec2 a = prof[i];
+            const glm::vec2 b = prof[i + 1];
+            const float dr = b.x - a.x;
+            const float dh = b.y - a.y;
+            const auto first = static_cast<uint32_t>(s.vertices.size());
+            for (int j = 0; j <= sides; ++j) {
+                const float ang = 2.0f * kPi * static_cast<float>(j) / static_cast<float>(sides);
+                const float c = std::cos(ang);
+                const float sn = std::sin(ang);
+                glm::vec3 n(c * dh, -dr, sn * dh);
+                n = glm::length(n) > 1e-6f ? glm::normalize(n) : glm::vec3(0, 1, 0);
+                if (inside) {
+                    n = -n;
+                }
+                s.vertices.push_back({glm::vec3(c * a.x, a.y, sn * a.x), n, color});
+                s.vertices.push_back({glm::vec3(c * b.x, b.y, sn * b.x), n, color});
+            }
+            for (uint32_t j = 0; j < static_cast<uint32_t>(sides); ++j) {
+                const uint32_t b0 = first + j * 2;
+                if (inside) {
+                    s.indices.insert(s.indices.end(), {b0, b0 + 3, b0 + 2, b0, b0 + 1, b0 + 3});
+                } else {
+                    s.indices.insert(s.indices.end(), {b0, b0 + 2, b0 + 3, b0, b0 + 3, b0 + 1});
+                }
+            }
+        }
+        shape(s, basis(x, y0, z), m);
+    }
+    // Schräger Balken von a nach b (Rahmen-Koordinaten x, y, z), Querschnitt w x h
+    void beam(glm::vec3 a, glm::vec3 b, float w, float h, glm::vec3 color, Material m) {
+        const glm::vec3 d = b - a;
+        const float len = glm::length(d);
+        if (len < 1e-3f) {
+            return;
+        }
+        MeshData s;
+        appendBox(s, glm::vec3(0.0f), glm::vec3(len, h, w), color);
+        const glm::vec3 mid = (a + b) * 0.5f;
+        glm::mat4 t = basis(mid.x, mid.y, mid.z, -std::atan2(d.z, d.x));
+        t = glm::rotate(t, std::atan2(d.y, std::sqrt(d.x * d.x + d.z * d.z)), glm::vec3(0, 0, 1));
+        shape(s, t, m);
     }
     void lamp(float x, float z, float scale = 0.85f) {
         const int index = m_kit.pieceIndex("street_lamp");
@@ -634,7 +697,444 @@ void classical(Frame& f, int level, int city, uint32_t seed, bool museum) {
     f.lamp(span + 1.4f, pz - 1.2f);
 }
 
+// ===========================================================================
+// Versorgung: Strom, Wasser, Müll. Das "Hauptgebäude" ist hier die ganze nutzbare Fläche (hx, hz),
+// alles wird darin verteilt. Vorne (-z) liegt die Straße.
+// ===========================================================================
+const glm::vec3 kConcrete = hex("#bdbab3");
+const glm::vec3 kBrickRed = hex("#8e4a36");
+const glm::vec3 kSteelGrey = hex("#8f969c");
+const glm::vec3 kYardGrey = hex("#6c6d70");
+
+// Windräder im Raster: Abstand ~24 m (kleine Fläche: eins)
+struct WindGrid {
+    int nx = 1;
+    int nz = 1;
+};
+WindGrid windGrid(glm::vec2 half) {
+    WindGrid g;
+    g.nx = std::clamp(static_cast<int>(half.x * 2.0f / 24.0f), 1, 8);
+    g.nz = std::clamp(static_cast<int>((half.y * 2.0f - 4.0f) / 24.0f), 1, 8);
+    return g;
+}
+// Solarmodule: Reihen alle 5 m, Tische à 3,6 m
+struct SolarGrid {
+    int rows = 1;
+    int tables = 1; // je Reihe
+};
+SolarGrid solarGrid(glm::vec2 half) {
+    SolarGrid g;
+    g.rows = std::clamp(static_cast<int>((half.y * 2.0f - 7.0f) / 5.0f), 1, 40);
+    g.tables = std::clamp(static_cast<int>((half.x * 2.0f - 2.0f) / 3.6f), 1, 60);
+    return g;
+}
+
+// Kleines Umspannwerk (Trafos, Portal, Zaun) mit Mitte (x, z), halbe Größe s
+void substation(Frame& f, float x, float z, float s) {
+    f.box(x, z, s, s, -0.05f, 0.08f, hex("#8a857c"), Material::Gravel);
+    for (float k : {-0.45f, 0.45f}) {
+        f.box(x + k * s, z + 0.15f * s, 0.9f, 0.7f, 0.0f, 1.9f, hex("#4b5157"), Material::Metal); // Trafo
+        for (int r = -2; r <= 2; ++r) { // Kühlrippen
+            f.box(x + k * s + static_cast<float>(r) * 0.32f, z + 0.15f * s - 0.78f, 0.06f, 0.1f, 0.2f, 1.7f,
+                  hex("#3c4146"), Material::Metal);
+        }
+        for (int r = -1; r <= 1; ++r) { // Isolatoren
+            f.cylinder(x + k * s + static_cast<float>(r) * 0.45f, 1.9f, z + 0.15f * s, 0.09f, 0.7f, hex("#c9b9a3"),
+                       Material::Paint, 6);
+        }
+    }
+    // Portal: zwei Masten und Querträger
+    for (float k : {-0.85f, 0.85f}) {
+        f.box(x + k * s, z - 0.5f * s, 0.12f, 0.12f, 0.0f, 5.2f, kSteelGrey, Material::Metal);
+    }
+    f.box(x, z - 0.5f * s, s * 0.95f, 0.1f, 4.9f, 5.15f, kSteelGrey, Material::Metal);
+    // Zaun: Pfosten und Gitter (dünn)
+    const float e = s + 0.3f;
+    for (int side = 0; side < 4; ++side) {
+        const bool alongX = side < 2;
+        const float c = side % 2 == 0 ? -e : e;
+        if (alongX) {
+            f.box(x, z + c, e, 0.03f, 0.0f, 1.8f, hex("#9aa0a6"), Material::Metal);
+        } else {
+            f.box(x + c, z, 0.03f, e, 0.0f, 1.8f, hex("#9aa0a6"), Material::Metal);
+        }
+    }
+    f.light(f.world(x, 4.0f, z), glm::vec3(1.0f, 0.9f, 0.7f), 8.0f, 6.0f, 0.6f);
+}
+
+// Industrie-Schornstein aus Ziegeln mit rot-weißen Ringen; Kit-Schornstein oben = Rauch
+void stack(Frame& f, float x, float z, float h, float r) {
+    f.box(x, z, r * 1.5f, r * 1.5f, -0.05f, 1.2f, kConcrete, Material::Stone); // Sockel
+    f.cylinder(x, 1.2f, z, r, h * 0.6f, kBrickRed, Material::Brick, 16);
+    f.cylinder(x, 1.2f + h * 0.6f, z, r * 0.82f, h * 0.4f - 1.2f, kBrickRed, Material::Brick, 16);
+    for (int i = 0; i < 2; ++i) {
+        const float y = h - 2.6f + static_cast<float>(i) * 1.3f;
+        f.cylinder(x, y, z, r * 0.84f, 0.65f, kFireRed, Material::Paint, 16);
+        f.cylinder(x, y + 0.65f, z, r * 0.84f, 0.65f, kWhiteStone, Material::Paint, 16);
+    }
+    f.box(x, z, r * 0.25f, r * 0.25f, h, h + 0.05f, kDark, Material::Metal);
+    f.piece("chimney", x, h - 0.6f, z, 0.0f, r * 1.1f, 0);
+    // Flugwarnlicht
+    f.box(x, z - r * 0.84f, 0.15f, 0.1f, h - 0.4f, h - 0.1f, hex("#ff3020"), Material::Emissive);
+    f.light(f.world(x, h, z), hex("#ff3020"), 5.0f, 3.0f, 0.9f);
+}
+
+// --- Heizkraftwerk ----------------------------------------------------------
+void coalPlant(Frame& f, int level, uint32_t seed) {
+    const float W = f.hx * 2.0f;
+    const float D = f.hz * 2.0f;
+    const float hallW = std::clamp(W * 0.46f, 10.0f, 30.0f);
+    const float hallD = std::clamp(D * 0.42f, 8.0f, 20.0f);
+    const float hallH = 9.0f + 2.0f * static_cast<float>(level);
+    const float hallX = -f.hx + hallW * 0.5f + 1.0f;
+    const float hallZ = -f.hz + hallD * 0.5f + 1.5f;
+    // Hof
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, kYardGrey, Material::Asphalt);
+    // Kesselhaus aus Ziegeln mit hohen Fenstern
+    f.box(hallX, hallZ, hallW * 0.5f, hallD * 0.5f, 0.0f, hallH, kBrickRed, Material::Brick);
+    f.box(hallX, hallZ, hallW * 0.5f + 0.25f, hallD * 0.5f + 0.25f, hallH, hallH + 0.6f, kConcrete, Material::Stone);
+    f.box(hallX, hallZ, hallW * 0.5f, hallD * 0.5f, hallH + 0.6f, hallH + 0.7f, hex("#77736c"), Material::Gravel);
+    const int windows = std::max(2, static_cast<int>(hallW / 3.4f));
+    for (int i = 0; i < windows; ++i) {
+        const float x = hallX - hallW * 0.5f + hallW * (static_cast<float>(i) + 0.5f) / static_cast<float>(windows);
+        f.box(x, hallZ - hallD * 0.5f - 0.04f, 0.75f, 0.06f, 2.2f, hallH - 1.8f, hex("#e9d9a8"), Material::Emissive);
+        f.box(x, hallZ - hallD * 0.5f - 0.1f, 0.85f, 0.04f, hallH - 1.8f, hallH - 1.5f, kConcrete, Material::Stone);
+        for (int k = 1; k < 4; ++k) { // Sprossen
+            const float y = 2.2f + (hallH - 4.0f) * static_cast<float>(k) / 4.0f;
+            f.box(x, hallZ - hallD * 0.5f - 0.1f, 0.75f, 0.03f, y - 0.05f, y + 0.05f, kDark, Material::Metal);
+        }
+    }
+    // Maschinenhaus (niedriger Anbau) und Tor
+    const float annexW = std::min(8.0f, hallW * 0.4f);
+    f.box(hallX + hallW * 0.5f + annexW * 0.5f, hallZ + hallD * 0.15f, annexW * 0.5f, hallD * 0.35f, 0.0f, 6.0f,
+          kBrickRed * 0.92f, Material::Brick);
+    f.box(hallX + hallW * 0.5f + annexW * 0.5f, hallZ + hallD * 0.15f, annexW * 0.5f + 0.15f, hallD * 0.35f + 0.15f, 6.0f,
+          6.4f, kConcrete, Material::Stone);
+    f.box(hallX - hallW * 0.25f, hallZ - hallD * 0.5f - 0.08f, 1.8f, 0.06f, 0.0f, 4.2f, hex("#3d4a52"), Material::Metal);
+    // Schornsteine hinter dem Kesselhaus (je Stufe einer)
+    const float stackH = 24.0f + 6.0f * static_cast<float>(level);
+    const float stackZ = std::min(hallZ + hallD * 0.5f + 3.0f, f.hz - 2.5f);
+    for (int i = 0; i < level; ++i) {
+        const float x = hallX - hallW * 0.3f + hallW * 0.3f * static_cast<float>(i);
+        stack(f, x, stackZ, stackH, 1.5f);
+    }
+    // Kühlturm(e) hinten rechts (ab Stufe 2)
+    const float R = std::clamp(std::min(f.hx, f.hz) * 0.32f, 5.0f, 10.0f);
+    const int towers = level >= 3 && W > 4.0f * R + 30.0f ? 2 : (level >= 2 ? 1 : 0);
+    for (int t = 0; t < towers; ++t) {
+        const float x = f.hx - R - 1.5f - static_cast<float>(t) * (2.0f * R + 2.0f);
+        const float z = f.hz - R - 1.5f;
+        const float H = 2.3f * R;
+        const std::vector<glm::vec2> prof = {{R, 0.0f},          {R * 0.86f, H * 0.3f}, {R * 0.74f, H * 0.62f},
+                                             {R * 0.71f, H * 0.78f}, {R * 0.75f, H},       {R * 0.69f, H}};
+        // Stützen-Ring unten (Luft-Einlass): dunkler Streifen
+        f.cylinder(x, 0.0f, z, R * 1.01f, 1.4f, hex("#4a4a4c"), Material::Metal, 28);
+        f.lathe(x, 1.4f, z, prof, kConcrete, Material::Plaster, 28);
+        std::vector<glm::vec2> in;
+        for (const glm::vec2& p : prof) {
+            in.push_back({p.x - 0.25f, p.y});
+        }
+        in.pop_back();
+        f.lathe(x, 1.4f, z, in, kConcrete * 0.6f, Material::Plaster, 28, true);
+        f.cylinder(x, H * 0.55f, z, R * 0.7f, 0.1f, hex("#3a3d40"), Material::None, 24); // dunkler Grund innen
+    }
+    // Kohlenhalden vorne rechts mit Förderband zum Kesselhaus
+    const float pileX0 = hallX + hallW * 0.5f + annexW + 3.0f;
+    const float pileX1 = f.hx - 2.0f;
+    const float pileZ = -f.hz + std::min(D * 0.25f, 9.0f);
+    if (pileX1 - pileX0 > 6.0f) {
+        const int piles = std::clamp(static_cast<int>((pileX1 - pileX0) / 10.0f), 1, 1 + level);
+        for (int i = 0; i < piles; ++i) {
+            const float x = pileX0 + (pileX1 - pileX0) * (static_cast<float>(i) + 0.5f) / static_cast<float>(piles);
+            const float r = std::min(4.5f, (pileX1 - pileX0) / static_cast<float>(piles) * 0.45f);
+            MeshData cone;
+            appendCone(cone, glm::vec3(0.0f), glm::vec3(2.0f * r, r * 0.7f, 2.0f * r * 0.8f), hex("#26262a"), 12);
+            f.shape(cone, f.basis(x, 0.0f, pileZ, static_cast<float>(hashU(seed + i) % 100) * 0.03f), Material::Gravel);
+        }
+        f.beam(glm::vec3(pileX0 + 1.0f, 1.0f, pileZ), glm::vec3(hallX + hallW * 0.5f, hallH * 0.8f, hallZ),
+               1.1f, 0.5f, kSteelGrey, Material::Metal);
+        f.beam(glm::vec3(pileX0 + 1.0f, 0.0f, pileZ), glm::vec3(pileX0 + 1.0f, 1.0f, pileZ), 0.4f, 0.4f, kSteelGrey,
+               Material::Metal);
+    }
+    // Umspannwerk vorne links neben dem Tor (oder hinten links)
+    const float subS = 4.0f + static_cast<float>(level);
+    if (f.hz * 2.0f > hallD + 2.0f * subS + 6.0f) {
+        substation(f, -f.hx + subS + 1.2f, f.hz - subS - 1.2f, subS);
+    }
+    f.lamp(hallX + hallW * 0.5f + 1.5f, -f.hz + 0.8f);
+    f.lamp(-f.hx + 1.0f, -f.hz + 0.8f);
+}
+
+// --- Windpark ---------------------------------------------------------------
+void windTurbine(Frame& f, float x, float z, int level, float spin) {
+    const float h = 20.0f + 6.0f * static_cast<float>(level);
+    const float R = 7.0f + 2.0f * static_cast<float>(level);
+    const glm::vec3 white = hex("#eef0f1");
+    f.box(x, z, 2.0f, 2.0f, -0.05f, 0.4f, kConcrete, Material::Stone); // Fundament
+    f.cylinder(x, 0.4f, z, 0.95f, h * 0.5f, white, Material::Paint, 14);
+    f.cylinder(x, 0.4f + h * 0.5f, z, 0.7f, h * 0.5f - 0.4f, white, Material::Paint, 14);
+    f.box(x, z, 0.98f, 0.98f, 0.4f, 3.0f, hex("#5f8f6a"), Material::Paint); // grüner Fuß (Ringe)
+    f.box(x, z - 0.97f, 0.45f, 0.05f, 0.5f, 2.6f, kSteelGrey, Material::Metal); // Tür
+    // Gondel und Nabe (Rotor zeigt zur Straße)
+    f.box(x, z + 0.5f, 0.85f, 2.0f, h - 0.1f, h + 1.6f, white, Material::Paint);
+    const float hubZ = z - 1.75f;
+    const float hubY = h + 0.75f;
+    f.dome(x, hubY, hubZ - 0.3f, 0.9f, white, Material::Paint);
+    for (int b = 0; b < 3; ++b) {
+        const float a = spin + 2.0f * kPi * static_cast<float>(b) / 3.0f;
+        MeshData blade;
+        appendBox(blade, glm::vec3(0.0f, R * 0.18f + 0.6f, 0.0f), glm::vec3(1.0f, R * 0.36f, 0.22f), white);
+        appendBox(blade, glm::vec3(0.12f, R * 0.68f + 0.6f, 0.0f), glm::vec3(0.62f, R * 0.64f, 0.14f), white);
+        appendBox(blade, glm::vec3(0.12f, R + 0.45f, 0.0f), glm::vec3(0.5f, 0.6f, 0.13f), hex("#d33a2c"));
+        glm::mat4 t = f.basis(x, hubY, hubZ - 0.6f);
+        t = glm::rotate(t, a, glm::vec3(0, 0, 1));
+        f.shape(blade, t, Material::Paint);
+    }
+    // Flugwarnlicht auf der Gondel
+    f.box(x, z + 1.8f, 0.14f, 0.14f, h + 1.6f, h + 1.85f, hex("#ff3020"), Material::Emissive);
+    f.light(f.world(x, h + 2.0f, z + 1.8f), hex("#ff3020"), 6.0f, 3.0f, 1.0f);
+}
+
+void windPark(Frame& f, int level, uint32_t seed) {
+    const WindGrid g = windGrid({f.hx, f.hz});
+    const float px = f.hx * 2.0f / static_cast<float>(g.nx);
+    const float pz = (f.hz * 2.0f - 4.0f) / static_cast<float>(g.nz);
+    for (int i = 0; i < g.nx; ++i) {
+        for (int k = 0; k < g.nz; ++k) {
+            const float x = -f.hx + px * (static_cast<float>(i) + 0.5f);
+            const float z = -f.hz + 4.0f + pz * (static_cast<float>(k) + 0.5f);
+            windTurbine(f, x, z, level, static_cast<float>(hashU(seed + static_cast<uint32_t>(i * 31 + k)) % 628) * 0.01f);
+        }
+    }
+    // Schotterweg und Übergabestation vorne
+    f.box(0.0f, -f.hz + 1.6f, f.hx - 0.5f, 1.4f, -0.05f, 0.07f, hex("#8a857c"), Material::Gravel);
+    f.box(-f.hx + 3.0f, -f.hz + 2.0f, 1.8f, 1.3f, 0.0f, 2.6f, hex("#cfd2cc"), Material::Plaster);
+    f.box(-f.hx + 3.0f, -f.hz + 2.0f, 2.0f, 1.5f, 2.6f, 2.8f, kSteelGrey, Material::Metal);
+    f.box(-f.hx + 3.0f, -f.hz + 0.68f, 0.5f, 0.04f, 0.1f, 2.1f, kSteelGrey, Material::Metal);
+}
+
+// --- Solarpark --------------------------------------------------------------
+void solarPark(Frame& f, int level) {
+    const SolarGrid g = solarGrid({f.hx, f.hz});
+    const float tilt = 0.5f; // ~29° zur Straße (Süden) geneigt
+    const float tableW = 3.2f;
+    const float tableD = level >= 2 ? 2.6f : 1.9f;
+    const float lift = level >= 3 ? 1.4f : 0.7f;
+    const glm::vec3 cell = hex("#1d2b4a");
+    const float pitchX = (f.hx * 2.0f - 2.0f) / static_cast<float>(g.tables);
+    for (int r = 0; r < g.rows; ++r) {
+        const float z = -f.hz + 6.0f + 5.0f * static_cast<float>(r);
+        for (int t = 0; t < g.tables; ++t) {
+            const float x = -f.hx + 1.0f + pitchX * (static_cast<float>(t) + 0.5f);
+            // Gestell
+            for (float k : {-1.0f, 1.0f}) {
+                f.box(x + k * tableW * 0.4f, z - tableD * 0.3f, 0.05f, 0.05f, 0.0f, lift, kSteelGrey, Material::Metal);
+                f.box(x + k * tableW * 0.4f, z + tableD * 0.3f, 0.05f, 0.05f, 0.0f,
+                      lift + tableD * 0.6f * std::sin(tilt), kSteelGrey, Material::Metal);
+            }
+            // Modulfläche (zur Straße geneigt) mit Rahmen
+            MeshData panel;
+            appendBox(panel, glm::vec3(0.0f), glm::vec3(tableW, 0.06f, tableD), cell);
+            glm::mat4 m = f.basis(x, lift + tableD * 0.5f * std::sin(tilt) + 0.05f, z);
+            m = glm::rotate(m, tilt, glm::vec3(1, 0, 0));
+            f.shape(panel, m, Material::Glass);
+            MeshData frame;
+            appendBox(frame, glm::vec3(0.0f, -0.04f, 0.0f), glm::vec3(tableW + 0.08f, 0.06f, tableD + 0.08f),
+                      hex("#c8ccd0"));
+            f.shape(frame, m, Material::Metal);
+        }
+    }
+    // Wechselrichter-Häuschen vorne
+    const int houses = level;
+    for (int i = 0; i < houses; ++i) {
+        const float x = -f.hx + 2.5f + 5.0f * static_cast<float>(i);
+        f.box(x, -f.hz + 2.2f, 1.6f, 1.1f, 0.0f, 2.4f, hex("#d6d4cc"), Material::Plaster);
+        f.box(x, -f.hz + 2.2f, 1.75f, 1.25f, 2.4f, 2.6f, kSteelGrey, Material::Metal);
+    }
+    // Zaun rundum
+    for (int side = 0; side < 4; ++side) {
+        if (side < 2) {
+            f.box(0.0f, side == 0 ? -f.hz + 0.4f : f.hz - 0.3f, f.hx - 0.3f, 0.03f, 0.0f, 1.6f, hex("#9aa0a6"),
+                  Material::Metal);
+        } else {
+            f.box(side == 2 ? -f.hx + 0.3f : f.hx - 0.3f, 0.0f, 0.03f, f.hz - 0.3f, 0.0f, 1.6f, hex("#9aa0a6"),
+                  Material::Metal);
+        }
+    }
+    f.lamp(f.hx - 1.5f, -f.hz + 1.0f);
+}
+
+// --- Wasserwerk -------------------------------------------------------------
+void waterWorks(Frame& f, int level, int city, uint32_t seed) {
+    Look l = lookOf(BuildingType::Villa, city, seed, {RoofKind::Hip});
+    l.style.shutterChance = 0.0f;
+    l.style.flowerBoxChance = 0.0f;
+    const int brick = findPaletteIndex("Backstein rot");
+    if (brick >= 0) {
+        l.palette = brick;
+    }
+    const float W = f.hx * 2.0f;
+    const float D = f.hz * 2.0f;
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, hex("#7d7e80"), Material::Cobble);
+    // Pumpenhaus vorne
+    const float pw = std::clamp(W * 0.42f, 9.0f, 18.0f);
+    const float pd = std::clamp(D * 0.3f, 7.0f, 11.0f);
+    const float px = -f.hx + pw * 0.5f + 1.0f;
+    const float pz = -f.hz + pd * 0.5f + 1.5f;
+    f.house(l.style, l.palette, px, pz, pw * 0.5f, pd * 0.5f, level >= 3 ? 3 : 2, seed, true);
+    // Filterbecken hinten: runde Becken, zugefroren
+    const int basins = 1 + level;
+    const float br = std::clamp(std::min((W - 4.0f) / static_cast<float>(basins) * 0.42f, (D - pd - 6.0f) * 0.3f), 2.5f, 6.0f);
+    const float bz = pz + pd * 0.5f + 2.5f + br;
+    for (int i = 0; i < basins; ++i) {
+        const float x = -f.hx + 2.0f + (W - 4.0f) * (static_cast<float>(i) + 0.5f) / static_cast<float>(basins);
+        if (bz + br > f.hz - 0.5f) {
+            break;
+        }
+        f.cylinder(x, 0.0f, bz, br, 0.9f, kConcrete, Material::Stone, 28);
+        f.cylinder(x, 0.0f, bz, br - 0.35f, 0.92f, hex("#9fc3d6"), Material::Ice, 28);
+        f.box(x, bz, br - 0.3f, 0.15f, 0.95f, 1.1f, kSteelGrey, Material::Metal); // Räumerbrücke
+        f.cylinder(x, 0.9f, bz, 0.35f, 0.8f, kSteelGrey, Material::Metal, 10);
+    }
+    // Rohre vom Pumpenhaus zu den Becken
+    f.beam(glm::vec3(px, 0.6f, pz + pd * 0.5f), glm::vec3(px, 0.6f, bz - br), 0.45f, 0.45f, hex("#3d6b8a"),
+           Material::Metal);
+    // Wasserturm (ab Stufe 2): Schaft aus Ziegeln, runder Kessel, Kupferhaube
+    if (level >= 2) {
+        const float tx = f.hx - 4.5f;
+        const float tz = -f.hz + 5.0f;
+        const float shaft = level >= 3 ? 20.0f : 15.0f;
+        f.cylinder(tx, 0.0f, tz, 2.2f, shaft, kBrickRed, Material::Brick, 16);
+        for (int k = 1; k <= 3; ++k) {
+            f.box(tx, tz - 2.15f, 0.35f, 0.1f, shaft * static_cast<float>(k) / 4.0f - 0.8f,
+                  shaft * static_cast<float>(k) / 4.0f + 0.4f, hex("#e9d9a8"), Material::Emissive);
+        }
+        const float tr = level >= 3 ? 5.0f : 4.0f;
+        f.lathe(tx, shaft, tz, {{2.2f, 0.0f}, {tr, 1.6f}, {tr, 5.0f}, {tr * 0.9f, 5.4f}}, hex("#c9c2b2"), Material::Plaster,
+                24);
+        f.cylinder(tx, shaft + 5.4f, tz, tr * 0.92f, 0.3f, kWhiteStone, Material::Stone, 24);
+        f.spire(tx, shaft + 5.7f, tz, tr * 0.95f, 3.2f, kCopper, Material::Copper, 16);
+        for (int k = 0; k < 6; ++k) { // kleine Fenster im Kessel
+            const float a = kPi * 2.0f * static_cast<float>(k) / 6.0f;
+            f.box(tx + std::cos(a) * (tr + 0.02f), tz + std::sin(a) * (tr + 0.02f), 0.3f, 0.3f, shaft + 2.8f, shaft + 3.6f,
+                  hex("#e9d9a8"), Material::Emissive);
+        }
+    }
+    f.lamp(px + pw * 0.5f + 1.2f, -f.hz + 0.9f);
+}
+
+// --- Müllhof ----------------------------------------------------------------
+void wasteDepot(Frame& f, int level, int city, uint32_t seed) {
+    Look hall = lookOf(BuildingType::Commercial, city, seed, {RoofKind::Flat}, 5.6f);
+    hall.style.plinthHeight = 0.3f;
+    const float W = f.hx * 2.0f;
+    const float D = f.hz * 2.0f;
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, kYardGrey, Material::Asphalt);
+    // Fahrzeughalle vorne links: orange Rolltore
+    const float hw = std::clamp(W * 0.5f, 10.0f, 26.0f);
+    const float hd = std::clamp(D * 0.4f, 8.0f, 16.0f);
+    const float hxp = -f.hx + hw * 0.5f + 1.0f;
+    const float hzp = -f.hz + hd * 0.5f + 1.5f;
+    const float top = f.house(hall.style, hall.palette, hxp, hzp, hw * 0.5f, hd * 0.5f, 1, seed, false);
+    const int doors = std::max(1, static_cast<int>(hw / 4.8f));
+    for (int i = 0; i < doors; ++i) {
+        const float x = hxp - hw * 0.5f + hw * (static_cast<float>(i) + 0.5f) / static_cast<float>(doors);
+        f.box(x, hzp - hd * 0.5f - 0.04f, 1.8f, 0.06f, 0.05f, 4.4f, kWhiteStone, Material::Stone);
+        f.box(x, hzp - hd * 0.5f - 0.08f, 1.6f, 0.06f, 0.1f, 4.25f, hex("#e07a1f"), Material::Paint);
+        for (int k = 1; k < 6; ++k) {
+            const float y = 0.1f + 4.15f * static_cast<float>(k) / 6.0f;
+            f.box(x, hzp - hd * 0.5f - 0.13f, 1.55f, 0.02f, y - 0.03f, y + 0.03f, hex("#b85f12"), Material::Paint);
+        }
+        f.wallLight(x, 4.8f, hzp - hd * 0.5f - 0.12f, glm::vec3(1.0f, 0.85f, 0.6f), 5.0f);
+    }
+    f.box(hxp, hzp - hd * 0.5f - 0.06f, hw * 0.5f, 0.06f, top - 0.9f, top - 0.4f, hex("#e07a1f"), Material::Paint);
+    // Müllwagen in der Einfahrt (Kit-Modell)
+    f.piece("truck_garbage", hxp - hw * 0.5f + hw * 0.5f / static_cast<float>(doors), 0.03f, hzp - hd * 0.5f - 4.2f, kPi,
+            0.9f, std::max(0, vehiclePaletteIndex("Müllabfuhr")));
+    // Wertstoff-Container in einer Reihe rechts
+    const glm::vec3 binColors[4] = {hex("#1f5fbf"), hex("#e8c21c"), hex("#2f8f3a"), hex("#6b6f74")};
+    const float cx0 = hxp + hw * 0.5f + 3.0f;
+    const int bins = std::clamp(static_cast<int>((f.hx - 1.0f - cx0) / 2.8f), 0, 4 + 2 * level);
+    for (int i = 0; i < bins; ++i) {
+        const float x = cx0 + 1.2f + 2.8f * static_cast<float>(i);
+        const float z = -f.hz + 3.0f;
+        const glm::vec3 c = binColors[i % 4];
+        f.box(x, z, 1.1f, 1.6f, 0.0f, 1.7f, c, Material::Metal);
+        f.box(x, z, 1.15f, 1.65f, 1.7f, 1.85f, c * 0.75f, Material::Metal);
+        f.box(x, z - 1.62f, 0.5f, 0.03f, 1.1f, 1.4f, kWhiteStone, Material::Paint); // Schild
+    }
+    // Müllberg aus Säcken hinten (ab Stufe 2) und Presse
+    const float heapZ = std::min(hzp + hd * 0.5f + 5.0f, f.hz - 4.0f);
+    if (level >= 2 && heapZ > hzp + hd * 0.5f + 2.0f) {
+        for (int i = 0; i < 18 + 10 * level; ++i) {
+            const uint32_t h = hashU(seed * 7u + static_cast<uint32_t>(i));
+            const float a = static_cast<float>(h % 628) * 0.01f;
+            const float rr = static_cast<float>((h >> 10) % 100) * 0.035f;
+            const float x = hxp + std::cos(a) * rr;
+            const float z = heapZ + std::sin(a) * rr * 0.7f;
+            const float y = std::max(0.0f, 1.6f - rr * 0.5f) * static_cast<float>((h >> 4) % 3) * 0.5f;
+            const glm::vec3 c = (h >> 20) % 4 == 0 ? hex("#3a5a9a") : ((h >> 20) % 4 == 1 ? hex("#4a4a4c") : hex("#1d1d20"));
+            f.dome(x, y + 0.45f, z, 0.55f + static_cast<float>((h >> 14) % 10) * 0.03f, c, Material::Fabric);
+        }
+        f.box(hxp + hw * 0.35f, heapZ, 2.0f, 1.4f, 0.0f, 2.6f, hex("#2f6b3a"), Material::Metal); // Presse
+        f.box(hxp + hw * 0.35f, heapZ - 1.4f, 1.8f, 0.05f, 0.4f, 2.3f, kDark, Material::Metal);
+    }
+    // Müllverbrennung (Stufe 3): Kesselbau mit Schornstein hinten rechts
+    if (level >= 3) {
+        const float bw = std::min(10.0f, W * 0.3f);
+        const float bx = f.hx - bw * 0.5f - 1.0f;
+        const float bz = f.hz - 6.0f;
+        f.box(bx, bz, bw * 0.5f, 4.5f, 0.0f, 12.0f, hex("#b7b3aa"), Material::Plaster);
+        f.box(bx, bz, bw * 0.5f + 0.2f, 4.7f, 12.0f, 12.5f, kSteelGrey, Material::Metal);
+        for (int k = 0; k < 3; ++k) {
+            f.box(bx - bw * 0.3f + bw * 0.3f * static_cast<float>(k), bz - 4.55f, 0.8f, 0.05f, 7.0f, 10.5f,
+                  hex("#e9d9a8"), Material::Emissive);
+        }
+        stack(f, bx - bw * 0.5f - 2.2f, bz + 2.0f, 32.0f, 1.3f);
+    }
+    f.lamp(-f.hx + 1.0f, -f.hz + 0.8f);
+    f.lamp(f.hx - 1.0f, -f.hz + 0.8f);
+}
+
 } // namespace
+
+UtilityService utilityOf(CivicType type) {
+    switch (type) {
+    case CivicType::PowerCoal:
+    case CivicType::PowerWind:
+    case CivicType::PowerSolar: return UtilityService::Power;
+    case CivicType::WaterWorks: return UtilityService::Water;
+    case CivicType::WasteDepot: return UtilityService::Waste;
+    default: return UtilityService::None;
+    }
+}
+
+int civicCapacity(CivicType type, int level, const LotLayout& layout) {
+    level = std::clamp(level, 1, kCivicMaxLevel);
+    const glm::vec2 half = layout.houses.empty() ? glm::vec2(10.0f) : layout.houses[0].halfSize;
+    switch (type) {
+    case CivicType::PowerCoal: {
+        static const int kCap[3] = {400, 1000, 2200};
+        return kCap[level - 1];
+    }
+    case CivicType::PowerWind: {
+        const WindGrid g = windGrid(half);
+        static const int kPer[3] = {60, 90, 130}; // je Windrad (größere Rotoren)
+        return g.nx * g.nz * kPer[level - 1];
+    }
+    case CivicType::PowerSolar: {
+        const SolarGrid g = solarGrid(half);
+        static const int kPer[3] = {2, 3, 4}; // je Modultisch (im Winter wenig Sonne)
+        return g.rows * g.tables * kPer[level - 1];
+    }
+    case CivicType::WaterWorks: {
+        static const int kCap[3] = {300, 800, 1800};
+        return kCap[level - 1];
+    }
+    case CivicType::WasteDepot: return level; // Müllwagen (Fläche kommt in Utilities dazu)
+    default: return 0;
+    }
+}
 
 const CivicInfo& civicInfo(CivicType type) {
     static const CivicInfo kInfos[kCivicTypes] = {
@@ -651,6 +1151,18 @@ const CivicInfo& civicInfo(CivicType type) {
         {"Bibliothek", {"Stadtbibliothek mit Säulen", "Säulenhalle mit Giebel", "Zentralbibliothek mit Glaslaterne"},
          {0.45f, 0.30f, 0.20f}},
         {"Museum", {"Museum mit Säulenfront", "Ausstellungsflügel", "Großes Museum mit Kuppel"}, {0.70f, 0.62f, 0.45f}},
+        {"Heizkraftwerk", {"Kesselhaus mit Schornstein und Kohlenhalde", "Zweiter Schornstein und Kühlturm",
+                           "Großkraftwerk mit drei Schornsteinen"},
+         {0.35f, 0.33f, 0.32f}},
+        {"Windpark", {"Windräder (mehr Fläche = mehr Windräder)", "Höhere Türme, größere Rotoren",
+                      "Große Windräder mit viel Leistung"},
+         {0.85f, 0.88f, 0.90f}},
+        {"Solarpark", {"Solarmodule (mehr Fläche = mehr Module)", "Größere Module", "Aufgeständerte Hochleistungsmodule"},
+         {0.15f, 0.22f, 0.40f}},
+        {"Wasserwerk", {"Pumpenhaus mit Filterbecken", "Wasserturm und mehr Becken", "Großes Wasserwerk, hoher Wasserturm"},
+         {0.25f, 0.55f, 0.85f}},
+        {"Müllhof", {"Wertstoffhof mit Halle und Containern", "Mehr Müllwagen, Presse", "Müllverbrennung mit Schornstein"},
+         {0.88f, 0.48f, 0.12f}},
     };
     const int t = std::clamp(static_cast<int>(type) - 1, 0, kCivicTypes - 1);
     return kInfos[t];
@@ -672,6 +1184,19 @@ LotLayout layoutCivic(const Polyline& outline, const LotLayout& base, CivicType 
     }
     const LocalRect r = largestRect(outline, origin, ax, ay);
     if (r.w() < 4.0f || r.d() < 4.0f) {
+        return out;
+    }
+    // Versorgung: das Werk nimmt die ganze Fläche ein (Windräder/Module/Halden verteilen sich darin)
+    if (utilityOf(type) != UtilityService::None) {
+        LotLayout::House main;
+        main.type = BuildingType::Commercial;
+        main.center = origin + ax * (0.5f * (r.u0 + r.u1)) + ay * (0.5f * (r.v0 + r.v1) + 0.25f);
+        main.axisX = ax;
+        main.axisY = ay;
+        main.halfSize = glm::vec2(r.w() - 1.0f, r.d() - 1.5f) * 0.5f;
+        main.floors = level + 1;
+        main.seed = seed;
+        out.houses.push_back(main);
         return out;
     }
     // Hauptgebäude: Wunschmaße der Stufe, mit der Fläche skaliert (große Fläche -> größeres Gebäude)
@@ -748,6 +1273,11 @@ void buildCivic(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit& 
     case CivicType::Church: church(f, level, cityStyle, seed); break;
     case CivicType::Library: classical(f, level, cityStyle, seed, false); break;
     case CivicType::Museum: classical(f, level, cityStyle, seed, true); break;
+    case CivicType::PowerCoal: coalPlant(f, level, seed); break;
+    case CivicType::PowerWind: windPark(f, level, seed); break;
+    case CivicType::PowerSolar: solarPark(f, level); break;
+    case CivicType::WaterWorks: waterWorks(f, level, cityStyle, seed); break;
+    case CivicType::WasteDepot: wasteDepot(f, level, cityStyle, seed); break;
     default: break;
     }
 }

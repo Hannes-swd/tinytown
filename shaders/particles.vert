@@ -38,7 +38,8 @@ void main() {
         float camDist = length(cam - target);
         float S = clamp(camDist * 0.95, 26.0, 160.0);
         vec3 box = vec3(S, S * 0.65, S);
-        vec3 boxCenter = mix(cam, target, 0.55);
+        // weit rausgezoomt fällt der Schnee vor der Kamera (nicht als Fleck über der Stadt)
+        vec3 boxCenter = cam + (target - cam) * (min(camDist * 0.55, 90.0) / max(camDist, 1e-3));
 
         float fall = 1.3 + 1.1 * s.w;                       // Meter pro Sekunde
         vec3 p = s.xyz * box;

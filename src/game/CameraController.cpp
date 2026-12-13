@@ -10,9 +10,9 @@ namespace tt {
 namespace {
 
 constexpr float kMinPitch = glm::radians(8.0f);
-constexpr float kMaxPitch = glm::radians(86.0f);
+constexpr float kMaxPitch = glm::radians(89.0f);
 constexpr float kMinDistance = 4.0f;
-constexpr float kMaxDistance = 160.0f;
+constexpr float kMaxDistance = 12000.0f; // praktisch unbegrenzt (Fern-Landschaft wächst mit)
 
 constexpr float kMouseRotateSpeed = 0.006f; // Radiant pro Pixel
 constexpr float kMousePanSpeed = 0.0016f;   // Anteil der Entfernung pro Pixel
@@ -162,6 +162,9 @@ Camera CameraController::camera() const {
     cam.target = m_current.target;
     cam.eye = lookPoint() + orbitDirection() * m_current.distance + glm::vec3(0.0f, m_lift, 0.0f);
     cam.fovY = glm::radians(35.0f);
+    const float d = m_current.distance;
+    cam.nearZ = std::clamp(d * 0.01f, 0.5f, 80.0f);
+    cam.farZ = viewRadius(d) + d + 300.0f;
     return cam;
 }
 

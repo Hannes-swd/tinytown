@@ -1,0 +1,1215 @@
+#include "game/CityStats.h"
+
+#include "city/Civic.h"
+#include "city/GardenAddons.h"
+#include "city/HouseLayout.h"
+#include "city/Lots.h"
+#include "city/Nature.h"
+#include "city/RoadNetwork.h"
+#include "game/Budget.h"
+#include "geometry/Polyline.h"
+#include "game/Emergency.h"
+#include "game/Traffic.h"
+#include "game/VehicleCatalog.h"
+#include "game/Utilities.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace tt {
+
+namespace {
+
+// Gewichte der Werte in der Zufriedenheit (Summe 1)
+constexpr std::array<float, kFactors> kWeights = {
+    0.10f, // Sicherheit
+    0.07f, // Feuerschutz
+    0.09f, // Gesundheit
+    0.11f, // Sauberkeit
+    0.16f, // Versorgung
+    0.08f, // Bildung
+    0.05f, // Kultur
+    0.09f, // Natur
+    0.06f, // Freizeit
+    0.07f, // Ruhe
+    0.12f, // Arbeit
+};
+
+constexpr float kRecomputeEvery = 2.0f;  // Sekunden Spielzeit
+constexpr float kIncidentTime = 600.0f;  // so lange drückt ein Einsatz auf die Stimmung
+constexpr float kIncidentRadius = 70.0f;
+constexpr float kHouseCell = 24.0f;
+constexpr float kWorkShare = 0.55f;      // so viele Einwohner wollen arbeiten
+constexpr float kRecentWindow = 300.0f;  // Zuzug/Wegzug der letzten 5 Minuten
+constexpr float kVanRange = 320.0f;      // Umzugswagen nur so nah an der Kamera, sonst sofort
+constexpr int kMaxVans = 5;
+constexpr float kVanWait = 18.0f;        // so lange steht der Wagen vor dem Haus
+
+// Reichweite: bis 55 % des Radius voll, dann linear bis 0
+float coverage(float d, float r) {
+    if (r <= 0.0f) {
+        return 0.0f;
+    }
+    if (d <= 0.55f * r) {
+        return 1.0f;
+    }
+    return std::clamp((r - d) / (0.45f * r), 0.0f, 1.0f);
+}
+
+int64_t cellKey(int x, int z) {
+    return (static_cast<int64_t>(x) << 32) ^ static_cast<int64_t>(static_cast<uint32_t>(z));
+}
+
+// Einwohner je Haushalt (Haushalte = Grundfläche x Geschosse / 90 m², wie bei der Versorgung)
+float perHousehold(BuildingType t) {
+    switch (t) {
+    case BuildingType::Hut: return 2.2f;
+    case BuildingType::House: return 3.0f;
+    case BuildingType::Villa: return 3.4f;
+    case BuildingType::RowHouse: return 2.8f;
+    case BuildingType::Courtyard: return 2.3f;
+    case BuildingType::Apartment: return 2.1f;
+    case BuildingType::Mansion: return 3.2f;
+    case BuildingType::Commercial: return 1.4f; // vor allem Büros
+    case BuildingType::Tower: return 1.9f;
+    case BuildingType::Skyscraper: return 1.8f;
+    default: return 2.5f;
+    }
+}
+
+// Belegung, zu der ein Haus bei dieser Zufriedenheit hinstrebt
+float targetOccupancy(float happiness) { return std::clamp((happiness - 0.15f) * 1.8f, 0.1f, 1.0f); }
+
+const char* level3(float c, const char* good, const char* some, const char* none) {
+    return c >= 0.99f ? good : c > 0.0f ? some : none;
+}
+
+} // namespace
+
+const char* factorName(Factor f) {
+    switch (f) {
+    case Factor::Safety: return "Sicherheit";
+    case Factor::Fire: return "Feuerschutz";
+    case Factor::Health: return "Gesundheit";
+    case Factor::Clean: return "Sauberkeit";
+    case Factor::Supply: return "Versorgung";
+    case Factor::Education: return "Bildung";
+    case Factor::Culture: return "Kultur";
+    case Factor::Nature: return "Natur";
+    case Factor::Leisure: return "Freizeit";
+    case Factor::Quiet: return "Ruhe";
+    case Factor::Jobs: return "Arbeit";
+    default: return "?";
+    }
+}
+
+const char* statMapName(StatMap m) {
+    switch (m) {
+    case StatMap::Happiness: return "Zufriedenheit";
+    case StatMap::Safety: return "Sicherheit";
+    case StatMap::Fire: return "Feuerschutz";
+    case StatMap::Health: return "Gesundheit";
+    case StatMap::Clean: return "Sauberkeit";
+    case StatMap::Supply: return "Versorgung";
+    case StatMap::Education: return "Bildung";
+    case StatMap::Culture: return "Kultur";
+    case StatMap::Nature: return "Natur";
+    case StatMap::Leisure: return "Freizeit";
+    case StatMap::Noise: return "Lärm";
+    case StatMap::Jobs: return "Arbeit";
+    default: return "";
+    }
+}
+
+const char* statMapHint(StatMap m) {
+    switch (m) {
+    case StatMap::Happiness: return "Wo die Leute am glücklichsten sind (alle Werte zusammen)";
+    case StatMap::Safety: return "Polizei in Reichweite; Einbrüche und Unfälle drücken eine Weile";
+    case StatMap::Fire: return "Feuerwehr in Reichweite; Brände drücken eine Weile";
+    case StatMap::Health: return "Krankenhaus in Reichweite; Notfälle drücken eine Weile";
+    case StatMap::Clean: return "Müllabfuhr in Reichweite; Müllberge, Kraftwerk und Müllhof machen schmutzig";
+    case StatMap::Supply: return "Strom und Wasser in den Häusern";
+    case StatMap::Education: return "Schule und Bibliothek in der Nähe";
+    case StatMap::Culture: return "Kirche, Museum und Rathaus in der Nähe";
+    case StatMap::Nature: return "Bäume, Gärten, Höfe und Plätze in der Nähe";
+    case StatMap::Leisure: return "Garten-Anbauten (Spielplatz, Eisbahn ...) und Plätze in der Nähe";
+    case StatMap::Noise: return "Grün = ruhig, rot = laut (Hauptstraßen, Straßen, Kraftwerke)";
+    case StatMap::Jobs: return "Arbeitsplätze in der Nähe (Läden, Büros, öffentliche Gebäude, Werke) und genug Arbeit in der Stadt";
+    default: return "";
+    }
+}
+
+Factor statMapFactor(StatMap m) {
+    switch (m) {
+    case StatMap::Safety: return Factor::Safety;
+    case StatMap::Fire: return Factor::Fire;
+    case StatMap::Health: return Factor::Health;
+    case StatMap::Clean: return Factor::Clean;
+    case StatMap::Supply: return Factor::Supply;
+    case StatMap::Education: return Factor::Education;
+    case StatMap::Culture: return Factor::Culture;
+    case StatMap::Nature: return Factor::Nature;
+    case StatMap::Leisure: return Factor::Leisure;
+    case StatMap::Noise: return Factor::Quiet;
+    case StatMap::Jobs: return Factor::Jobs;
+    default: return Factor::Count;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Punkt-Raster
+// ---------------------------------------------------------------------------
+void CityStats::PointGrid::add(const Source& s) {
+    cells[cellKey(static_cast<int>(std::floor(s.p.x / kCell)), static_cast<int>(std::floor(s.p.y / kCell)))].push_back(s);
+}
+
+float CityStats::PointGrid::sum(glm::vec2 p, float maxR) const {
+    if (cells.empty()) {
+        return 0.0f;
+    }
+    float total = 0.0f;
+    const int x0 = static_cast<int>(std::floor((p.x - maxR) / kCell));
+    const int x1 = static_cast<int>(std::floor((p.x + maxR) / kCell));
+    const int z0 = static_cast<int>(std::floor((p.y - maxR) / kCell));
+    const int z1 = static_cast<int>(std::floor((p.y + maxR) / kCell));
+    for (int x = x0; x <= x1; ++x) {
+        for (int z = z0; z <= z1; ++z) {
+            const auto it = cells.find(cellKey(x, z));
+            if (it == cells.end()) {
+                continue;
+            }
+            for (const Source& s : it->second) {
+                const glm::vec2 d = s.p - p;
+                const float dd = d.x * d.x + d.y * d.y;
+                if (dd < s.radius * s.radius) {
+                    total += s.weight * (1.0f - std::sqrt(dd) / s.radius);
+                }
+            }
+        }
+    }
+    return total;
+}
+
+int CityStats::PointGrid::count(glm::vec2 p, float r) const {
+    int n = 0;
+    const int x0 = static_cast<int>(std::floor((p.x - r) / kCell));
+    const int x1 = static_cast<int>(std::floor((p.x + r) / kCell));
+    const int z0 = static_cast<int>(std::floor((p.y - r) / kCell));
+    const int z1 = static_cast<int>(std::floor((p.y + r) / kCell));
+    for (int x = x0; x <= x1; ++x) {
+        for (int z = z0; z <= z1; ++z) {
+            const auto it = cells.find(cellKey(x, z));
+            if (it == cells.end()) {
+                continue;
+            }
+            for (const Source& s : it->second) {
+                if (glm::distance(s.p, p) < r) {
+                    ++n;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Quellen sammeln
+// ---------------------------------------------------------------------------
+void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lots, const NatureCollection& nature,
+                               const Utilities& utilities) {
+    for (auto& v : m_civic) {
+        v.clear();
+    }
+    m_wasteDepots.clear();
+    m_green.clear();
+    m_leisure.clear();
+    m_noise.clear();
+    m_dirt.clear();
+    m_work.clear();
+    m_civicJobs = 0;
+    m_upkeepServices = 0.0;
+    m_upkeepUtilities = 0.0;
+    m_upkeepRoads = 0.0;
+    // Unterhalt der Straßen und Leitungen (pro Minute)
+    for (const auto& [eid, e] : roads.edges()) {
+        const double len = polylineLength(e.path);
+        m_upkeepRoads += len * roadPricePerMeter(e.type, e.lanes, e.sidewalk > 0.0f) * kRoadUpkeep;
+        m_upkeepUtilities += len * utilityPricePerMeter(e.utilities) * kLineUpkeep;
+    }
+
+    for (const auto& [id, lot] : lots.lots()) {
+        // Gärten, Höfe, Straßenbäume
+        for (const LotLayout::Patch& g : lot.layout.green) {
+            const Polyline& o = g.outline;
+            if (o.size() < 3) {
+                continue;
+            }
+            glm::vec2 c(0.0f);
+            float area = 0.0f;
+            for (size_t i = 0; i < o.size(); ++i) {
+                const glm::vec2 a = o[i];
+                const glm::vec2 b = o[(i + 1) % o.size()];
+                area += a.x * b.y - b.x * a.y;
+                c += a;
+            }
+            c /= static_cast<float>(o.size());
+            area = std::abs(area) * 0.5f;
+            m_green.add({c, 40.0f, std::clamp(area / 120.0f, 0.2f, 2.0f)});
+        }
+        for (const glm::vec2& t : lot.layout.streetTrees) {
+            m_green.add({t, 30.0f, 0.35f});
+        }
+        if (lot.plaza && !lot.corners.empty()) {
+            glm::vec2 c(0.0f);
+            for (const glm::vec2& p : lot.corners) {
+                c += p;
+            }
+            c /= static_cast<float>(lot.corners.size());
+            m_green.add({c, 60.0f, 2.0f});
+            m_leisure.add({c, 120.0f, 1.5f});
+        }
+        // Anbauten im Garten/Hof
+        for (const auto& [slot, addon] : lot.addons) {
+            if (slot >= lot.layout.gardenSlots.size()) {
+                continue;
+            }
+            const glm::vec2 c = lot.layout.gardenSlots[slot].center;
+            const float w = 0.6f + 0.4f * static_cast<float>(addon.level);
+            m_leisure.add({c, 110.0f, w});
+            if (addon.kind == AddonKind::Vegetable || addon.kind == AddonKind::Pavilion ||
+                addon.kind == AddonKind::Cemetery || addon.kind == AddonKind::ReadingGarden ||
+                addon.kind == AddonKind::ClinicPark || addon.kind == AddonKind::Sculptures) {
+                m_green.add({c, 40.0f, 0.8f});
+            }
+        }
+        // Öffentliche Gebäude und Werke
+        if (lot.civic != CivicType::None && !lot.layout.houses.empty()) {
+            const glm::vec2 c = lot.layout.houses[0].center;
+            const int lvl = std::clamp(lot.civicLevel, 1, 3);
+            const float er = Emergency::radiusFor(lvl);    // 140 / 200 / 270
+            const float sr = 110.0f + 50.0f * static_cast<float>(lvl); // Schule, Kultur: 160 / 210 / 260
+            int slot = -1;
+            float radius = er;
+            switch (lot.civic) {
+            case CivicType::Police: slot = 0; break;
+            case CivicType::FireStation: slot = 1; break;
+            case CivicType::Hospital: slot = 2; break;
+            case CivicType::School: slot = 3; radius = sr; break;
+            case CivicType::Library: slot = 4; radius = sr; break;
+            case CivicType::Church: slot = 5; radius = sr; break;
+            case CivicType::Museum: slot = 6; radius = sr; break;
+            case CivicType::TownHall: slot = 7; radius = sr; break;
+            case CivicType::PowerCoal:
+                m_noise.add({c, 130.0f, 0.75f});
+                m_dirt.add({c, 120.0f, 0.55f});
+                break;
+            case CivicType::PowerWind: m_noise.add({c, 70.0f, 0.3f}); break;
+            case CivicType::WasteDepot:
+                m_noise.add({c, 70.0f, 0.3f});
+                m_dirt.add({c, 70.0f, 0.35f});
+                break;
+            default: break;
+            }
+            if (slot >= 0) {
+                m_civic[slot].push_back({c, radius, 1.0f});
+            }
+            // Arbeitsplätze je Ausbaustufe (später: Industriegebiete als weitere Quelle hier)
+            int perLevel = 0;
+            switch (lot.civic) {
+            case CivicType::FireStation: perLevel = 15; break;
+            case CivicType::Hospital: perLevel = 40; break;
+            case CivicType::School: perLevel = 20; break;
+            case CivicType::Police: perLevel = 15; break;
+            case CivicType::TownHall: perLevel = 25; break;
+            case CivicType::Church: perLevel = 4; break;
+            case CivicType::Library: perLevel = 8; break;
+            case CivicType::Museum: perLevel = 12; break;
+            case CivicType::PowerCoal: perLevel = 40; break;
+            case CivicType::PowerWind: perLevel = 6; break;
+            case CivicType::PowerSolar: perLevel = 4; break;
+            case CivicType::WaterWorks: perLevel = 15; break;
+            case CivicType::WasteDepot: perLevel = 20; break;
+            default: break;
+            }
+            // Unterhalt: ein kleiner Teil des Baupreises pro Minute
+            {
+                const double upkeep = civicPrice(lot.civic, lvl, 0.0f) * kCivicUpkeep;
+                (utilityOf(lot.civic) != UtilityService::None ? m_upkeepUtilities : m_upkeepServices) += upkeep;
+            }
+            if (perLevel > 0) {
+                const int jobs = perLevel * lvl;
+                m_civicJobs += jobs;
+                m_work.add({c, 350.0f, static_cast<float>(jobs)});
+            }
+        }
+    }
+    for (const PlantInfo& p : utilities.plants()) {
+        if (p.service == UtilityService::Waste) {
+            m_wasteDepots.push_back({p.position, p.radius, 1.0f});
+        }
+    }
+    // Müllberge
+    for (const HouseSupply& h : utilities.houses()) {
+        if (!h.plant && h.garbage > 1.0f) {
+            m_dirt.add({h.center, 35.0f, 0.25f * std::min(h.garbage - 0.6f, 2.0f)});
+        }
+    }
+    // Von Hand gesetzte Bäume und Büsche
+    for (const NatureItem& n : nature.items()) {
+        if (n.piece == "street_lamp") {
+            continue;
+        }
+        m_green.add({n.position, 30.0f, 0.4f});
+    }
+    // Straßenlärm: Punkte alle 6 m entlang der Mittellinie
+    for (const auto& [id, e] : roads.edges()) {
+        float radius = 0.0f;
+        float weight = 0.0f;
+        switch (e.type) {
+        case RoadType::Avenue:
+            radius = 45.0f;
+            weight = 0.07f + 0.02f * static_cast<float>(std::max(0, e.lanes - 1));
+            break;
+        case RoadType::Street:
+            radius = 25.0f;
+            weight = 0.045f + 0.02f * static_cast<float>(std::max(0, e.lanes - 1));
+            break;
+        default: break;
+        }
+        if (weight <= 0.0f || e.path.size() < 2) {
+            continue;
+        }
+        float carry = 0.0f;
+        for (size_t i = 0; i + 1 < e.path.size(); ++i) {
+            const glm::vec2 a = e.path[i];
+            const glm::vec2 b = e.path[i + 1];
+            const float len = glm::length(b - a);
+            float t = carry;
+            while (t < len) {
+                m_noise.add({a + (b - a) * (t / std::max(len, 1e-4f)), radius, weight});
+                t += 6.0f;
+            }
+            carry = t - len;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Werte an einer Stelle
+// ---------------------------------------------------------------------------
+void CityStats::spatial(glm::vec2 p, std::array<float, kFactors>& f, std::array<std::string, kFactors>* why) const {
+    const auto best = [&](int slot) {
+        float c = 0.0f;
+        for (const Source& s : m_civic[slot]) {
+            c = std::max(c, coverage(glm::distance(s.p, p), s.radius));
+        }
+        return c;
+    };
+    // Einsätze in der Nähe
+    float hit[kFactors] = {};
+    for (const Incident& in : m_incidents) {
+        const float d = glm::distance(in.p, p);
+        if (d < kIncidentRadius) {
+            hit[in.factor] += 0.35f * (1.0f - in.age / kIncidentTime) * (1.0f - d / kIncidentRadius);
+        }
+    }
+    const auto incident = [&](Factor fac) { return std::min(hit[static_cast<int>(fac)], 0.5f); };
+
+    const float police = best(0);
+    const float fire = best(1);
+    const float hospital = best(2);
+    const float school = best(3);
+    const float library = best(4);
+    const float church = best(5);
+    const float museum = best(6);
+    const float hall = best(7);
+
+    f[static_cast<size_t>(Factor::Safety)] = std::clamp(0.3f + 0.7f * police - incident(Factor::Safety), 0.0f, 1.0f);
+    f[static_cast<size_t>(Factor::Fire)] = std::clamp(0.3f + 0.7f * fire - incident(Factor::Fire), 0.0f, 1.0f);
+    f[static_cast<size_t>(Factor::Health)] = std::clamp(0.3f + 0.7f * hospital - incident(Factor::Health), 0.0f, 1.0f);
+    f[static_cast<size_t>(Factor::Education)] = std::clamp(0.2f + 0.55f * school + 0.25f * library, 0.0f, 1.0f);
+    f[static_cast<size_t>(Factor::Culture)] =
+        std::clamp(0.2f + 0.8f * std::min(1.0f, 0.45f * church + 0.45f * museum + 0.35f * hall), 0.0f, 1.0f);
+    const float green = m_green.sum(p, 60.0f);
+    f[static_cast<size_t>(Factor::Nature)] = 0.15f + 0.85f * (1.0f - std::exp(-green / 5.0f));
+    const float fun = m_leisure.sum(p, 120.0f);
+    f[static_cast<size_t>(Factor::Leisure)] = 0.15f + 0.85f * (1.0f - std::exp(-fun / 2.5f));
+    const float noise = m_noise.sum(p, 130.0f);
+    f[static_cast<size_t>(Factor::Quiet)] = std::clamp(1.0f - noise, 0.0f, 1.0f);
+    float waste = 0.0f;
+    for (const Source& s : m_wasteDepots) {
+        waste = std::max(waste, coverage(glm::distance(s.p, p), s.radius * 1.6f)); // Abfuhr reicht ganz bis zum Rand
+        if (glm::distance(s.p, p) < s.radius) {
+            waste = 1.0f;
+        }
+    }
+    const float dirt = m_dirt.sum(p, 120.0f);
+    f[static_cast<size_t>(Factor::Clean)] =
+        std::clamp(0.35f + 0.55f * waste - std::min(dirt, 0.6f) + 0.1f * (f[static_cast<size_t>(Factor::Nature)] - 0.15f), 0.0f, 1.0f);
+    f[static_cast<size_t>(Factor::Supply)] = 1.0f;
+    // Arbeit: genug Stellen in der ganzen Stadt + Arbeitsplätze in der Nähe (kurzer Weg)
+    const float nearJobs = m_work.sum(p, 350.0f);
+    f[static_cast<size_t>(Factor::Jobs)] =
+        std::clamp(0.2f + 0.5f * m_employment + 0.3f * std::min(1.0f, nearJobs / 40.0f), 0.0f, 1.0f);
+
+    if (why) {
+        auto& w = *why;
+        std::string job = m_employment >= 0.99f  ? "Genug Arbeit in der Stadt"
+                          : m_employment > 0.6f ? "Nicht für alle Arbeit in der Stadt"
+                                                : "Viele Arbeitslose: Läden, Geschäftshäuser, öffentliche Gebäude bauen";
+        job += nearJobs > 30.0f ? "\nArbeitsplätze in der Nähe" : nearJobs > 5.0f ? "\nEin paar Arbeitsplätze in der Nähe"
+                                                                                 : "\nWeiter Weg zur Arbeit";
+        w[static_cast<size_t>(Factor::Jobs)] = job;
+        w[static_cast<size_t>(Factor::Safety)] =
+            level3(police, "Polizei in Reichweite", "Polizei am Rand ihrer Reichweite", "Keine Polizei in der Nähe");
+        w[static_cast<size_t>(Factor::Fire)] =
+            level3(fire, "Feuerwehr in Reichweite", "Feuerwehr am Rand ihrer Reichweite", "Keine Feuerwehr in der Nähe");
+        w[static_cast<size_t>(Factor::Health)] =
+            level3(hospital, "Krankenhaus in Reichweite", "Krankenhaus am Rand seiner Reichweite", "Kein Krankenhaus in der Nähe");
+        if (incident(Factor::Safety) > 0.03f) {
+            w[static_cast<size_t>(Factor::Safety)] += "\nEinbruch, Diebstahl oder Unfall in der Nähe";
+        }
+        if (incident(Factor::Fire) > 0.03f) {
+            w[static_cast<size_t>(Factor::Fire)] += "\nKürzlich hat es in der Nähe gebrannt";
+        }
+        if (incident(Factor::Health) > 0.03f) {
+            w[static_cast<size_t>(Factor::Health)] += "\nNotfall in der Nähe";
+        }
+        std::string edu = school > 0.0f ? "Schule in der Nähe" : "Keine Schule in der Nähe";
+        edu += library > 0.0f ? ", Bibliothek in der Nähe" : ", keine Bibliothek";
+        w[static_cast<size_t>(Factor::Education)] = edu;
+        std::string cul;
+        const auto addCul = [&](float c, const char* name) {
+            if (c > 0.0f) {
+                cul += cul.empty() ? name : std::string(", ") + name;
+            }
+        };
+        addCul(church, "Kirche");
+        addCul(museum, "Museum");
+        addCul(hall, "Rathaus");
+        w[static_cast<size_t>(Factor::Culture)] = cul.empty() ? "Keine Kirche, kein Museum, kein Rathaus in der Nähe" : cul + " in der Nähe";
+        w[static_cast<size_t>(Factor::Nature)] = green > 6.0f   ? "Viel Grün: Gärten, Bäume, Höfe"
+                                                 : green > 2.0f ? "Etwas Grün in der Nähe"
+                                                                : "Kaum Grün: Bäume pflanzen, Gärten anlegen";
+        w[static_cast<size_t>(Factor::Leisure)] = fun > 2.5f   ? "Viel zu tun: Spielplätze, Eisbahnen, Plätze"
+                                                  : fun > 0.5f ? "Ein paar Freizeitangebote in der Nähe"
+                                                               : "Nichts los: Garten-Anbauten bauen (Spielplatz, Eisbahn ...)";
+        w[static_cast<size_t>(Factor::Quiet)] = noise > 0.5f    ? "Laut: Hauptstraße oder Kraftwerk direkt daneben"
+                                                : noise > 0.15f ? "Etwas Verkehrslärm"
+                                                                : "Ruhige Lage";
+        std::string clean = waste >= 0.99f ? "Müllabfuhr in Reichweite" : "Kein Müllhof in Reichweite";
+        if (dirt > 0.15f) {
+            clean += "\nMüllberge oder Kraftwerk/Müllhof in der Nähe";
+        }
+        w[static_cast<size_t>(Factor::Clean)] = clean;
+    }
+}
+
+float CityStats::combine(const std::array<float, kFactors>& f) {
+    float h = 0.0f;
+    for (int i = 0; i < kFactors; ++i) {
+        h += kWeights[static_cast<size_t>(i)] * f[static_cast<size_t>(i)];
+    }
+    return std::clamp(h, 0.0f, 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Häuser
+// ---------------------------------------------------------------------------
+void CityStats::recompute(const LotCollection& lots, const Utilities& utilities) {
+    // Typ und Geschosse je Haus (erster Treffer = Hauptteil)
+    struct Info {
+        BuildingType type = BuildingType::House;
+        int floors = 1;
+        float topY = 0.0f;
+    };
+    std::map<uint64_t, Info> info;
+    for (const LotCollection::HouseHit& hit : lots.houseHits()) {
+        const uint64_t k = key(hit.lot, hit.house);
+        auto it = info.find(k);
+        if (it == info.end()) {
+            info[k] = {hit.type, hit.floors, hit.topY};
+        } else {
+            it->second.floors = std::max(it->second.floors, hit.floors);
+            it->second.topY = std::max(it->second.topY, hit.topY);
+        }
+    }
+
+    std::vector<HouseStats> houses;
+    std::map<uint64_t, size_t> index;
+    int houseJobs = 0;
+    for (const HouseSupply& s : utilities.houses()) {
+        if (s.plant) {
+            continue;
+        }
+        const Lot* lot = lots.lot(s.lot);
+        if (!lot || lot->civic != CivicType::None) {
+            continue; // öffentliche Gebäude: keine Einwohner (Arbeitsplätze: rebuildSources)
+        }
+        const uint64_t k = key(s.lot, s.house);
+        const auto in = info.find(k);
+        if (in == info.end()) {
+            continue;
+        }
+        const BuildingType type = in->second.type;
+        HouseStats h;
+        h.lot = s.lot;
+        h.house = s.house;
+        h.center = s.center;
+        {
+            const float ext = std::abs(glm::dot(s.toRoad, s.axisX)) * s.half.x + std::abs(glm::dot(s.toRoad, s.axisY)) * s.half.y;
+            h.front = s.center + s.toRoad * (ext + 2.0f);
+        }
+        h.topY = in->second.topY;
+        h.shop = lots.isShop(s.lot, s.house);
+        h.supplied = s.power && s.water;
+        h.family = (type == BuildingType::House || type == BuildingType::Villa || type == BuildingType::Mansion ||
+                    type == BuildingType::RowHouse)
+                       ? 1
+                   : type == BuildingType::Courtyard ? 2
+                                                     : 0;
+        const int floors = std::max(1, in->second.floors);
+        float people = static_cast<float>(s.demand) * perHousehold(type);
+        if (h.shop) {
+            people *= floors > 1 ? static_cast<float>(floors - 1) / static_cast<float>(floors) : 0.0f;
+        }
+        h.capacity = std::max(h.shop ? 0 : 1, static_cast<int>(std::lround(people)));
+        // Arbeitsplätze im Haus: Laden im Erdgeschoss, Büros im Geschäftshaus
+        if (h.shop) {
+            h.jobs += (type == BuildingType::Tower || type == BuildingType::Skyscraper || type == BuildingType::Commercial) ? 8 : 4;
+        }
+        if (type == BuildingType::Commercial) {
+            h.jobs += s.demand * 3;
+        }
+        houseJobs += h.jobs;
+
+        spatial(h.center, h.factors, &h.reasons);
+        // Versorgung und Müll aus dem Haus selbst
+        const float supply = (s.power ? 0.5f : 0.0f) + (s.water ? 0.5f : 0.0f);
+        h.factors[static_cast<size_t>(Factor::Supply)] = supply;
+        h.reasons[static_cast<size_t>(Factor::Supply)] =
+            s.power && s.water ? "Strom und Wasser"
+            : s.power          ? "Kein Wasser"
+            : s.water          ? "Kein Strom"
+                               : "Weder Strom noch Wasser";
+        float clean = h.factors[static_cast<size_t>(Factor::Clean)];
+        if (s.garbage > 1.0f) {
+            clean -= 0.25f * std::min(s.garbage - 1.0f + 0.4f, 1.6f);
+            h.reasons[static_cast<size_t>(Factor::Clean)] += "\nMüllberg vor dem Haus";
+        }
+        h.factors[static_cast<size_t>(Factor::Clean)] = std::clamp(clean, 0.0f, 1.0f);
+        h.happiness = combine(h.factors);
+        // Steuern: über 9 % unzufriedener, darunter etwas zufriedener
+        h.happiness = std::clamp(h.happiness - (m_taxes[0] - kDefaultTax) * 0.012f, 0.0f, 1.0f);
+
+        // Einwohner: gemerkt; alter Spielstand: aus der Belegung; Start ohne Daten: passend zur Laune; neu: leer
+        if (const auto r = m_residents.find(k); r != m_residents.end()) {
+            h.residents = std::min(r->second, h.capacity);
+        } else if (const auto f = m_restoreFraction.find(k); f != m_restoreFraction.end()) {
+            h.residents = static_cast<int>(std::lround(std::clamp(f->second, 0.0f, 1.0f) * static_cast<float>(h.capacity)));
+        } else if (!m_haveResidents) {
+            const float fill = std::clamp((h.happiness - 0.15f) * 1.8f, 0.1f, 1.0f);
+            h.residents = static_cast<int>(std::lround(fill * static_cast<float>(h.capacity)));
+        } else {
+            h.residents = 0;
+        }
+        m_residents[k] = h.residents;
+        index[k] = houses.size();
+        houses.push_back(std::move(h));
+    }
+    // laufende Umzüge wieder zuordnen
+    for (const Move& m : m_moves) {
+        if (m.delta == 0) {
+            continue;
+        }
+        if (const auto it = index.find(m.house); it != index.end()) {
+            (m.delta > 0 ? houses[it->second].incoming : houses[it->second].outgoing) += std::abs(m.delta);
+        }
+    }
+    // Noch keine Häuser berechnet (z. B. gleich nach dem Laden): gespeicherte Einwohner behalten
+    if (!houses.empty()) {
+        m_haveResidents = true;
+        m_restoreFraction.clear();
+        for (auto it = m_residents.begin(); it != m_residents.end();) {
+            it = index.count(it->first) ? std::next(it) : m_residents.erase(it); // abgerissen
+        }
+    }
+    m_jobs = houseJobs + m_civicJobs;
+    m_houses = std::move(houses);
+    m_index = std::move(index);
+    m_houseGrid.clear();
+    for (size_t i = 0; i < m_houses.size(); ++i) {
+        const glm::vec2 c = m_houses[i].center;
+        m_houseGrid[cellKey(static_cast<int>(std::floor(c.x / kHouseCell)), static_cast<int>(std::floor(c.y / kHouseCell)))]
+            .push_back(static_cast<uint32_t>(i));
+    }
+    // Läden und Büros als Arbeitsplätze in der Nähe (öffentliche: rebuildSources)
+    for (const HouseStats& h : m_houses) {
+        if (h.jobs > 0) {
+            m_work.add({h.center, 350.0f, static_cast<float>(h.jobs)});
+        }
+    }
+    ++m_version;
+}
+
+float CityStats::rndf() {
+    m_random ^= m_random << 13;
+    m_random ^= m_random >> 17;
+    m_random ^= m_random << 5;
+    return static_cast<float>(m_random >> 8) / 16777216.0f;
+}
+
+// Einwohner wirklich ein- bzw. austragen (Wagen ist da, oder ohne Wagen sofort)
+void CityStats::applyMove(uint64_t k, int delta) {
+    const auto it = m_index.find(k);
+    if (it == m_index.end()) {
+        return; // Haus gibt es nicht mehr
+    }
+    HouseStats& h = m_houses[it->second];
+    const int before = h.residents;
+    if (delta > 0) {
+        h.incoming = std::max(0, h.incoming - delta);
+        h.residents = std::min(h.capacity, h.residents + delta);
+    } else {
+        h.outgoing = std::max(0, h.outgoing + delta);
+        h.residents = std::max(0, h.residents + delta);
+    }
+    const int real = h.residents - before;
+    m_residents[k] = h.residents;
+    if (real != 0) {
+        m_events.push_back({glm::vec3(h.center.x, h.topY + 1.5f, h.center.y), real, 0.0f});
+        m_recent.emplace_back(m_clock, real);
+    }
+}
+
+void CityStats::startMove(HouseStats& h, int delta, Traffic& traffic) {
+    const uint64_t k = key(h.lot, h.house);
+    (delta > 0 ? h.incoming : h.outgoing) += std::abs(delta);
+    int vans = 0;
+    for (const Move& m : m_moves) {
+        vans += m.state < 3 ? 1 : 0;
+    }
+    const float d = glm::distance(glm::vec3(h.center.x, m_eye.y > 1e5f ? 0.0f : m_eye.y, h.center.y), m_eye);
+    if (vans < kMaxVans && d < kVanRange) {
+        // Umzugswagen kommt von außer Sicht: kleine Haushalte Lieferwagen, große Familien Koffer-Lkw
+        glm::vec2 from(0.0f);
+        if (traffic.randomRoadSpot(from, true)) {
+            const bool big = std::abs(delta) >= 4;
+            const int model = vehicleModelIndex(big ? "truck_box" : "van_delivery");
+            const int palette = std::max(0, vehiclePaletteIndex(big ? "Lkw weiß" : "Lieferwagen weiß"));
+            if (const uint32_t id = traffic.dispatch(model, palette, from, h.front, false)) {
+                Move m;
+                m.house = k;
+                m.delta = delta;
+                m.vehicle = id;
+                m.stop = h.front;
+                m_moves.push_back(m);
+                return;
+            }
+        }
+    }
+    applyMove(k, delta); // weit weg oder kein Wagen möglich: gleich
+}
+
+void CityStats::migrate(float dt, Traffic& traffic) {
+    // --- Umzugswagen ---
+    for (Move& m : m_moves) {
+        m.timer += dt;
+        const Traffic::MissionState ms = traffic.missionState(m.vehicle);
+        if (m.state == 0) {
+            if (ms == Traffic::MissionState::Arrived) {
+                applyMove(m.house, m.delta);
+                m.delta = 0;
+                m.state = 1;
+                m.timer = 0.0f;
+            } else if (ms == Traffic::MissionState::Gone || m.timer > 240.0f) {
+                applyMove(m.house, m.delta); // kam nicht durch: trotzdem umgezogen
+                m.delta = 0;
+                if (ms != Traffic::MissionState::Gone) {
+                    traffic.release(m.vehicle);
+                }
+                m.state = 3;
+            }
+        } else if (m.state == 1) {
+            if (ms == Traffic::MissionState::Gone) {
+                m.state = 3;
+            } else if (m.timer > kVanWait) {
+                glm::vec2 exit(0.0f);
+                if (traffic.randomRoadSpot(exit, true) && traffic.sendTo(m.vehicle, exit, false)) {
+                    m.state = 2;
+                    m.timer = 0.0f;
+                } else {
+                    traffic.release(m.vehicle);
+                    m.state = 3;
+                }
+            }
+        } else if (m.state == 2) {
+            if (ms == Traffic::MissionState::Gone || m.timer > 300.0f) {
+                if (ms != Traffic::MissionState::Gone) {
+                    traffic.release(m.vehicle);
+                }
+                m.state = 3;
+            }
+        }
+    }
+    std::erase_if(m_moves, [](const Move& m) { return m.state == 3; });
+
+    if (m_houses.empty()) {
+        return;
+    }
+
+    // --- Zuzug von außerhalb: je beliebter die Stadt, desto mehr Familien ---
+    int freeTotal = 0;
+    double wsum = 0.0;
+    double happySum = 0.0;
+    std::vector<double> weight(m_houses.size(), 0.0);
+    for (size_t i = 0; i < m_houses.size(); ++i) {
+        const HouseStats& h = m_houses[i];
+        const int free = h.capacity - h.residents - h.incoming;
+        if (free <= 0) {
+            continue;
+        }
+        freeTotal += free;
+        // die besten Wohnungen zuerst; ohne Strom und Wasser will kaum jemand hin
+        const double w = std::pow(static_cast<double>(h.happiness), 3.0) * free * (h.supplied ? 1.0 : 0.08);
+        weight[i] = w;
+        wsum += w;
+        happySum += static_cast<double>(h.happiness) * free;
+    }
+    m_free = freeTotal;
+    const float happyRef = m_population > 0 ? m_happiness : (freeTotal > 0 ? static_cast<float>(happySum / freeTotal) : 0.0f);
+    float jobAppeal = 1.0f;
+    if (m_workers >= 1) {
+        jobAppeal = std::clamp(0.2f + 0.8f * static_cast<float>(m_jobs) / static_cast<float>(m_workers), 0.2f, 1.0f);
+    } else if (m_jobs == 0) {
+        jobAppeal = 0.6f;
+    }
+    m_appeal = std::clamp((happyRef - 0.25f) / 0.45f, 0.0f, 1.0f) * (0.4f + 0.6f * jobAppeal);
+    const float perMinute = m_appeal * std::min(30.0f, 1.5f + static_cast<float>(freeTotal) / 20.0f) * m_moveRate;
+    m_arrivals = std::min(m_arrivals + perMinute * dt / 60.0f, 3.0f);
+    while (m_arrivals >= 1.0f && wsum > 0.0) {
+        m_arrivals -= 1.0f;
+        double pick = rndf() * wsum;
+        size_t idx = 0;
+        for (; idx + 1 < weight.size(); ++idx) {
+            if (pick < weight[idx]) {
+                break;
+            }
+            pick -= weight[idx];
+        }
+        HouseStats& h = m_houses[idx];
+        const int free = h.capacity - h.residents - h.incoming;
+        if (free <= 0) {
+            continue;
+        }
+        const float r = rndf();
+        int size = h.family == 1 ? 2 + static_cast<int>(r * 3.999f) : h.family == 2 ? 1 + static_cast<int>(r * 3.999f)
+                                                                                     : 1 + static_cast<int>(r * r * 2.999f);
+        size = std::min(size, free);
+        startMove(h, size, traffic);
+        wsum -= weight[idx];
+        weight[idx] = 0.0; // nicht zweimal im selben Bild
+    }
+    if (wsum <= 0.0) {
+        m_arrivals = std::min(m_arrivals, 1.0f);
+    }
+
+    // --- Wegzug: unglückliche Familien, Arbeitslose, Häuser ohne Strom/Wasser ---
+    const float jobless = m_employment < 0.85f ? (0.85f - m_employment) * 0.4f : 0.0f;
+    for (HouseStats& h : m_houses) {
+        const int stay = h.residents - h.outgoing;
+        if (stay <= 0) {
+            continue;
+        }
+        const float perHousehold = std::max(0.0f, 0.42f - h.happiness) * 2.0f + jobless + (h.supplied ? 0.0f : 0.1f);
+        if (perHousehold <= 0.0f) {
+            continue;
+        }
+        const float households = std::ceil(static_cast<float>(stay) / 2.6f);
+        if (rndf() < households * perHousehold * dt / 60.0f * m_moveRate) {
+            const int size = std::min(stay, 1 + static_cast<int>(rndf() * 3.999f));
+            startMove(h, -size, traffic);
+        }
+    }
+}
+
+void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& lots, const NatureCollection& nature,
+                       const Utilities& utilities, const Emergency& emergency, Traffic& traffic) {
+    m_clock += dt;
+    // Einsätze merken (neue Ereignisse) und altern lassen
+    for (const EventMarker& m : emergency.markers()) {
+        if (m_seenEvents.count(m.id)) {
+            continue;
+        }
+        m_seenEvents[m.id] = true;
+        Factor f = Factor::Safety;
+        switch (m.kind) {
+        case EventKind::HouseFire:
+        case EventKind::ChimneyFire: f = Factor::Fire; break;
+        case EventKind::Medical:
+        case EventKind::IceFall: f = Factor::Health; break;
+        default: f = Factor::Safety; break;
+        }
+        m_incidents.push_back({glm::vec2(m.position.x, m.position.z), static_cast<int>(f), 0.0f});
+    }
+    for (Incident& in : m_incidents) {
+        in.age += dt;
+    }
+    std::erase_if(m_incidents, [](const Incident& in) { return in.age >= kIncidentTime; });
+    if (m_seenEvents.size() > 4000) {
+        m_seenEvents.clear();
+    }
+
+    m_timer += dt;
+    const uint32_t sig = lots.version() * 2654435761u + roads.utilityVersion() * 40503u + nature.version() * 97u +
+                         utilities.statusVersion() * 131u + utilities.meshVersion() * 7u;
+    if (m_timer >= kRecomputeEvery || sig != m_sourceSig) {
+        m_timer = 0.0f;
+        m_sourceSig = sig;
+        rebuildSources(roads, lots, nature, utilities);
+        recompute(lots, utilities);
+    }
+
+    // Zuzug, Wegzug, Umzugswagen
+    migrate(dt, traffic);
+    for (MoveEvent& e : m_events) {
+        e.age += dt;
+    }
+    std::erase_if(m_events, [](const MoveEvent& e) { return e.age > 4.0f; });
+    std::erase_if(m_recent, [&](const std::pair<float, int>& r) { return m_clock - r.first > kRecentWindow; });
+    m_movedInRecent = 0;
+    m_movedOutRecent = 0;
+    for (const auto& [t, d] : m_recent) {
+        (d > 0 ? m_movedInRecent : m_movedOutRecent) += std::abs(d);
+    }
+
+    // Einwohner, Arbeit, Steuern zählen; Licht je Haus
+    bool lightsChanged = false;
+    int population = 0;
+    int capacity = 0;
+    int shops = 0;
+    double weighted = 0.0;
+    std::array<double, kFactors> avg{};
+    double incomePerSec = 0.0;
+    // Steuersatz: 9 % = wie bisher; höher bringt mehr, macht aber unzufrieden (siehe recompute)
+    const double resTax = m_taxes[0] / kDefaultTax;
+    const double comTax = m_taxes[1] / kDefaultTax;
+    BudgetLines lines;
+    for (HouseStats& h : m_houses) {
+        population += h.residents;
+        capacity += h.capacity;
+        const double mood = 0.5 + h.happiness;
+        // Steuern: je Einwohner 0,5 €/min, je Laden 4 €/min, zufriedene zahlen mehr (x0,5 .. x1,5)
+        const double res = (static_cast<double>(h.residents) * 0.5 / 60.0) * mood * resTax;
+        incomePerSec += res;
+        lines.residential += res * 60.0;
+        if (h.shop) {
+            ++shops;
+            const double com = (4.0 / 60.0) * mood * comTax;
+            incomePerSec += com;
+            lines.commercial += com * 60.0;
+        }
+        weighted += static_cast<double>(h.residents) * h.happiness;
+        for (int i = 0; i < kFactors; ++i) {
+            avg[static_cast<size_t>(i)] += static_cast<double>(h.residents) * h.factors[static_cast<size_t>(i)];
+        }
+        const int level = h.capacity > 0 ? static_cast<int>(std::lround(h.occupancy() * 10.0f)) : 10;
+        int& known = m_lightLevels[key(h.lot, h.house)];
+        if (known != level + 1) { // +1: 0 = noch nicht bekannt
+            known = level + 1;
+            lightsChanged = true;
+        }
+    }
+    if (lightsChanged) {
+        ++m_lightVersion;
+    }
+    if (m_lightLevels.size() > m_houses.size() * 2 + 64) {
+        m_lightLevels.clear(); // abgerissene Häuser vergessen
+        ++m_lightVersion;
+    }
+    m_population = population;
+    m_capacity = capacity;
+    m_shops = shops;
+    m_workers = static_cast<int>(std::lround(static_cast<float>(population) * kWorkShare));
+    m_employment = m_workers > 0 ? std::min(1.0f, static_cast<float>(m_jobs) / static_cast<float>(m_workers)) : 1.0f;
+    m_happiness = population > 0 ? static_cast<float>(weighted / population) : 0.0f;
+    for (int i = 0; i < kFactors; ++i) {
+        m_average[static_cast<size_t>(i)] = population > 0 ? static_cast<float>(avg[static_cast<size_t>(i)] / population) : 0.0f;
+    }
+    // Ausgaben: Unterhalt und Kreditraten
+    lines.services = m_upkeepServices;
+    lines.utilities = m_upkeepUtilities;
+    lines.roads = m_upkeepRoads;
+    for (Loan& l : m_loans) {
+        const double pay = std::min(l.remaining, l.perMinute * dt / 60.0);
+        l.remaining -= pay;
+        lines.loans += l.perMinute;
+        if (!m_sandbox) {
+            m_money -= pay;
+        }
+    }
+    std::erase_if(m_loans, [](const Loan& l) { return l.remaining < 0.5; });
+    m_budget = lines;
+    m_incomePerMin = static_cast<float>(incomePerSec * 60.0);
+    m_expensePerMin = static_cast<float>(lines.expenses());
+    m_money += incomePerSec * dt;
+    m_earned += incomePerSec * dt;
+    if (!m_sandbox) {
+        m_money -= (lines.services + lines.utilities + lines.roads) * dt / 60.0;
+    }
+
+    // Verlauf (Statistik-Fenster)
+    if (m_clock >= m_historyNext && !m_houses.empty()) {
+        m_historyNext = m_clock + m_historyStep;
+        m_history.push_back({m_clock, static_cast<float>(m_population), static_cast<float>(m_money), m_happiness,
+                             static_cast<float>(m_jobs), static_cast<float>(m_workers), m_incomePerMin, m_expensePerMin});
+        if (m_history.size() >= 480) { // zu viele: je zwei zusammenfassen, Abstand verdoppeln
+            std::vector<HistoryPoint> half;
+            for (size_t i = 0; i + 1 < m_history.size(); i += 2) {
+                half.push_back(m_history[i + 1]);
+            }
+            m_history = std::move(half);
+            m_historyStep *= 2.0f;
+        }
+    }
+}
+
+void CityStats::clear() {
+    m_history.clear();
+    m_historyStep = 10.0f;
+    m_loans.clear();
+    m_taxes = {kDefaultTax, kDefaultTax, kDefaultTax};
+    m_budget = {};
+    m_historyNext = 0.0f;
+    m_clock = 0.0f;
+    m_charges.clear();
+    m_spent = 0.0;
+    m_sandbox = false;
+    m_houses.clear();
+    m_index.clear();
+    m_houseGrid.clear();
+    m_residents.clear();
+    m_restoreFraction.clear();
+    m_haveResidents = false;
+    m_lightLevels.clear();
+    m_moves.clear(); // Fahrzeuge räumt der Verkehr beim Stadtwechsel selbst ab
+    m_events.clear();
+    m_recent.clear();
+    m_incidents.clear();
+    m_seenEvents.clear();
+    m_money = 0.0;
+    m_earned = 0.0;
+    m_incomePerMin = 0.0f;
+    m_population = 0;
+    m_capacity = 0;
+    m_free = 0;
+    m_jobs = 0;
+    m_workers = 0;
+    m_employment = 1.0f;
+    m_arrivals = 0.0f;
+    m_appeal = 0.0f;
+    m_happiness = 0.0f;
+    m_timer = 1e9f;
+    m_sourceSig = 0xFFFFFFFFu;
+    ++m_version;
+    ++m_lightVersion;
+}
+
+bool CityStats::takeLoan(double amount) {
+    if (amount <= 0.0 || static_cast<int>(m_loans.size()) >= kMaxLoans || m_sandbox) {
+        return false;
+    }
+    const double total = amount * 1.10; // 10 % Zinsen
+    m_loans.push_back({amount, total, total / 40.0});
+    m_money += amount;
+    return true;
+}
+
+bool CityStats::repayLoan(size_t index) {
+    if (index >= m_loans.size() || m_money < m_loans[index].remaining) {
+        return false;
+    }
+    m_money -= m_loans[index].remaining;
+    m_loans.erase(m_loans.begin() + static_cast<std::ptrdiff_t>(index));
+    return true;
+}
+
+void CityStats::ageCharges(float realDt) {
+    for (Charge& c : m_charges) {
+        c.age += realDt;
+    }
+    std::erase_if(m_charges, [](const Charge& c) { return c.age > 3.5f; });
+}
+
+void CityStats::spend(double cost) {
+    if (m_sandbox || std::abs(cost) < 0.5) {
+        return;
+    }
+    m_money -= cost;
+    m_spent += cost;
+    // mehrere Buchungen kurz hintereinander (z. B. Ziehen) zusammenfassen
+    if (!m_charges.empty() && m_charges.back().age < 0.6f && (m_charges.back().amount > 0.0) == (cost > 0.0)) {
+        m_charges.back().amount += cost;
+        m_charges.back().age = 0.0f;
+    } else {
+        m_charges.push_back({cost, 0.0f});
+    }
+}
+
+CityStats::Saved CityStats::save() const {
+    Saved s;
+    s.sandbox = m_sandbox;
+    s.hasBudget = true;
+    s.taxes = m_taxes;
+    for (const Loan& l : m_loans) {
+        s.loans.push_back(static_cast<float>(l.amount));
+        s.loans.push_back(static_cast<float>(l.remaining));
+        s.loans.push_back(static_cast<float>(l.perMinute));
+    }
+    s.money = m_money;
+    s.earned = m_earned;
+    for (const auto& [k, r] : m_residents) {
+        s.residents[k] = static_cast<float>(r);
+    }
+    s.fractions = false;
+    return s;
+}
+
+void CityStats::restore(const Saved& s) {
+    clear();
+    m_sandbox = s.sandbox;
+    if (s.hasBudget) {
+        m_taxes = s.taxes;
+        for (size_t i = 0; i + 2 < s.loans.size(); i += 3) {
+            m_loans.push_back({s.loans[i], s.loans[i + 1], s.loans[i + 2]});
+        }
+    }
+    m_money = s.money;
+    m_earned = s.earned;
+    if (s.fractions) {
+        m_restoreFraction = s.residents; // Version 8: Belegung 0..1
+    } else {
+        for (const auto& [k, r] : s.residents) {
+            m_residents[k] = std::max(0, static_cast<int>(std::lround(r)));
+        }
+    }
+    // Häuser ohne gespeicherten Eintrag sind neu (leer)
+    m_haveResidents = true;
+}
+
+const HouseStats* CityStats::house(uint32_t lot, uint32_t house) const {
+    const auto it = m_index.find(key(lot, house));
+    return it != m_index.end() ? &m_houses[it->second] : nullptr;
+}
+
+float CityStats::growChance(uint32_t lot, uint32_t house) const {
+    const HouseStats* h = this->house(lot, house);
+    if (!h) {
+        return 1.0f;
+    }
+    // unter 30 % Zufriedenheit wächst nichts, ab 70 % immer
+    return std::clamp((h->happiness - 0.3f) / 0.4f, 0.0f, 1.0f);
+}
+
+int CityStats::lightLevel(uint32_t lot, uint32_t house) const {
+    const HouseStats* h = this->house(lot, house);
+    if (!h || h->capacity <= 0) {
+        return -1;
+    }
+    return std::clamp(static_cast<int>(std::lround(h->occupancy() * 10.0f)), 0, 10);
+}
+
+const HouseStats* CityStats::nearestHouse(glm::vec2 p, float maxDist) const {
+    const HouseStats* best = nullptr;
+    float bestD = maxDist;
+    const int x0 = static_cast<int>(std::floor((p.x - maxDist) / kHouseCell));
+    const int x1 = static_cast<int>(std::floor((p.x + maxDist) / kHouseCell));
+    const int z0 = static_cast<int>(std::floor((p.y - maxDist) / kHouseCell));
+    const int z1 = static_cast<int>(std::floor((p.y + maxDist) / kHouseCell));
+    for (int x = x0; x <= x1; ++x) {
+        for (int z = z0; z <= z1; ++z) {
+            const auto it = m_houseGrid.find(cellKey(x, z));
+            if (it == m_houseGrid.end()) {
+                continue;
+            }
+            for (uint32_t i : it->second) {
+                const float d = glm::distance(m_houses[i].center, p);
+                if (d < bestD) {
+                    bestD = d;
+                    best = &m_houses[i];
+                }
+            }
+        }
+    }
+    return best;
+}
+
+float CityStats::activityAt(glm::vec2 p) const {
+    const HouseStats* h = nearestHouse(p, 30.0f);
+    if (!h) {
+        return 0.7f;
+    }
+    return std::clamp(h->occupancy() * (0.35f + 0.9f * h->happiness), 0.08f, 1.0f);
+}
+
+float CityStats::mapValueAt(StatMap map, glm::vec2 p) const {
+    if (map == StatMap::None) {
+        return -1.0f;
+    }
+    const HouseStats* near = nearestHouse(p, 40.0f);
+    if (map == StatMap::Supply) {
+        return near ? near->factors[static_cast<size_t>(Factor::Supply)] : -1.0f;
+    }
+    // Zufriedenheit nur dort, wo Leute wohnen (Häuser bis 60 m), sonst bliebe leeres Land einfarbig
+    if (map == StatMap::Happiness && !near && !nearestHouse(p, 60.0f)) {
+        return -1.0f;
+    }
+    std::array<float, kFactors> f{};
+    spatial(p, f, nullptr);
+    if (near) {
+        // Versorgung und Müll vom nächsten Haus (nicht ortsfest)
+        f[static_cast<size_t>(Factor::Supply)] = near->factors[static_cast<size_t>(Factor::Supply)];
+        const float dn = glm::distance(near->center, p);
+        const float t = std::clamp(1.0f - dn / 40.0f, 0.0f, 1.0f);
+        f[static_cast<size_t>(Factor::Clean)] =
+            glm::mix(f[static_cast<size_t>(Factor::Clean)], near->factors[static_cast<size_t>(Factor::Clean)], t);
+    }
+    if (map == StatMap::Happiness) {
+        return combine(f);
+    }
+    return f[static_cast<size_t>(statMapFactor(map))];
+}
+
+void CityStats::buildMap(StatMap map, glm::vec2 center, int side, float cell, std::vector<float>& out,
+                         glm::vec2& origin, int rowBegin, int rowEnd) const {
+    origin = center - glm::vec2(static_cast<float>(side) * cell * 0.5f);
+    // auf das Raster einrasten, damit die Karte beim Kamerafahren nicht flimmert
+    origin = glm::floor(origin / cell) * cell;
+    const size_t cells = static_cast<size_t>(side) * static_cast<size_t>(side);
+    if (out.size() != cells) {
+        out.assign(cells, -1.0f);
+    }
+    rowEnd = rowEnd < 0 ? side : std::min(rowEnd, side);
+    for (int z = std::max(rowBegin, 0); z < rowEnd; ++z) {
+        for (int x = 0; x < side; ++x) {
+            const glm::vec2 p = origin + (glm::vec2(static_cast<float>(x), static_cast<float>(z)) + 0.5f) * cell;
+            out[static_cast<size_t>(z) * static_cast<size_t>(side) + static_cast<size_t>(x)] = mapValueAt(map, p);
+        }
+    }
+}
+
+std::string CityStats::report() const {
+    char buf[768];
+    std::snprintf(buf, sizeof(buf),
+                  "Einwohner %d / %d, Laeden %d, Geld %.0f (+%.0f/min), Zufriedenheit %.0f %% | Sich %.0f Feuer %.0f Gesund %.0f "
+                  "Sauber %.0f Versorg %.0f Bildung %.0f Kultur %.0f Natur %.0f Freizeit %.0f Ruhe %.0f Arbeit %.0f | Haeuser %zu, Jobs %d / %d, frei %d, Anreiz %.0f %%, +%d -%d, Wagen %zu",
+                  m_population, m_capacity, m_shops, m_money, m_incomePerMin, m_happiness * 100.0f, m_average[0] * 100.0f,
+                  m_average[1] * 100.0f, m_average[2] * 100.0f, m_average[3] * 100.0f, m_average[4] * 100.0f,
+                  m_average[5] * 100.0f, m_average[6] * 100.0f, m_average[7] * 100.0f, m_average[8] * 100.0f,
+                  m_average[9] * 100.0f, m_average[10] * 100.0f, m_houses.size(), m_jobs, m_workers, m_free, m_appeal * 100.0f,
+                  m_movedInRecent, m_movedOutRecent, m_moves.size());
+    return buf;
+}
+
+} // namespace tt

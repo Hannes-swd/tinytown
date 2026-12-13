@@ -559,6 +559,86 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
         p.poly({{-0.4f, -0.75f}, {-0.4f, -0.32f}, {0.32f, -0.32f}, {0.32f, -0.75f}}, false);
         p.rect(-0.45f, 0.12f, 0.45f, 0.75f, 0.04f);
         break;
+    case Icon::Load:
+        // offener Ordner
+        p.poly({{-0.85f, 0.7f}, {-0.85f, -0.62f}, {-0.35f, -0.62f}, {-0.2f, -0.42f}, {0.55f, -0.42f}, {0.55f, -0.12f}},
+               false);
+        p.poly({{-0.85f, 0.7f}, {-0.55f, -0.12f}, {0.88f, -0.12f}, {0.58f, 0.7f}}, true);
+        break;
+    case Icon::NewCity:
+        // leere Landschaft mit Funkeln
+        p.line(-0.85f, 0.7f, 0.85f, 0.7f);
+        p.poly({{-0.85f, 0.7f}, {-0.35f, 0.25f}, {0.0f, 0.5f}, {0.4f, 0.15f}, {0.85f, 0.7f}}, false);
+        p.star(0.35f, -0.45f, 0.42f, 4, 0.32f);
+        break;
+    case Icon::Check:
+        p.poly({{-0.62f, 0.02f}, {-0.2f, 0.45f}, {0.65f, -0.45f}}, false);
+        break;
+    case Icon::Lanes1:
+    case Icon::Lanes2:
+    case Icon::Lanes3: {
+        // Fahrbahn mit Pfeilen: so viele Spuren je Richtung
+        const int n = icon == Icon::Lanes1 ? 1 : icon == Icon::Lanes2 ? 2 : 3;
+        p.line(-0.82f, -0.85f, -0.82f, 0.85f);
+        p.line(0.82f, -0.85f, 0.82f, 0.85f);
+        for (int i = 0; i < n; ++i) {
+            const float x = n == 1 ? 0.0f : -0.42f + 0.84f * static_cast<float>(i) / static_cast<float>(n - 1);
+            p.line(x, 0.6f, x, -0.45f);
+            p.fillPoly({{x - 0.2f, -0.35f}, {x, -0.7f}, {x + 0.2f, -0.35f}});
+        }
+        break;
+    }
+    case Icon::OneWay:
+        // blaues Einbahn-Schild: Rechteck mit Pfeil
+        p.rect(-0.88f, -0.48f, 0.88f, 0.48f, 0.12f);
+        p.line(-0.58f, 0.0f, 0.3f, 0.0f);
+        p.fillPoly({{0.18f, -0.28f}, {0.62f, 0.0f}, {0.18f, 0.28f}});
+        break;
+    case Icon::Reverse:
+        p.line(-0.7f, -0.35f, 0.45f, -0.35f);
+        p.fillPoly({{0.35f, -0.6f}, {0.8f, -0.35f}, {0.35f, -0.1f}});
+        p.line(0.7f, 0.35f, -0.45f, 0.35f);
+        p.fillPoly({{-0.35f, 0.1f}, {-0.8f, 0.35f}, {-0.35f, 0.6f}});
+        break;
+    case Icon::RuleRight:
+        // Kreuzung, von rechts kommt der mit Vorfahrt
+        p.line(-0.85f, 0.0f, 0.85f, 0.0f);
+        p.line(0.0f, -0.85f, 0.0f, 0.85f);
+        p.fillCircle(0.0f, 0.0f, 0.16f);
+        p.fillPoly({{0.85f, -0.32f}, {0.85f, 0.32f}, {0.38f, 0.0f}});
+        break;
+    case Icon::RulePriority:
+        // Vorfahrtstraße: Raute in der Raute
+        p.poly({{0.0f, -0.88f}, {0.88f, 0.0f}, {0.0f, 0.88f}, {-0.88f, 0.0f}}, true);
+        p.fillPoly({{0.0f, -0.45f}, {0.45f, 0.0f}, {0.0f, 0.45f}, {-0.45f, 0.0f}});
+        break;
+    case Icon::RuleLight:
+        p.rect(-0.36f, -0.88f, 0.36f, 0.88f, 0.28f);
+        p.fillCircle(0.0f, -0.48f, 0.17f);
+        p.circle(0.0f, 0.0f, 0.17f);
+        p.circle(0.0f, 0.48f, 0.17f);
+        break;
+    case Icon::RuleStop: {
+        // Achteck mit Querbalken
+        ImVec2 pts[8];
+        for (int i = 0; i < 8; ++i) {
+            const float a = kPi / 8.0f + static_cast<float>(i) * kPi / 4.0f;
+            pts[i] = ImVec2(std::cos(a) * 0.86f, std::sin(a) * 0.86f);
+        }
+        p.poly({pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7]}, true);
+        p.fillRect(-0.5f, -0.14f, 0.5f, 0.14f, 0.05f);
+        break;
+    }
+    case Icon::Movements:
+        // Fahrwege: Pfeil gabelt sich (links, geradeaus, rechts)
+        p.line(0.0f, 0.85f, 0.0f, 0.05f);
+        p.line(0.0f, 0.05f, 0.0f, -0.55f);
+        p.line(0.0f, 0.05f, -0.55f, -0.45f);
+        p.line(0.0f, 0.05f, 0.55f, -0.45f);
+        p.fillPoly({{-0.18f, -0.5f}, {0.0f, -0.85f}, {0.18f, -0.5f}});
+        p.fillPoly({{-0.42f, -0.68f}, {-0.78f, -0.7f}, {-0.66f, -0.36f}});
+        p.fillPoly({{0.42f, -0.68f}, {0.78f, -0.7f}, {0.66f, -0.36f}});
+        break;
     case Icon::Reset:
         p.arc(0.0f, 0.0f, 0.6f, 30.0f, 300.0f);
         p.poly({{0.2f, -0.8f}, {0.3f, -0.52f}, {0.0f, -0.47f}}, false);
@@ -694,6 +774,172 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
         p.poly({{-0.62f, 0.2f}, {0.38f, -0.52f}, {0.62f, -0.1f}, {-0.38f, 0.62f}}, true);
         p.line(-0.12f, -0.16f, 0.12f, 0.26f);
         p.line(-0.5f, 0.41f, 0.5f, -0.31f);
+        break;
+    // ---- Versorgung ----------------------------------------------------------
+    case Icon::Utility:
+    case Icon::Bolt:
+        // Blitz
+        p.poly({{0.18f, -0.88f}, {-0.48f, 0.12f}, {-0.02f, 0.12f}, {-0.2f, 0.88f}, {0.48f, -0.16f}, {0.02f, -0.16f}}, true);
+        break;
+    case Icon::Drop:
+        p.d->PathLineTo(p.P(0.0f, -0.85f));
+        p.d->PathArcTo(p.P(0.0f, 0.25f), 0.55f * p.h, -55.0f * kPi / 180.0f, 235.0f * kPi / 180.0f);
+        p.d->PathFillConvex(p.col);
+        break;
+    case Icon::PowerCoal:
+        // Halle mit Sheddach und zwei Schornsteinen, Rauch
+        p.poly({{-0.85f, 0.8f}, {-0.85f, 0.05f}, {-0.45f, 0.3f}, {-0.45f, 0.05f}, {-0.05f, 0.3f}, {-0.05f, 0.05f},
+                {0.3f, 0.3f}, {0.3f, 0.8f}},
+               true);
+        p.poly({{0.42f, 0.8f}, {0.42f, -0.45f}, {0.62f, -0.45f}, {0.62f, 0.8f}}, false);
+        p.line(0.3f, 0.8f, 0.85f, 0.8f);
+        p.circle(0.62f, -0.7f, 0.12f);
+        p.circle(0.85f, -0.85f, 0.08f);
+        break;
+    case Icon::PowerWind:
+        p.line(0.0f, -0.25f, 0.0f, 0.85f);
+        p.line(-0.35f, 0.85f, 0.35f, 0.85f);
+        p.circle(0.0f, -0.3f, 0.09f);
+        p.line(0.0f, -0.39f, 0.08f, -0.9f);
+        p.line(0.08f, -0.25f, 0.55f, 0.0f);
+        p.line(-0.08f, -0.25f, -0.52f, 0.02f);
+        break;
+    case Icon::PowerSolar:
+        p.poly({{-0.85f, 0.25f}, {-0.45f, -0.55f}, {0.85f, -0.55f}, {0.45f, 0.25f}}, true);
+        p.line(-0.65f, -0.15f, 0.65f, -0.15f);
+        p.line(-0.05f, -0.55f, -0.25f, 0.25f);
+        p.line(0.4f, -0.55f, 0.2f, 0.25f);
+        p.line(0.0f, 0.25f, 0.0f, 0.8f);
+        p.line(-0.4f, 0.8f, 0.4f, 0.8f);
+        break;
+    case Icon::WaterTower:
+        p.poly({{-0.55f, -0.55f}, {0.0f, -0.88f}, {0.55f, -0.55f}}, true);
+        p.rect(-0.55f, -0.55f, 0.55f, 0.0f, 0.1f);
+        p.line(-0.25f, 0.0f, -0.35f, 0.85f);
+        p.line(0.25f, 0.0f, 0.35f, 0.85f);
+        p.line(-0.3f, 0.42f, 0.3f, 0.42f);
+        break;
+    case Icon::Recycle: {
+        // drei Pfeile im Kreis
+        for (int i = 0; i < 3; ++i) {
+            const float a0 = -90.0f + 120.0f * static_cast<float>(i) + 18.0f;
+            const float a1 = a0 + 84.0f;
+            p.arc(0.0f, 0.0f, 0.68f, a0, a1);
+            const float a = a1 * kPi / 180.0f;
+            const float x = std::cos(a) * 0.68f;
+            const float y = std::sin(a) * 0.68f;
+            const float tx = -std::sin(a);
+            const float ty = std::cos(a);
+            p.fillPoly({{x + tx * 0.22f, y + ty * 0.22f}, {x - ty * 0.2f, y + tx * 0.2f}, {x + ty * 0.2f, y - tx * 0.2f}});
+        }
+        break;
+    }
+    case Icon::PowerLine:
+        // Mast mit Querträger und durchhängenden Kabeln
+        p.line(-0.45f, -0.6f, -0.45f, 0.85f);
+        p.line(-0.8f, -0.5f, -0.1f, -0.5f);
+        p.arc(0.2f, -1.15f, 0.8f, 62.0f, 118.0f);
+        p.line(0.48f, -0.62f, 0.48f, 0.85f);
+        p.line(0.2f, -0.5f, 0.82f, -0.5f);
+        break;
+    case Icon::WaterPipe:
+        p.line(-0.88f, -0.1f, 0.35f, -0.1f);
+        p.line(-0.88f, 0.25f, 0.1f, 0.25f);
+        p.arc(0.35f, 0.25f, 0.35f, 270.0f, 360.0f);
+        p.line(0.1f, 0.25f, 0.1f, 0.4f);
+        p.line(0.7f, 0.25f, 0.7f, 0.4f);
+        p.line(-0.05f, 0.4f, 0.85f, 0.4f);
+        p.fillCircle(0.4f, 0.72f, 0.1f);
+        break;
+    case Icon::Overlay:
+        // zwei übereinanderliegende Ebenen
+        p.poly({{0.0f, -0.8f}, {0.85f, -0.35f}, {0.0f, 0.1f}, {-0.85f, -0.35f}}, true);
+        p.poly({{-0.85f, 0.05f}, {0.0f, 0.5f}, {0.85f, 0.05f}}, false);
+        p.poly({{-0.85f, 0.4f}, {0.0f, 0.85f}, {0.85f, 0.4f}}, false);
+        break;
+    case Icon::Smile:
+        p.circle(0.0f, 0.0f, 0.82f);
+        p.dot(-0.3f, -0.22f, p.w * 0.9f);
+        p.dot(0.3f, -0.22f, p.w * 0.9f);
+        p.arc(0.0f, 0.02f, 0.45f, 25.0f, 155.0f);
+        break;
+    case Icon::Frown:
+        p.circle(0.0f, 0.0f, 0.82f);
+        p.dot(-0.3f, -0.22f, p.w * 0.9f);
+        p.dot(0.3f, -0.22f, p.w * 0.9f);
+        p.arc(0.0f, 0.62f, 0.4f, 215.0f, 325.0f);
+        break;
+    case Icon::People:
+        // zwei Personen (Kopf + Schultern)
+        p.circle(-0.32f, -0.38f, 0.22f);
+        p.arc(-0.32f, 0.55f, 0.48f, 180.0f, 360.0f);
+        p.circle(0.38f, -0.2f, 0.18f);
+        p.arc(0.38f, 0.62f, 0.38f, 200.0f, 360.0f);
+        break;
+    case Icon::Coin:
+        p.circle(0.0f, 0.0f, 0.8f);
+        p.circle(0.0f, 0.0f, 0.58f);
+        // Euro-Zeichen
+        p.arc(0.08f, 0.0f, 0.32f, 45.0f, 315.0f);
+        p.line(-0.38f, -0.08f, 0.08f, -0.08f);
+        p.line(-0.38f, 0.1f, 0.04f, 0.1f);
+        break;
+    case Icon::Chart:
+        // Liniendiagramm mit Achsen
+        p.line(-0.8f, -0.8f, -0.8f, 0.8f);
+        p.line(-0.8f, 0.8f, 0.85f, 0.8f);
+        p.poly({{-0.6f, 0.45f}, {-0.2f, 0.05f}, {0.15f, 0.25f}, {0.7f, -0.55f}}, false);
+        break;
+    case Icon::Work:
+        // Aktentasche
+        p.rect(-0.82f, -0.35f, 0.82f, 0.7f, 0.12f);
+        p.rect(-0.3f, -0.68f, 0.3f, -0.35f, 0.08f);
+        p.line(-0.82f, 0.08f, 0.82f, 0.08f);
+        break;
+    case Icon::Walk:
+        // gehende Figur (Kopf, Körper, Arme und Beine im Schritt)
+        p.fillCircle(0.08f, -0.72f, 0.17f);
+        p.line(0.02f, -0.45f, -0.1f, 0.15f);
+        p.poly({{-0.1f, 0.15f}, {-0.45f, 0.5f}, {-0.6f, 0.9f}}, false);
+        p.poly({{-0.1f, 0.15f}, {0.25f, 0.5f}, {0.45f, 0.9f}}, false);
+        p.poly({{0.0f, -0.32f}, {-0.38f, -0.05f}, {-0.5f, 0.25f}}, false);
+        p.poly({{0.0f, -0.32f}, {0.32f, -0.08f}, {0.55f, -0.18f}}, false);
+        break;
+    case Icon::Van:
+        // Umzugswagen
+        p.rect(-0.88f, -0.55f, 0.3f, 0.45f, 0.06f);
+        p.poly({{0.3f, -0.2f}, {0.62f, -0.2f}, {0.88f, 0.12f}, {0.88f, 0.45f}, {0.3f, 0.45f}}, false);
+        p.fillCircle(-0.5f, 0.6f, 0.18f);
+        p.fillCircle(0.55f, 0.6f, 0.18f);
+        break;
+    case Icon::Noise:
+        // Lautsprecher mit Schallbögen
+        p.fillPoly({{-0.82f, -0.25f}, {-0.5f, -0.25f}, {-0.5f, 0.25f}, {-0.82f, 0.25f}});
+        p.fillPoly({{-0.5f, -0.25f}, {-0.1f, -0.62f}, {-0.1f, 0.62f}, {-0.5f, 0.25f}});
+        p.arc(-0.1f, 0.0f, 0.38f, -45.0f, 45.0f);
+        p.arc(-0.1f, 0.0f, 0.68f, -45.0f, 45.0f);
+        p.arc(-0.1f, 0.0f, 0.95f, -40.0f, 40.0f);
+        break;
+    case Icon::Leisure:
+        // Schaukel
+        p.poly({{-0.85f, 0.85f}, {-0.55f, -0.75f}, {0.55f, -0.75f}, {0.85f, 0.85f}}, false);
+        p.line(-0.2f, -0.75f, -0.2f, 0.3f);
+        p.line(0.2f, -0.75f, 0.2f, 0.3f);
+        p.line(-0.32f, 0.3f, 0.32f, 0.3f);
+        break;
+    case Icon::Clean:
+        // Funkeln
+        p.star(-0.15f, 0.1f, 0.7f, 4, 0.28f);
+        p.star(0.58f, -0.55f, 0.3f, 4, 0.3f);
+        p.star(0.55f, 0.6f, 0.2f, 4, 0.3f);
+        break;
+    case Icon::Map:
+        // gefaltete Karte mit Stecknadel
+        p.poly({{-0.85f, -0.55f}, {-0.3f, -0.75f}, {0.3f, -0.55f}, {0.85f, -0.75f}, {0.85f, 0.6f}, {0.3f, 0.8f},
+                {-0.3f, 0.6f}, {-0.85f, 0.8f}},
+               true);
+        p.line(-0.3f, -0.75f, -0.3f, 0.6f, 0.8f);
+        p.line(0.3f, -0.55f, 0.3f, 0.8f, 0.8f);
         break;
     }
 }

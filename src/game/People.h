@@ -6,6 +6,8 @@
 #include <glm/glm.hpp>
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -13,6 +15,7 @@
 namespace tt {
 
 class Kit;
+class Terrain;
 class LotCollection;
 class RoadNetwork;
 struct VehicleView;
@@ -63,6 +66,8 @@ enum class Activity : uint8_t {
     Kneel,       // hockt: Tüte aufsammeln, jemandem aufhelfen, Schneemann bauen
     Hug,         // Umarmung zur Begrüßung
     Sing,        // Weihnachtssänger (Liedblatt in beiden Händen)
+    Car,         // steigt ins Auto ein / aus (Tür auf, geduckt hinein/heraus, Tür zu)
+    Sled,        // Rodeln am Hang (Schlitten hochziehen, hinunterfahren; das Ereignis lenkt)
     Count
 };
 
@@ -77,6 +82,7 @@ enum class SceneKind : uint8_t {
     SledRace,  // zwei Kinder rennen mit ihren Schlitten um die Wette
     Carol,     // Weihnachtssänger, Leute bleiben stehen und hören zu
     Crowd,     // Menschentraube vor einem Laden (Angebot)
+    Sledding,  // Kinder rodeln mehrmals einen Hang hinunter (Gelände, abseits von Straßen)
     Count
 };
 const char* sceneName(SceneKind k);
@@ -98,6 +104,22 @@ public:
         glm::vec3 forward{0.0f, 0.0f, 1.0f};
     };
     void carDoors(const std::vector<CarDoor>& doors);
+    // Gelände (für Rodelhänge): built(p, rand) = Straße/Grundstück näher als rand Meter
+    void setGround(const Terrain* terrain, std::function<bool(glm::vec2, float)> built) {
+        m_terrain = terrain;
+        m_built = std::move(built);
+    }
+    // Wie lebhaft es vor einer Tür ist (0..1, Stadtwerte: Belegung und Zufriedenheit): so oft kommt dort jemand heraus
+    void setDoorWeight(std::function<float(glm::vec2)> weight) { m_doorWeight = std::move(weight); }
+    // Offene Autotüren (zum Zeichnen): open 0 zu .. 1 ganz offen, side = Richtung vom Auto zur Tür (Welt)
+    struct DoorState {
+        uint32_t car = 0;
+        float open = 0.0f;
+        glm::vec3 side{0.0f};
+    };
+    std::vector<DoorState> doorStates() const;
+    // Test: Position einer Person mit dieser Tätigkeit (bleibt bei derselben Person, solange es sie gibt)
+    bool watchPos(Activity a, uint32_t& id, glm::vec3& pos) const;
 
     // Einsätze (Emergency): Leute dazu (Gestürzte liegt, Dieb rennt weg, Bewohner fliehen aus dem Brand ...)
     // kind = EventKind als Zahl (0 Hausbrand, 1 Kamin, 2 Notfall, 3 Glatteis, 4 Einbruch, 5 Ladendieb, 6 Unfall)
@@ -135,6 +157,13 @@ public:
     void setViewer(const glm::mat4& viewProj, glm::vec3 eye, glm::vec3 target);
     // hour = Tageszeit (nachts wenige), cars = aktuelle Fahrzeuge, spots = Einsatzorte (Gaffer)
     void update(float dt, float hour, const std::vector<VehicleView>& cars, const std::vector<glm::vec3>& spots);
+    // Spieler zu Fuß (Ego-Modus): Leute weichen ihm aus (nullopt = keiner)
+    void setPlayer(std::optional<glm::vec2> pos, glm::vec2 velocity) {
+        m_player = pos;
+        m_playerVel = velocity;
+    }
+    // Leute im Umkreis als Kreise (x, z, Radius) für die Kollision des Spielers; feetY = Fußhöhe je Person
+    void collectNear(glm::vec2 center, float radius, std::vector<glm::vec3>& out, std::vector<float>& feetY) const;
 
     // Test: feste Anzahl (statt nach Stadt und Uhrzeit), -1 = automatisch
     void setFixedCount(int n) { m_fixedCount = n; }
@@ -250,6 +279,18 @@ private:
         uint32_t boardCar = 0;        // geht zu diesem Auto und steigt ein
         bool boarding = false;        // steht an der Autotür
         bool riding = false;          // sitzt (Kind auf dem Schlitten)
+        // Ein-/Aussteigen (Activity::Car)
+        bool hidden = false;          // sitzt im Auto (nicht zeichnen)
+        bool carExit = false;         // true = steigt aus
+        uint32_t carCar = 0;          // dieses Auto (Tür zeichnen)
+        float carT = 0.0f;            // Zeit seit Beginn
+        float duck = 0.0f;            // 0 aufrecht .. 1 geduckt
+        bool carHandRight = false;    // Tür auf der rechten Seite der Person
+        glm::vec2 carSpot{0.0f};      // vor der Tür (Boden, außen)
+        glm::vec2 carSide{1.0f, 0.0f};// vom Auto nach außen
+        glm::vec2 carFwd{0.0f, 1.0f}; // Fahrtrichtung
+        float pitch = 0.0f;           // Neigung beim Rodeln (+ = vorn tiefer)
+        float sledV = 0.0f;           // Tempo beim Rodeln
         // Begleiter: 1 = Hund an der Leine, 2 = Schlitten an der Schnur (evtl. mit Kind darauf)
         int companion = 0;
         struct Companion {
@@ -260,6 +301,7 @@ private:
             float curSpeed = 0.0f;
             float scale = 1.0f;
             float sniff = 0.0f;
+            float pitch = 0.0f;   // Schlitten am Hang: + = vorn tiefer
             int palette = 0;
             bool rider = false;
             int riderBody = 0;
@@ -272,6 +314,8 @@ private:
         } comp;
     };
     std::vector<Person> m_people;
+    std::optional<glm::vec2> m_player;
+    glm::vec2 m_playerVel{0.0f};
     uint32_t m_nextId = 1;
     std::mt19937 m_rng{12345u};
     float rnd(float a, float b);
@@ -291,6 +335,14 @@ private:
         int bag = -1, shovel = -1;
     };
     Extras extrasFor(char tag) const;
+    void setCarDoor(Person& p, const CarDoor& e, bool exiting) const;
+    const Terrain* m_terrain = nullptr;
+    std::function<bool(glm::vec2, float)> m_built;
+    std::function<float(glm::vec2)> m_doorWeight;
+    float groundAt(glm::vec2 p, float fallback) const;
+    bool findHill(glm::vec2 center, float radius, bool test, glm::vec2& top, glm::vec2& bottom, glm::vec2& runOut,
+                  uint32_t& node) const;
+    static float carDoorOpen(const Person& p);
     std::vector<std::pair<char, Extras>> m_extras;
     std::vector<Outfit> m_outfits;
     const SkinnedModelSet* m_models = nullptr;
@@ -335,6 +387,13 @@ private:
         int snowman = -1;
         int place = -1;
         bool over = false;
+        // Rodeln: Hang von top nach at (unten, mit Auslauf bis runOut), Zugang über den Gehweg-Punkt access
+        glm::vec2 top{0.0f};
+        glm::vec2 runOut{0.0f};
+        glm::vec2 access{0.0f};
+        float accessY = 0.0f;
+        std::vector<int> runs;
+        std::vector<int> maxRuns;
     };
     std::vector<Scene> m_scenes;
     uint32_t m_nextScene = 1;

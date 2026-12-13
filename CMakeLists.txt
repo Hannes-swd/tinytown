@@ -120,6 +120,7 @@ add_executable(TinyTown
     src/main.cpp
     src/game/CameraController.h
     src/game/CameraController.cpp
+    src/game/FirstPerson.cpp
     src/game/BuildTools.h
     src/game/BuildTools.cpp
     src/game/Construction.h
@@ -129,6 +130,12 @@ add_executable(TinyTown
     src/game/VehicleCatalog.h
     src/game/VehicleCatalog.cpp
     src/game/Emergency.cpp
+    src/game/Utilities.h
+    src/game/Utilities.cpp
+    src/game/CityStats.h
+    src/game/CityStats.cpp
+    src/game/Budget.h
+    src/game/Budget.cpp
     src/game/SaveGame.h
     src/game/SaveGame.cpp
     src/game/Picking.h

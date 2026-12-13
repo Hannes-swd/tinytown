@@ -9,6 +9,7 @@
 #include "geometry/Polyline.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -142,6 +143,20 @@ public:
     };
     std::vector<FreshBuild> takeFresh() { return std::exchange(m_fresh, {}); }
 
+    // Blockrand (Pariser Boulevard, runde/spitze Kanten): Blöcke aus layout.blocks tragen als Hausnummer
+    // kBlockFlag | Blocknummer. Code, der nur "Nummer < layout.houses.size()" prüft, sieht darin kein Haus.
+    // Ausbau, Fenster, Deko, Dach und Ruine liegen in denselben Tabellen (upgrades, facades, ruins) unter dieser Nummer.
+    static constexpr uint32_t kBlockFlag = 0x40000000u;
+    static bool isBlock(uint32_t house) { return (house & 0xC0000000u) == kBlockFlag; }
+    static uint32_t blockId(size_t index) { return kBlockFlag | static_cast<uint32_t>(index); }
+    static uint32_t blockIndex(uint32_t house) { return house & ~kBlockFlag; }
+    // Gibt es dieses Haus bzw. diesen Block (noch)?
+    bool hasHouse(uint32_t lot, uint32_t house) const;
+    // Laden im Erdgeschoss?
+    bool isShop(uint32_t lot, uint32_t house) const;
+    // Stufen, zu denen der Spieler ausbauen kann (Blöcke: keine Hochhäuser)
+    std::vector<BuildingType> nextStages(uint32_t lot, uint32_t house) const;
+
     const MeshData& mesh() const { return m_mesh; }
     // Bauteile (Fenster, Türen ...) aller Häuser, für Instancing
     const std::vector<PiecePlacement>& pieces() const { return m_pieces; }
@@ -164,6 +179,8 @@ public:
     // Wachsen von selbst: ein zufälliges Haus, das noch nicht ganz hoch ist, bekommt ein Geschoss;
     // ist es schon ganz hoch, wächst es manchmal mit einem Nachbarn zusammen
     bool growRandom(uint32_t random);
+    // Welche Häuser wachsen dürfen (z. B. nur mit Strom und Wasser); leer = alle
+    void setGrowFilter(std::function<bool(uint32_t lot, uint32_t house)> filter) { m_growFilter = std::move(filter); }
 
     // --- Haus formen (Kasten aufziehen: anbauen / wegschneiden) -------------------
     // Lässt sich dieses Haus formen? (nicht bei Hochhäusern, öffentlichen Gebäuden, zusammengewachsenen Häusern)
@@ -300,20 +317,33 @@ public:
                                    const std::vector<bool>& curved = {});
 
     // Umriss für die Vorschau beim Zeichnen: wie ein neues Grundstück beschnitten.
+    // Was beim Beschneiden passiert ist (für die Prüfung beim Zeichnen)
+    struct ClipReport {
+        bool simple = true;    // Umriss schneidet sich nicht selbst
+        bool clipOk = true;    // Beschneiden lief sauber durch (sonst entartete Eingabe)
+        int roadPieces = 1;    // so viele nennenswerte Teile bleiben nach dem Abziehen der Straßen
+    };
     Polyline previewOutline(const std::vector<glm::vec2>& corners, const RoadNetwork& roads,
-                            const std::vector<bool>& curved = {}) const;
+                            const std::vector<bool>& curved = {}, ClipReport* report = nullptr) const;
 
 private:
     // Schneidet Straßen-/Kreuzungsflächen und alle Grundstücke mit kleinerer ID heraus.
     // Ergebnis: größtes übrig bleibendes Stück (leer, wenn nichts bleibt).
-    Polyline clipOutline(const Polyline& outline, uint32_t olderThan, const RoadNetwork& roads) const;
+    Polyline clipOutline(const Polyline& outline, uint32_t olderThan, const RoadNetwork& roads,
+                         ClipReport* report = nullptr) const;
     void updateLot(uint32_t id, Lot& lot, const RoadNetwork& roads);
+    static void remapAddons(Lot& lot, const std::vector<LotLayout::GardenSlot>& oldSlots);
     void addNature(uint32_t id, const Lot& lot);
     // Haus mit Zusammenwachsen (gemeinsame Grundfläche) und Ausbau (Typ, Geschosse)
     static LotLayout::House applyUpgrade(const Lot& lot, size_t index);
     static LotLayout::House mergedBase(const Lot& lot, size_t index);
     // Eigene Form des Hauses, falls sie noch zum Haus passt
     static const HouseShape* validShape(const Lot& lot, size_t index);
+    // Block des Blockrands als Haus (Rahmen um den Grundriss, mit Ausbau); Index muss gültig sein
+    static LotLayout::House blockHouse(const Lot& lot, size_t index);
+    // Bauangaben eines Blocks wie in rebuildMesh (ohne Dach des Spielers); footY = tiefste Plattenhöhe darunter
+    bool blockSpecFor(uint32_t id, const Lot& lot, size_t index, FreeSpec& spec, const HouseStyle*& style, int& palette,
+                      float& footY) const;
     // Flügel (Welt) aller anderen Häuser des Grundstücks, für "ist hier Platz?"
     struct WorldBox {
         glm::vec2 center;
@@ -351,6 +381,7 @@ private:
     bool windowShown(uint32_t lot, uint32_t house, int index) const;
     FacadeWindow fitOnWall(uint32_t lot, uint32_t house, FacadeWindow w) const;
     std::vector<AddonLight> m_addonLights;
+    std::function<bool(uint32_t, uint32_t)> m_growFilter;
     const Kit* m_kit = nullptr;
     const Terrain* m_terrain = nullptr;
     void computeTerraces(Lot& lot) const;

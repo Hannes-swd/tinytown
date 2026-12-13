@@ -52,7 +52,17 @@ public:
         int lanes = 1; // Fahrstreifen je Richtung
         float sidewalk = 0.0f; // Gehweg je Seite (0 = keiner), erhöht mit Bordstein
         bool oneWay = false;   // Einbahnstraße: Autos fahren nur von a nach b (auf allen 2 * lanes Spuren)
+        bool ring = false;     // Teil eines Kreisverkehrs: Einbahn gegen den Uhrzeigersinn, hat Vorfahrt
+        uint8_t utilities = 0; // Leitungen entlang der Straße: Bits kUtilityPower / kUtilityWater
     };
+    // Leitungen (Edge::utilities)
+    static constexpr uint8_t kUtilityPower = 1; // Stromleitung (Masten mit Kabeln)
+    static constexpr uint8_t kUtilityWater = 2; // Wasserleitung (unter der Straße: Kanaldeckel, Hydranten)
+    // Leitungen eines Straßenstücks setzen. Ändert nur utilityVersion(), nicht version() (kein Neuaufbau
+    // von Grundstücken und Verkehr). false = keine Änderung
+    bool setUtilities(uint32_t edge, uint8_t bits);
+    // Ändert sich bei jeder Änderung an Leitungen und Straßen
+    uint32_t utilityVersion() const { return m_utilityVersion + m_version; }
     // Fahrstreifen einer Richtung: bei Einbahnstraßen alle (2 * lanes), sonst lanes
     static int lanesPerDirection(const Edge& e) { return e.oneWay ? 2 * e.lanes : e.lanes; }
     // Abstand der Mitte von Fahrstreifen k (0 = innen an der Mittellinie) zur Mittellinie
@@ -95,6 +105,8 @@ public:
     bool setOneWay(uint32_t edge, bool oneWay);
     // Fahrrichtung umdrehen (tauscht Anfang und Ende der Straße). false = keine Änderung
     bool reverseEdge(uint32_t edge);
+    // Kreisverkehr: alle Einbahn-Bögen auf dem Kreis (Mitte, Radius) als Ring markieren
+    void markRing(glm::vec2 center, float radius);
     // Fahrstreifen je Richtung einer bestehenden Straße ändern (Breite wächst mit). false = keine Änderung
     bool setLanes(uint32_t edge, int lanes);
 
@@ -221,6 +233,7 @@ private:
     std::map<uint32_t, Edge> m_edges;
     uint32_t m_nextId = 1;
     uint32_t m_version = 0;
+    uint32_t m_utilityVersion = 0;
 
     std::vector<Boundary> m_boundaries;
     std::vector<glm::vec2> m_corners;

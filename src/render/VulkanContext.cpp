@@ -112,7 +112,8 @@ void VulkanContext::createSwapchain(VkSwapchainKHR oldSwapchain) {
     vkb::SwapchainBuilder builder{m_device, m_surface};
     m_swapchain = unwrap(builder
                              .set_desired_format({VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
-                             .set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR) // VSync
+                             .set_desired_present_mode(g_presentImmediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR) // VSync
+                             .add_fallback_present_mode(VK_PRESENT_MODE_FIFO_KHR)
                              .set_desired_extent(static_cast<uint32_t>(width), static_cast<uint32_t>(height))
                              .set_old_swapchain(oldSwapchain)
                              .build(),

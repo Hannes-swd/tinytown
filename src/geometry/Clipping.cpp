@@ -59,7 +59,10 @@ void markRing(std::vector<Node>& nodes, int start, bool insideOther, bool forwar
 
 } // namespace
 
-std::vector<Polyline> polygonDifference(const Polyline& subjectIn, const Polyline& clipIn) {
+std::vector<Polyline> polygonDifference(const Polyline& subjectIn, const Polyline& clipIn, bool* ok) {
+    if (ok != nullptr) {
+        *ok = true;
+    }
     const Polyline subject = removeDuplicatePoints(subjectIn, 1e-4f);
     const Polyline clip = removeDuplicatePoints(clipIn, 1e-4f);
     const int ns = static_cast<int>(subject.size());
@@ -129,6 +132,13 @@ std::vector<Polyline> polygonDifference(const Polyline& subjectIn, const Polylin
     markRing(nodes, 0, pointInPolygon(clip, subject[0]), true);
     markRing(nodes, ns, pointInPolygon(subject, clip[0]), false);
 
+    // Bei sich selbst schneidenden oder entarteten Eingaben (Kanten genau aufeinander) passen die
+    // Richtungs-Markierungen nicht zusammen: dann schließt sich ein Weg nicht wieder am Start, sondern läuft
+    // in einen schon benutzten Schnittpunkt oder im Kreis. Solche Wege werden verworfen (ok = false),
+    // statt endlos zu laufen bzw. riesige Müll-Polygone zu liefern.
+    const int total = static_cast<int>(nodes.size());
+    const int maxSteps = total * 2 + 8; // ein gültiger Weg besucht jeden Knoten höchstens einmal
+    bool clean = true;
     std::vector<Polyline> result;
     for (size_t s = 0; s < nodes.size(); ++s) {
         const Node& startNode = nodes[s];
@@ -140,8 +150,9 @@ std::vector<Polyline> polygonDifference(const Polyline& subjectIn, const Polylin
 
         Polyline poly;
         int cur = static_cast<int>(s);
-        int guard = 0;
-        do {
+        int steps = 0;
+        bool broken = false;
+        for (;;) {
             Node& node = nodes[static_cast<size_t>(cur)];
             node.visited = true;
             nodes[static_cast<size_t>(node.neighbor)].visited = true;
@@ -149,15 +160,33 @@ std::vector<Polyline> polygonDifference(const Polyline& subjectIn, const Polylin
             do {
                 poly.push_back(nodes[static_cast<size_t>(cur)].p);
                 cur = fwd ? nodes[static_cast<size_t>(cur)].next : nodes[static_cast<size_t>(cur)].prev;
-            } while (!nodes[static_cast<size_t>(cur)].intersection && ++guard < 100000);
+            } while (cur >= 0 && !nodes[static_cast<size_t>(cur)].intersection && ++steps < maxSteps);
+            if (cur < 0 || steps >= maxSteps || nodes[static_cast<size_t>(cur)].neighbor < 0) {
+                broken = true;
+                break;
+            }
+            const int arrived = cur;
             cur = nodes[static_cast<size_t>(cur)].neighbor;
-        } while (cur != static_cast<int>(s) && nodes[static_cast<size_t>(cur)].neighbor != static_cast<int>(s) &&
-                 ++guard < 100000);
+            if (arrived == static_cast<int>(s) || cur == static_cast<int>(s)) {
+                break; // geschlossen
+            }
+            if (nodes[static_cast<size_t>(cur)].visited || ++steps >= maxSteps) {
+                broken = true; // läuft in einen schon benutzten Schnittpunkt: Markierungen widersprüchlich
+                break;
+            }
+        }
+        if (broken) {
+            clean = false;
+            continue;
+        }
 
         poly = removeDuplicatePoints(poly, 1e-3f);
         if (poly.size() >= 3) {
             result.push_back(std::move(poly));
         }
+    }
+    if (ok != nullptr) {
+        *ok = clean;
     }
     return result;
 }
