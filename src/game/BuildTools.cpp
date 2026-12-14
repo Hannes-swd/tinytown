@@ -1,4 +1,5 @@
 #include "game/BuildTools.h"
+#include "game/Districts.h"
 #include "game/Budget.h"
 
 #include "city/RoadNetwork.h"
@@ -499,12 +500,14 @@ void BuildTools::selectWingAt(glm::vec2 world) {
 
 void BuildTools::cancel() {
     m_points.clear();
+    m_districtDrag.reset();
     m_sharp.clear();
     m_drag.reset();
     m_pointGrab.reset();
     m_roadGrab.reset();
     m_grabDragging = false;
     m_roadPlan = {};
+    m_lineDepot = 0;
 }
 
 // ===========================================================================
@@ -526,6 +529,12 @@ BuildTools::SnapResult BuildTools::snap(glm::vec2 p) const {
         return {p, SnapKind::None};
     }
 
+    if (m_tool == Tool::District) {
+        if (m_points.size() >= 3 && glm::distance(p, m_points.front()) <= r) {
+            return {m_points.front(), SnapKind::Start};
+        }
+        return {p, SnapKind::None};
+    }
     if (m_tool == Tool::Lot) {
         if (m_points.size() >= 3 && glm::distance(p, m_points.front()) <= r) {
             return {m_points.front(), SnapKind::Start};
@@ -2268,7 +2277,9 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
             sharp.push_back(false);
         }
         if (m_tool == Tool::Lot) {
-            m_planCost = pts.size() >= 3 ? estimateLot(pts, m_civic) : 0.0;
+            m_planCost = pts.size() >= 3 ? (m_civic == CivicType::None && m_zone != Zone::None ? estimateZonedLot(pts)
+                                                                                      : estimateLot(pts, m_civic))
+                                         : 0.0;
         } else if (pts.size() >= 2) {
             const float len = polylineLength(samplePath(pts, sharp, 2.0f));
             m_planCost = m_tool == Tool::Road ? len * roadPricePerMeter(m_roadType, roadLanes(), m_roadSidewalk)
@@ -2310,6 +2321,9 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
 
     if (m_drag) {
         m_lots.moveCorner(*m_drag, m_snap.point, m_roads);
+    }
+    if (m_districtDrag && m_districts != nullptr) {
+        m_districts->moveCorner({static_cast<uint32_t>((*m_districtDrag)[0]), (*m_districtDrag)[1], (*m_districtDrag)[2]}, *ground);
     }
 
     // Auffüllen: beim Ziehen alle paar Meter
@@ -2422,6 +2436,8 @@ void BuildTools::handleEvent(const SDL_Event& event) {
                 m_shapeProblem.clear();
             } else if (drawing() || m_drag) {
                 cancel();
+            } else if (m_districtSel != 0) {
+                m_districtSel = 0; // Stadtteil abwählen
             } else if (m_tool == Tool::None && m_laneDrag >= 0) {
                 m_laneDrag = -1; // Ziehen abbrechen
             } else if (m_tool == Tool::None && (m_junction != 0 || m_roadSel != 0)) {
@@ -2450,6 +2466,7 @@ void BuildTools::handleEvent(const SDL_Event& event) {
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (event.button.button == SDL_BUTTON_LEFT) {
             m_drag.reset();
+            m_districtDrag.reset();
             if (m_laneDrag >= 0) {
                 finishLaneDrag(); // neuer Fahrweg, wenn über einem Spuranfang losgelassen
             }
@@ -2632,6 +2649,31 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
     }
 
     switch (m_tool) {
+    case Tool::District:
+        if (m_districts == nullptr) {
+            break;
+        }
+        if (!drawing() && !doubleClick) {
+            if (auto c = m_districts->cornerNear(*m_cursor, std::max(m_snapRadius, 1.5f))) {
+                m_districtDrag = std::array<size_t, 3>{c->id, c->part, c->index}; // Ecke verschieben
+                m_districtSel = c->id;
+                return;
+            }
+        }
+        if (m_snap.kind == SnapKind::Start || (doubleClick && m_points.size() >= 3)) {
+            finish();
+            return;
+        }
+        if (m_points.empty() || glm::distance(m_points.back(), point) > 0.5f) {
+            m_points.push_back(point);
+            m_sharp.push_back(true);
+        }
+        break;
+
+    case Tool::Transit:
+        transitClick(*m_cursor, doubleClick);
+        break;
+
     case Tool::Utility:
         paintUtility(*m_cursor);
         m_painting = true;
@@ -2771,6 +2813,9 @@ void BuildTools::commitRoadEdit() {
 }
 
 bool BuildTools::finish() {
+    if (m_tool == Tool::Transit) {
+        return finishTransit();
+    }
     uint32_t placedLot = 0; // neues Grundstück mit normalen Häusern: danach gleich formen
     if (planTooExpensive()) {
         return false; // nicht genug Geld: Planung bleibt, Hinweis steht in problemText
@@ -2792,9 +2837,17 @@ bool BuildTools::finish() {
             return false; // nicht über Straßen und nicht ins Wasser bauen
         }
         const uint32_t id = m_lots.add(m_points, m_roads, -1, m_civic, curved);
-        if (m_civic == CivicType::None) {
+        if (m_civic == CivicType::None && m_zone != Zone::None) {
+            m_lots.setZone(id, m_zone, m_roads); // Zone: erst leer, Häuser kommen nach Nachfrage
+        } else if (m_civic == CivicType::None) {
             placedLot = id;
         }
+    } else if (m_tool == Tool::District && m_points.size() >= 3 && m_districts != nullptr) {
+        const uint32_t id = m_districts->add(m_points);
+        if (id == 0) {
+            return false; // zu klein
+        }
+        m_districtSel = id; // gleich das Stadtteil-Fenster zeigen (Name, Regeln)
     } else if (m_tool == Tool::River && m_points.size() >= 2 && m_terrain) {
         // Fluss: weich durch die Punkte; nicht durch Grundstücke (Straßen werden zu Brücken)
         const Polyline path = samplePath(m_points, m_sharp, 2.0f);
@@ -2891,7 +2944,15 @@ std::string BuildTools::roadKindName() const {
 
 std::string BuildTools::baseStatusText() const {
     switch (m_tool) {
+    case Tool::Transit: return transitStatus();
+    case Tool::District:
+        return drawing() ? "Stadtteil: weiter Ecken klicken  |  Startpunkt / Enter / Rechtsklick = fertig  |  Rücktaste = zurück"
+                         : "Stadtteil: Ecken klicken, um ihn zu umranden  |  Ecke ziehen = verschieben  |  Namen anklicken = Regeln";
     case Tool::Utility:
+        if (m_utilityBit == RoadNetwork::kUtilityTram) {
+            return m_utilityErase ? "Straßenbahngleise: Straße anklicken oder darüber ziehen = Gleise entfernen"
+                                  : "Straßenbahngleise: Straße anklicken oder darüber ziehen = Gleise verlegen (25 €/m)  |  Bahnen fahren nur auf Gleisen";
+        }
         return std::string(m_utilityBit == RoadNetwork::kUtilityWater ? "Wasserleitung" : "Stromleitung") +
                (m_utilityErase ? ": Straße anklicken oder darüber ziehen = Leitung entfernen"
                                : ": Straße anklicken oder darüber ziehen = Leitung verlegen  |  muss am Werk vorbeiführen");
@@ -3411,9 +3472,54 @@ MeshData BuildTools::buildPreview() const {
                                                                  : kMarkerSnapped;
 
     switch (m_tool) {
+    case Tool::District: {
+        // Gezeichneter Umriss als Band aus Pflöcken über dem Gelände, Ecken als Würfel
+        const glm::vec3 col(0.95f, 0.55f, 0.15f);
+        const auto groundY = [&](glm::vec2 p) {
+            const std::optional<float> s = m_lots.surfaceAt(p);
+            return std::max(s ? *s : 0.0f, m_terrain ? m_terrain->heightAt(p) : 0.0f);
+        };
+        std::vector<glm::vec2> pts = m_points;
+        if (drawing() && m_snap.kind != SnapKind::Start) {
+            pts.push_back(m_snap.point);
+        }
+        const size_t segs = pts.size() >= 3 ? pts.size() : (pts.size() >= 2 ? 1 : 0);
+        for (size_t i = 0; i < segs; ++i) {
+            const glm::vec2 a = pts[i];
+            const glm::vec2 b = pts[(i + 1) % pts.size()];
+            const float len = glm::distance(a, b);
+            const float dash = 1.2f * markerScale;
+            for (float s = 0.0f; s < len; s += dash * 2.0f) {
+                const glm::vec2 p = a + (b - a) * ((s + dash * 0.5f) / std::max(len, 1e-3f));
+                appendBox(mesh, toWorld(p, groundY(p) + 0.35f), glm::vec3(0.35f * markerScale, 0.3f, 0.35f * markerScale), col);
+            }
+        }
+        for (glm::vec2 p : m_points) {
+            marker(p, kMarkerPoint, 0.7f);
+        }
+        // Ecken der bestehenden Stadtteile (anfassen = verschieben)
+        if (!drawing() && m_districts != nullptr) {
+            for (const auto& [id, d] : m_districts->all()) {
+                for (const Polyline& part : d.parts) {
+                    for (glm::vec2 p : part) {
+                        marker(p, id == m_districtSel ? kMarkerSnapped : kMarkerCurve, 0.6f);
+                    }
+                }
+            }
+        }
+        marker(m_snap.point, cursorColor, 0.9f);
+        break;
+    }
+
+    case Tool::Transit:
+        transitPreview(mesh);
+        marker(*m_cursor, glm::vec3(0.95f, 0.75f, 0.15f), 0.6f);
+        break;
+
     case Tool::Utility: {
         // Straße unter der Maus hervorheben (gelb = Strom, blau = Wasser, rot = entfernen)
         const glm::vec3 col = m_utilityErase ? kDemolish
+                              : m_utilityBit == RoadNetwork::kUtilityTram  ? glm::vec3(0.55f, 0.55f, 0.6f)
                               : m_utilityBit == RoadNetwork::kUtilityWater ? glm::vec3(0.30f, 0.62f, 1.0f)
                                                                           : glm::vec3(1.0f, 0.82f, 0.15f);
         if (const uint32_t edgeId = m_roads.edgeAt(*m_cursor)) {
@@ -4042,6 +4148,9 @@ bool BuildTools::paintUtility(glm::vec2 p) {
     if (e == nullptr) {
         return false;
     }
+    if (m_utilityBit == RoadNetwork::kUtilityTram && !isCarRoad(e->type)) {
+        return false; // Gleise nur in Fahrbahnen
+    }
     const auto bits = static_cast<uint8_t>(m_utilityErase ? (e->utilities & ~m_utilityBit) : (e->utilities | m_utilityBit));
     if (!m_utilityErase && !afford(polylineLength(e->path) * utilityPricePerMeter(static_cast<uint8_t>(bits & ~e->utilities)))) {
         return false;
@@ -4178,6 +4287,19 @@ void BuildTools::finishLaneDrag() {
     }
     m_traffic->addMovement(m_junction, Movement{a.edge, a.lane, b.edge, b.lane});
     updateJunctionHover();
+}
+
+} // namespace tt
+
+namespace tt {
+
+uint32_t BuildTools::debugDistrict(const std::vector<glm::vec2>& corners) {
+    if (m_districts == nullptr) {
+        return 0;
+    }
+    const uint32_t id = m_districts->add(corners);
+    m_districtSel = id;
+    return id;
 }
 
 } // namespace tt

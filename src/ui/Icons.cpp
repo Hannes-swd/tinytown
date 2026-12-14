@@ -905,6 +905,67 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
         p.poly({{0.0f, -0.32f}, {-0.38f, -0.05f}, {-0.5f, 0.25f}}, false);
         p.poly({{0.0f, -0.32f}, {0.32f, -0.08f}, {0.55f, -0.18f}}, false);
         break;
+    case Icon::Bus:
+        // Bus von vorn: Kasten, große Frontscheibe, Räder
+        p.rect(-0.7f, -0.85f, 0.7f, 0.6f, 0.18f);
+        p.rect(-0.52f, -0.6f, 0.52f, -0.05f, 0.06f);
+        p.dot(-0.42f, 0.32f, p.w * 0.9f);
+        p.dot(0.42f, 0.32f, p.w * 0.9f);
+        p.fillRect(-0.62f, 0.6f, -0.32f, 0.88f, 0.05f);
+        p.fillRect(0.32f, 0.6f, 0.62f, 0.88f, 0.05f);
+        break;
+    case Icon::BusStop:
+        // Haltestellen-Schild: Mast mit rundem Schild "H"
+        p.line(0.0f, 0.1f, 0.0f, 0.9f);
+        p.circle(0.0f, -0.4f, 0.48f);
+        p.line(-0.18f, -0.62f, -0.18f, -0.18f);
+        p.line(0.18f, -0.62f, 0.18f, -0.18f);
+        p.line(-0.18f, -0.4f, 0.18f, -0.4f);
+        p.line(-0.35f, 0.9f, 0.35f, 0.9f);
+        break;
+    case Icon::BusLine:
+        // Ringlinie mit drei Haltepunkten
+        p.circle(0.0f, 0.0f, 0.68f);
+        p.fillCircle(0.0f, -0.68f, 0.2f);
+        p.fillCircle(0.59f, 0.34f, 0.2f);
+        p.fillCircle(-0.59f, 0.34f, 0.2f);
+        break;
+    case Icon::BusDepot:
+        // Halle mit Toren
+        p.poly({{-0.88f, 0.8f}, {-0.88f, -0.3f}, {0.0f, -0.85f}, {0.88f, -0.3f}, {0.88f, 0.8f}}, true);
+        p.rect(-0.62f, 0.05f, -0.1f, 0.8f, 0.04f);
+        p.rect(0.1f, 0.05f, 0.62f, 0.8f, 0.04f);
+        break;
+    case Icon::Tram:
+        // Straßenbahn von vorn mit Stromabnehmer
+        p.line(-0.3f, -0.95f, 0.3f, -0.95f);
+        p.line(0.0f, -0.95f, -0.2f, -0.68f);
+        p.line(-0.2f, -0.68f, 0.0f, -0.62f);
+        p.rect(-0.62f, -0.62f, 0.62f, 0.72f, 0.2f);
+        p.rect(-0.45f, -0.4f, 0.45f, 0.08f, 0.06f);
+        p.dot(-0.35f, 0.4f, p.w * 0.9f);
+        p.dot(0.35f, 0.4f, p.w * 0.9f);
+        p.line(-0.8f, 0.92f, 0.8f, 0.92f);
+        break;
+    case Icon::Train:
+        // Lok von vorn mit Puffern und Stromabnehmer
+        p.line(-0.35f, -0.95f, 0.35f, -0.95f);
+        p.line(0.0f, -0.95f, 0.0f, -0.7f);
+        p.rect(-0.7f, -0.7f, 0.7f, 0.62f, 0.12f);
+        p.rect(-0.5f, -0.5f, 0.5f, -0.05f, 0.04f);
+        p.fillCircle(-0.42f, 0.3f, 0.1f);
+        p.fillCircle(0.42f, 0.3f, 0.1f);
+        p.fillRect(-0.7f, 0.68f, -0.4f, 0.82f, 0.03f);
+        p.fillRect(0.4f, 0.68f, 0.7f, 0.82f, 0.03f);
+        break;
+    case Icon::Rails:
+        // Gleis von oben: zwei Schienen, Schwellen
+        p.line(-0.42f, -0.92f, -0.42f, 0.92f);
+        p.line(0.42f, -0.92f, 0.42f, 0.92f);
+        for (float y : {-0.65f, -0.22f, 0.22f, 0.65f}) {
+            p.line(-0.72f, y, 0.72f, y);
+        }
+        break;
     case Icon::Van:
         // Umzugswagen
         p.rect(-0.88f, -0.55f, 0.3f, 0.45f, 0.06f);
@@ -940,6 +1001,87 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
                true);
         p.line(-0.3f, -0.75f, -0.3f, 0.6f, 0.8f);
         p.line(0.3f, -0.55f, 0.3f, 0.8f, 0.8f);
+        break;
+    // ---- Parks und Stadtteile --------------------------------------------------
+    case Icon::Park:
+        // Baum, Bank und Weg
+        p.ellipse(-0.35f, -0.35f, 0.42f, 0.42f);
+        p.line(-0.35f, 0.07f, -0.35f, 0.45f);
+        p.line(0.15f, 0.2f, 0.85f, 0.2f);
+        p.line(0.2f, 0.2f, 0.2f, 0.45f);
+        p.line(0.8f, 0.2f, 0.8f, 0.45f);
+        p.line(0.15f, -0.05f, 0.85f, -0.05f, 0.8f);
+        p.poly({{-0.85f, 0.85f}, {-0.2f, 0.62f}, {0.4f, 0.75f}, {0.9f, 0.62f}}, false);
+        break;
+    case Icon::Square:
+        // Pflaster-Raster mit Laterne
+        p.rect(-0.85f, -0.1f, 0.85f, 0.85f, 0.05f);
+        p.line(-0.85f, 0.37f, 0.85f, 0.37f, 0.7f);
+        p.line(-0.28f, -0.1f, -0.28f, 0.85f, 0.7f);
+        p.line(0.28f, -0.1f, 0.28f, 0.85f, 0.7f);
+        p.line(0.0f, -0.1f, 0.0f, -0.75f);
+        p.fillCircle(0.0f, -0.8f, 0.14f);
+        break;
+    case Icon::Fountain:
+        // Becken, Säule, Schale, Fontäne
+        p.poly({{-0.85f, 0.35f}, {-0.75f, 0.8f}, {0.75f, 0.8f}, {0.85f, 0.35f}}, true);
+        p.line(0.0f, 0.35f, 0.0f, -0.15f);
+        p.arc(0.0f, -0.3f, 0.42f, 0.0f, 180.0f);
+        p.poly({{0.0f, -0.3f}, {0.0f, -0.6f}, {-0.3f, -0.85f}}, false);
+        p.poly({{0.0f, -0.6f}, {0.3f, -0.85f}}, false);
+        break;
+    case Icon::Monument:
+        // Figur auf Sockel
+        p.rect(-0.55f, 0.15f, 0.55f, 0.85f, 0.03f);
+        p.line(-0.75f, 0.85f, 0.75f, 0.85f);
+        p.fillCircle(0.0f, -0.65f, 0.16f);
+        p.line(0.0f, -0.45f, 0.0f, 0.15f);
+        p.poly({{0.0f, -0.3f}, {0.35f, -0.5f}, {0.45f, -0.8f}}, false);
+        p.line(0.0f, -0.3f, -0.3f, -0.05f);
+        break;
+    case Icon::District:
+        // gestrichelter Umriss mit Fahne
+        for (int i = 0; i < 6; ++i) {
+            const float a0 = static_cast<float>(i) * 60.0f;
+            const float x0 = std::cos(a0 * kPi / 180.0f) * 0.8f, y0 = std::sin(a0 * kPi / 180.0f) * 0.62f + 0.15f;
+            const float a1 = a0 + 38.0f;
+            const float x1 = std::cos(a1 * kPi / 180.0f) * 0.8f, y1 = std::sin(a1 * kPi / 180.0f) * 0.62f + 0.15f;
+            p.line(x0, y0, x1, y1);
+        }
+        p.line(0.0f, 0.15f, 0.0f, -0.85f);
+        p.fillPoly({{0.0f, -0.85f}, {0.5f, -0.68f}, {0.0f, -0.5f}});
+        break;
+    case Icon::Speed30:
+        // Tempo-30-Schild: Kreis mit "30" aus Strichen
+        p.circle(0.0f, 0.0f, 0.85f);
+        p.poly({{-0.5f, -0.35f}, {-0.15f, -0.35f}, {-0.3f, -0.02f}, {-0.12f, 0.15f}, {-0.2f, 0.35f}, {-0.5f, 0.35f}}, false);
+        p.ellipse(0.3f, 0.0f, 0.18f, 0.35f);
+        break;
+    case Icon::NoThrough:
+        // Durchfahrt verboten: leerer Kreis mit dickem Rand
+        p.circle(0.0f, 0.0f, 0.85f);
+        p.circle(0.0f, 0.0f, 0.62f);
+        p.fillRect(-0.12f, 0.62f, 0.12f, 0.62f);
+        break;
+    case Icon::NoSmoking:
+        // Zigarette mit Rauch, durchgestrichen
+        p.rect(-0.6f, 0.05f, 0.45f, 0.3f);
+        p.line(0.25f, 0.05f, 0.25f, 0.3f, 0.7f);
+        p.poly({{0.6f, 0.0f}, {0.5f, -0.3f}, {0.65f, -0.55f}}, false);
+        p.circle(0.0f, 0.0f, 0.88f);
+        p.line(-0.62f, -0.62f, 0.62f, 0.62f);
+        break;
+    case Icon::NightQuiet:
+        // Mond mit "z z"
+        p.arc(-0.15f, 0.1f, 0.6f, 60.0f, 300.0f);
+        p.arc(0.1f, -0.1f, 0.45f, 80.0f, 280.0f);
+        p.poly({{0.4f, -0.8f}, {0.75f, -0.8f}, {0.4f, -0.45f}, {0.75f, -0.45f}}, false);
+        break;
+    case Icon::Claim:
+        // zwei überlappende Flächen, Pfeil in die eine
+        p.rect(-0.85f, -0.6f, 0.25f, 0.5f, 0.08f);
+        p.rect(-0.25f, -0.2f, 0.85f, 0.85f, 0.08f);
+        p.fillRect(-0.25f, -0.2f, 0.25f, 0.5f);
         break;
     }
 }

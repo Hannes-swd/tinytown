@@ -3,6 +3,7 @@
 #include <glm/glm.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <cstdint>
 #include <map>
@@ -18,6 +19,7 @@ class NatureCollection;
 class Utilities;
 class Emergency;
 class Traffic;
+class Districts;
 
 // ===========================================================================
 // Stadtwerte: Einwohner, Geld (Steuern), Arbeitsplätze und Zufriedenheit.
@@ -47,6 +49,7 @@ enum class Factor : uint8_t {
     Leisure,   // Freizeit: Garten-Anbauten (Spielplatz, Eisbahn ...), Plätze
     Quiet,     // Ruhe: Hauptstraßen, Straßen, Kraftwerk machen Lärm
     Jobs,      // Arbeit: genug Arbeitsplätze in der Stadt und in der Nähe
+    Transit,   // Nahverkehr: Haltestelle oder Bahnhof mit Linie in Gehweite
     Count
 };
 constexpr int kFactors = static_cast<int>(Factor::Count);
@@ -54,7 +57,8 @@ const char* factorName(Factor f);
 
 // Karten (Übersicht): Glück + je Wert eine
 enum class StatMap : uint8_t {
-    None, Happiness, Safety, Fire, Health, Clean, Supply, Education, Culture, Nature, Leisure, Noise, Jobs, Count
+    None, Happiness, Safety, Fire, Health, Clean, Supply, Education, Culture, Nature, Leisure, Noise, Jobs, LandValue,
+    Transit, Jam, Count
 };
 constexpr int kStatMaps = static_cast<int>(StatMap::Count);
 const char* statMapName(StatMap m);
@@ -62,6 +66,8 @@ const char* statMapName(StatMap m);
 const char* statMapHint(StatMap m);
 // Wert einer Karte -> Faktor (Happiness/None: Count)
 Factor statMapFactor(StatMap m);
+// Bodenwert aus den Lage-Werten (0..1)
+float landValueOf(const std::array<float, kFactors>& f);
 
 struct HouseStats {
     uint32_t lot = 0;
@@ -79,9 +85,12 @@ struct HouseStats {
     uint8_t family = 0;      // Familiengröße beim Einzug: 0 klein (1-3), 1 Familien (2-5), 2 gemischt (1-4)
     std::array<float, kFactors> factors{};
     float happiness = 0.5f;
+    float landValue = 0.5f; // Bodenwert 0..1 (Lage: Grün, Ruhe, Kultur, Anbindung)
     // Gründe (Text) je Wert, für den Tooltip im Hausfenster
     std::array<std::string, kFactors> reasons;
     float occupancy() const { return capacity > 0 ? static_cast<float>(residents) / static_cast<float>(capacity) : 0.0f; }
+    int kids = 0;            // davon Kinder (brauchen Schulplätze)
+    int seniors = 0;         // davon Senioren (brauchen Pflege)
 };
 
 // Meldung über einem Haus: "+4" eingezogen / "-3" ausgezogen
@@ -98,6 +107,21 @@ public:
                 const Utilities& utilities, const Emergency& emergency, Traffic& traffic);
     // Kamera: Umzugswagen nur in der Nähe (sonst sofort)
     void setViewer(glm::vec3 eye) { m_eye = eye; }
+    // Stadtteile: Regeln (Tempo 30, Rauchverbot ...) wirken auf die Werte
+    void setDistricts(const Districts* districts) { m_districts = districts; }
+    // Nahverkehr (Haltestellen/Bahnhöfe mit Linie): Punkt + Gehweite
+    void setTransitSources(std::vector<std::pair<glm::vec2, float>> s) { m_transitSources = std::move(s); }
+    // Stau-Karte: Punkte auf den Straßen mit Stau 0 (fließt) .. 1 (steht)
+    void setJamPoints(const std::vector<std::pair<glm::vec2, float>>& p) {
+        m_jamGrid.clear();
+        for (const auto& [q, j] : p) {
+            const int64_t k = (static_cast<int64_t>(std::floor(q.x / 6.0f)) << 32) ^ static_cast<uint32_t>(static_cast<int32_t>(std::floor(q.y / 6.0f)));
+            auto it = m_jamGrid.find(k);
+            m_jamGrid[k] = it == m_jamGrid.end() ? j : std::max(it->second, j);
+        }
+    }
+    // Anteil der Leute, die Bus/Bahn statt Auto nehmen (aus dem Durchschnitt des Werts Nahverkehr)
+    float transitShare() const;
     // Neue Stadt / geladen: Einwohner und Geld vergessen (danach evtl. restore)
     void clear();
 
@@ -111,6 +135,8 @@ public:
         bool hasBudget = false;              // Steuersätze und Kredite gespeichert
         std::array<float, 3> taxes{9.0f, 9.0f, 9.0f};
         std::vector<float> loans;            // je Kredit: Betrag, Rest, Rate pro Minute
+        std::map<uint64_t, uint32_t> ages;   // Haus -> Kinder | Senioren << 16
+        int graves = 0;                      // belegte Gräber
     };
     Saved save() const;
     void restore(const Saved& s);
@@ -138,6 +164,7 @@ public:
 
     // Wahrscheinlichkeit (0..1), dass ein Haus beim automatischen Wachsen dran ist
     float growChance(uint32_t lot, uint32_t house) const;
+    int maxFloors(uint32_t lot, uint32_t house) const; // Höhengrenze nach Bodenwert
     // Licht im Haus: Anteil bewohnter Zimmer in Zehnteln (0..10); -1 = kein Wohnhaus (Licht wie immer)
     int lightLevel(uint32_t lot, uint32_t house) const;
     // Ändert sich, wenn sich ein lightLevel ändert (Lichter neu hochladen)
@@ -219,6 +246,18 @@ public:
     };
     const std::vector<HistoryPoint>& history() const { return m_history; }
     float clock() const { return m_clock; }
+    // Nachfrage nach Zonen (W/G/I), -1..1: wo als Nächstes von selbst gebaut wird
+    const std::array<float, 3>& zoneDemand() const { return m_demand; }
+    float goodsSupply() const { return m_goods; }
+    int industryJobs() const { return m_industryJobs; }
+    int deliveriesDone() const { return m_deliveriesDone; }
+    // Alter: Kinder / Senioren in der Stadt, Plätze in Schulen, Pflege (Pflegeheim, Krankenhaus) und auf Friedhöfen
+    struct AgeInfo {
+        int kids = 0, adults = 0, seniors = 0;
+        int schoolSeats = 0, careSeats = 0, graves = 0, gravesUsed = 0;
+        int births = 0, deaths = 0; // seit Spielbeginn bzw. Laden
+    };
+    const AgeInfo& ages() const { return m_ageInfo; }
     // Test: Zuzug f-mal so schnell
     void setMoveRate(float f) { m_moveRate = f; }
 
@@ -268,7 +307,7 @@ private:
     float rndf();
 
     // Quellen
-    std::vector<Source> m_civic[8]; // je Art: 0 Polizei, 1 Feuerwehr, 2 Krankenhaus, 3 Schule, 4 Bibliothek, 5 Kirche, 6 Museum, 7 Rathaus
+    std::vector<Source> m_civic[9]; // je Art: 0 Polizei, 1 Feuerwehr, 2 Krankenhaus, 3 Schule, 4 Bibliothek, 5 Kirche, 6 Museum, 7 Rathaus, 8 Denkmal/Brunnen/Stadtplatz (Gewicht)
     std::vector<Source> m_wasteDepots;
     PointGrid m_green;   // Bäume, Gärten, Höfe
     PointGrid m_leisure; // Anbauten, Plätze
@@ -276,6 +315,35 @@ private:
     PointGrid m_dirt;    // Müllberge, Kraftwerk, Müllhof
     PointGrid m_work;    // Arbeitsplätze (Gewicht = Anzahl)
     int m_civicJobs = 0; // Arbeitsplätze in öffentlichen Gebäuden und Werken
+    // Industrie (Fabriken, Lager aus Industriegebieten) und Waren für die Läden
+    struct IndustryLot {
+        uint32_t lot = 0;
+        glm::vec2 center{0.0f};
+        int level = 1;
+        bool factory = true;
+    };
+    std::vector<IndustryLot> m_industryLots;
+    int m_industryJobs = 0;
+    struct Delivery {
+        uint32_t vehicle = 0;
+        int state = 0; // 0 fährt zum Laden, 1 lädt ab, 2 fährt weg, 3 fertig
+        float timer = 0.0f;
+    };
+    std::vector<Delivery> m_deliveries;
+    float m_deliveryTimer = 0.0f;
+    float m_goods = 0.35f;        // Läden mit Waren versorgt 0..1 (ohne Industrie: teure Einfuhr)
+    int m_deliveriesDone = 0;
+    uint32_t m_deliverySeed = 0x9E3779B9u;
+    std::array<float, 3> m_demand{}; // Nachfrage Wohnen / Gewerbe / Industrie (-1..1)
+    void deliverGoods(float dt, Traffic& traffic);
+    // Alter: Altersgruppen je Haus (Kinder | Senioren << 16), Älterwerden, Geburten, Sterbefälle
+    std::map<uint64_t, uint32_t> m_ages;
+    AgeInfo m_ageInfo;
+    float m_ageTimer = 0.0f;
+    uint32_t m_ageSeed = 0x2545F491u;
+    float ageRandom();
+    void ageMove(HouseStats& h, int delta); // Einzug (+) / Auszug (-): Altersgruppen anpassen
+    void ageTick(float dt);
     std::vector<Incident> m_incidents;
     std::map<uint32_t, bool> m_seenEvents;
 
@@ -318,11 +386,14 @@ private:
     float m_happiness = 0.5f;
     float m_employment = 1.0f;   // Anteil der Arbeitswilligen mit Arbeit
     std::array<float, kFactors> m_average{};
+    std::vector<std::pair<glm::vec2, float>> m_transitSources;
+    std::unordered_map<int64_t, float> m_jamGrid; // Stau je 6-m-Zelle
     float m_timer = 1e9f;
     float m_clock = 0.0f;
     float m_arrivals = 0.0f;     // angesammelter Zuzug (Familien)
     float m_moveRate = 1.0f;
     glm::vec3 m_eye{0.0f, 1e6f, 0.0f};
+    const Districts* m_districts = nullptr;
     uint32_t m_random = 0x1234567u;
     uint32_t m_sourceSig = 0xFFFFFFFFu;
     uint32_t m_version = 1;

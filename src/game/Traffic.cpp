@@ -1,4 +1,5 @@
 #include "game/Traffic.h"
+#include "game/Districts.h"
 
 #include "city/HouseStyle.h"
 #include "city/Lots.h"
@@ -229,6 +230,7 @@ void Traffic::buildLanes(const RoadNetwork& roads) {
                 }
                 lane.length = lane.arcs.back();
                 lane.limit = speedLimit(e.type);
+                lane.baseLimit = lane.limit;
                 lane.edge = id;
                 lane.forward = forward;
                 lane.laneIndex = k;
@@ -307,6 +309,7 @@ void Traffic::buildConnectors(const RoadNetwork& roads) {
             }
         }
         c.limit = std::clamp(std::sqrt(kLateralAccel * minRadius), 1.5f, std::min(L.limit, M.limit));
+        c.baseLimit = c.limit;
         c.node = node;
         c.from = li;
         c.to = mi;
@@ -509,6 +512,8 @@ void Traffic::buildAutoPhases() {
 }
 
 void Traffic::rebuild(const RoadNetwork& roads) {
+    m_districtsFor = ~0u; // Spuren neu: Stadtteil-Regeln neu anwenden
+    m_barrierSegsFor = ~size_t(0);
     m_roads = &roads;
 
     // Fahrzeuge merken: Stück und Ziel über Schlüssel, die einen Umbau überleben, dazu die Lage in der Welt
@@ -731,7 +736,7 @@ void Traffic::rebuild(const RoadNetwork& roads) {
     auto newDest = [&](Vehicle& v, int lane, float s, std::vector<int>& route) {
         if (curbOffset(lane, v.width) > 0.0f) {
             const float f = freeCurbSpot(lane, s + v.length + 8.0f, v.length, v.id);
-            if (f > s + 3.0f && findRoute(lane, s, lane, f, v.heavy, route)) {
+            if (f > s + 3.0f && findRouteV(v, lane, s, lane, f, v.heavy, route)) {
                 v.destLane = lane;
                 v.destS = f;
                 v.inLane = false;
@@ -740,7 +745,7 @@ void Traffic::rebuild(const RoadNetwork& roads) {
         }
         for (int attempt = 0; attempt < 12 && !m_places.empty(); ++attempt) {
             const Place& pl = m_places[rnd() % m_places.size()];
-            if (pl.lane >= 0 && findRoute(lane, s, pl.lane, pl.s, v.heavy, route)) {
+            if (pl.lane >= 0 && findRouteV(v, lane, s, pl.lane, pl.s, v.heavy, route)) {
                 v.destLane = pl.lane;
                 v.destS = pl.s;
                 v.inLane = false;
@@ -783,7 +788,7 @@ void Traffic::rebuild(const RoadNetwork& roads) {
                 }
             }
             std::vector<int> rest;
-            if (conn >= 0 && v.destLane >= 0 && findRoute(m_segs[static_cast<size_t>(conn)].to, 0.0f, v.destLane, v.destS, bus, rest)) {
+            if (conn >= 0 && v.destLane >= 0 && findRouteV(v, m_segs[static_cast<size_t>(conn)].to, 0.0f, v.destLane, v.destS, bus, rest)) {
                 v.route = {conn};
                 v.route.insert(v.route.end(), rest.begin(), rest.end());
                 v.s = std::min(v.s, m_segs[static_cast<size_t>(conn)].length);
@@ -802,7 +807,7 @@ void Traffic::rebuild(const RoadNetwork& roads) {
         if (!placed && lane >= 0) {
             v.s = std::clamp(s, 0.0f, m_segs[static_cast<size_t>(lane)].length);
             std::vector<int> route;
-            if (v.destLane >= 0 && findRoute(lane, v.s, v.destLane, v.destS, bus, route)) {
+            if (v.destLane >= 0 && findRouteV(v, lane, v.s, v.destLane, v.destS, bus, route)) {
                 v.route = std::move(route);
                 placed = true;
             } else if (newDest(v, lane, v.s, route)) {
@@ -1179,7 +1184,8 @@ bool Traffic::findRoute(int fromLane, float fromS, int toLane, float toS, bool b
             const float room = U.group == start.group ? U.length - mapS(fromLane, fromS, u) : U.length;
             for (int dir : {-1, 1}) {
                 const int w = sibling(u, dir);
-                if (w < 0 || room < kChangeRoom * static_cast<float>(changes[static_cast<size_t>(u)] + 1)) {
+                if (w < 0 || (m_routeTram && !m_segs[static_cast<size_t>(w)].tram) ||
+                    room < kChangeRoom * static_cast<float>(changes[static_cast<size_t>(u)] + 1)) {
                     continue;
                 }
                 const float nd = d + kChangeCost;
@@ -1193,7 +1199,16 @@ bool Traffic::findRoute(int fromLane, float fromS, int toLane, float toS, bool b
             const int groupSize = static_cast<int>(m_groups[static_cast<size_t>(U.group)].size());
             for (int c : U.out) {
                 const Seg& W = m_segs[static_cast<size_t>(c)];
+                if (m_routeTram && !W.tram) {
+                    continue; // Straßenbahn: nur über Gleise
+                }
                 float cost = W.length / std::max(W.limit, 0.5f);
+                if (W.to >= 0) { // Durchfahrt verboten: nur hinein, wenn Start oder Ziel im Stadtteil liegt
+                    const Seg& T = m_segs[static_cast<size_t>(W.to)];
+                    if (T.noThrough && T.district != start.district && T.district != goal.district) {
+                        cost += 6.0f * T.length / std::max(T.limit, 0.5f) + 30.0f;
+                    }
+                }
                 if (W.turn == TurnKind::Left) cost += 3.0f;
                 if (W.turn == TurnKind::Right) cost += 1.5f;
                 if (W.turn == TurnKind::UTurn) cost += 12.0f;
@@ -1264,7 +1279,7 @@ bool Traffic::replan(Vehicle& v) {
         return false;
     }
     std::vector<int> route;
-    if (!findRoute(cur, v.s, v.destLane, v.destS, v.heavy, route)) {
+    if (!findRouteV(v, cur, v.s, v.destLane, v.destS, v.heavy, route)) {
         return false;
     }
     for (int c : v.granted) {
@@ -1307,7 +1322,7 @@ int Traffic::targetCount(float hour) const {
     else if (h < 19.0f) f = 1.0f;
     else if (h < 22.0f) f = glm::mix(1.0f, 0.3f, (h - 19.0f) / 3.0f);
     else f = 0.25f;
-    return std::max(1, static_cast<int>(std::round(base * f)));
+    return std::max(1, static_cast<int>(std::round(base * f * (1.0f - m_transitShare))));
 }
 
 bool Traffic::trySpawn() {
@@ -1353,7 +1368,14 @@ bool Traffic::trySpawn() {
     Vehicle v;
     v.id = m_nextId++;
     const bool heavyOk = !m_segs[static_cast<size_t>(from.lane)].alley && !m_segs[static_cast<size_t>(to.lane)].alley;
-    setupVehicle(v, pickModel(to.kind == 1, heavyOk));
+    int model = pickModel(to.kind == 1, heavyOk);
+    // Nachtruhe: nachts (22-6 Uhr) kein Lieferverkehr in den Stadtteil
+    if (m_districts && (m_hour >= 22.0f || m_hour < 6.0f) && (m_districts->rulesAt(to.pos) & kRuleNightQuiet) != 0) {
+        for (int tries = 0; tries < 6 && vehicleModels()[static_cast<size_t>(model)].kind != VehicleKind::Car; ++tries) {
+            model = pickModel(false, false);
+        }
+    }
+    setupVehicle(v, model);
 
     const Seg& lane = m_segs[static_cast<size_t>(from.lane)];
     const float frontS = freeCurbSpot(from.lane, from.s + v.length * 0.5f, v.length, 0);
@@ -2384,6 +2406,101 @@ void Traffic::release(uint32_t id) {
     }
 }
 
+bool Traffic::routeToStop(Vehicle& v, int fromLane, float fromS) {
+    if (v.lineStops.empty()) {
+        return false;
+    }
+    v.nextStop = std::clamp(v.nextStop, 0, static_cast<int>(v.lineStops.size()) - 1);
+    int dl = -1;
+    float ds = 0.0f;
+    if (!access(v.lineStops[static_cast<size_t>(v.nextStop)], dl, ds)) {
+        return false;
+    }
+    const Seg& D = m_segs[static_cast<size_t>(dl)];
+    // Front ein Stück hinter dem Häuschen: die vordere Tür steht am Wartehäuschen
+    const float destS = std::clamp(ds + 3.0f, v.length + 1.0f, D.length - 1.0f);
+    std::vector<int> route;
+    if (!findRouteV(v, fromLane, fromS, dl, destS, true, route)) {
+        return false;
+    }
+    v.route = std::move(route);
+    v.ri = 0;
+    v.s = fromS;
+    v.destLane = dl;
+    v.destS = destS;
+    v.inLane = curbOffset(dl, v.width) <= 0.0f;
+    v.done = false;
+    v.parked = 0.0f;
+    v.dwell = 0.0f;
+    v.lineStop = 0.0f;
+    v.arrival = -1.0f;
+    return true;
+}
+
+uint32_t Traffic::startLineBus(int model, int palette, glm::vec2 depot, std::vector<glm::vec2> stops, uint32_t line, bool tram) {
+    if (stops.empty()) {
+        return 0;
+    }
+    // vom Bordstein vor dem Busbahnhof: diese Straßenseite, sonst die gegenüber
+    for (const auto& [lane, s0] : bothSides(depot)) {
+        Vehicle v;
+        v.id = m_nextId;
+        setupVehicle(v, model);
+        v.palette = palette;
+        v.line = line;
+        v.lineStops = stops;
+        v.tram = tram;
+        v.nextStop = 0;
+        const float frontS = freeCurbSpot(lane, s0 + v.length * 0.5f, v.length, 0);
+        if (frontS < 0.0f) {
+            continue;
+        }
+        v.startLane = lane;
+        if (!routeToStop(v, lane, frontS) || boxBlocked(vehicleBox(v), 0.2f, v.id)) {
+            continue;
+        }
+        ++m_nextId;
+        const uint32_t id = v.id;
+        m_vehicles.push_back(std::move(v));
+        if (!m_entries.empty()) {
+            m_entries[static_cast<size_t>(lane)].push_back({static_cast<int>(m_vehicles.size()) - 1, frontS});
+        }
+        return id;
+    }
+    return 0; // kein Weg oder Platz belegt: später noch einmal
+}
+
+void Traffic::setLineStops(uint32_t bus, std::vector<glm::vec2> stops) {
+    for (Vehicle& v : m_vehicles) {
+        if (v.id != bus) {
+            continue;
+        }
+        if (stops.empty()) {
+            v.lineStops.clear();
+            v.vanish = true;
+            return;
+        }
+        v.lineStops = std::move(stops);
+        v.nextStop = std::min(v.nextStop, static_cast<int>(v.lineStops.size()) - 1);
+        if (!replan(v)) { // Weg zum (evtl. neuen) Ziel neu suchen
+            const int lane = v.route[v.ri];
+            if (!m_segs[static_cast<size_t>(lane)].connector) {
+                routeToStop(v, lane, v.s);
+            }
+        }
+        return;
+    }
+}
+
+bool Traffic::lineBusAlive(uint32_t bus) const {
+    for (const Vehicle& v : m_vehicles) {
+        if (v.id == bus) {
+            return !v.lineStops.empty() && !v.vanish;
+        }
+    }
+    return false;
+}
+
 bool Traffic::randomRoadSpot(glm::vec2& pos, bool unseenOnly) {
     std::vector<int> lanes;
     for (size_t i = 0; i < m_segs.size(); ++i) {
@@ -2644,7 +2761,10 @@ std::vector<uint32_t> Traffic::ringEdges(uint32_t node) const {
     return out;
 }
 
-void Traffic::applyJunction(uint32_t /*node*/) { rebuildKeepVehicles(); }
+void Traffic::applyJunction(uint32_t /*node*/) {
+    rebuildKeepVehicles();
+    m_districtsFor = ~0u; // Verbinder neu: Tempo der Stadtteile neu anwenden
+}
 
 const std::vector<SignalPhase>& Traffic::phases(uint32_t node) const {
     static const std::vector<SignalPhase> kNone;
@@ -3261,6 +3381,24 @@ void Traffic::step(float dt) {
                     }
                 }
             }
+            // Bahnübergang: Schranke zu -> vor der Haltelinie stehen bleiben
+            if (!S.connector && si < static_cast<int>(m_segBarriers.size())) {
+                for (const ZebraStop& bs : m_segBarriers[static_cast<size_t>(si)]) {
+                    if (bs.zebra >= static_cast<int>(m_barrierClosed.size()) || m_barrierClosed[static_cast<size_t>(bs.zebra)] == 0) {
+                        continue;
+                    }
+                    const float line = bs.s - bs.half - 1.0f;
+                    if (k == v.ri && v.s > line + 0.3f) {
+                        continue; // schon drüber/drauf: weiterfahren und räumen
+                    }
+                    const float g = ahead + line;
+                    const bool canStop = v.v * v.v <= 2.0f * 6.0f * std::max(g, 0.01f) || v.v < 1.0f;
+                    if (g < best && canStop) {
+                        best = g;
+                        bestV = 0.0f;
+                    }
+                }
+            }
             // Spieler zu Fuß auf der Spur: davor anhalten (wie vor einem stehenden Hindernis)
             for (const auto& [ws, wsS] : m_walkerOn) {
                 if (ws != si) {
@@ -3448,7 +3586,31 @@ void Traffic::step(float dt) {
         // Ankunft: am Bordstein halten, kurz stehen, dann abstellen (bleibt sichtbar stehen)
         if (v.ri + 1 == v.route.size() && v.s >= v.destS - 0.4f) {
             v.s = std::min(v.s, v.destS);
-            if (v.v < 0.4f) {
+            if (v.v < 0.4f && !v.lineStops.empty()) {
+                // Linienbus an der Haltestelle: Türen auf, Fahrgäste, dann weiter zur nächsten
+                if (v.dwell == 0.0f) {
+                    m_stopEvents.push_back({v.id, v.line, v.nextStop});
+                }
+                v.dwell += dt;
+                if (v.dwell > 9.0f) {
+                    const int lane = v.route[v.ri];
+                    const int was = v.nextStop;
+                    const bool wasInLane = v.inLane;
+                    const float wasTraveled = v.traveled;
+                    const int wasStart = v.startLane;
+                    v.nextStop = (v.nextStop + 1) % static_cast<int>(v.lineStops.size());
+                    if (routeToStop(v, lane, v.s)) {
+                        v.startLane = lane;
+                        v.startInLane = wasInLane;
+                        v.traveled = 0.0f;
+                    } else { // kein Weg: in ein paar Sekunden noch einmal (feststeckend -> verschwindet)
+                        v.nextStop = was;
+                        v.traveled = wasTraveled;
+                        v.startLane = wasStart;
+                        v.dwell = 5.0f;
+                    }
+                }
+            } else if (v.v < 0.4f) {
                 v.parked += dt;
                 if (v.parked > 1.0f && !v.done) {
                     if (v.mission != 2) {
@@ -3536,6 +3698,16 @@ void Traffic::setWalker(std::optional<glm::vec2> p) {
 }
 
 void Traffic::update(float dt, float hour) {
+    updateJam(dt);
+    if (m_barrierSegsFor != m_segs.size()) {
+        buildBarrierStops();
+    }
+    if (m_roads && (m_roads->utilityVersion() != m_tramFor || m_segs.size() != m_tramSegs)) {
+        refreshTramTracks();
+    }
+    if (m_districts && (m_districts->version() != m_districtsFor || m_segs.size() != m_districtSegs)) {
+        applyDistrictRules();
+    }
     if (m_segs.empty()) {
         return;
     }
@@ -4424,3 +4596,128 @@ std::string tt::Traffic::debugDescribe(uint32_t id) const {
     }
     return "[?]";
 }
+
+namespace tt {
+// Stadtteil-Regeln auf die Spuren: Tempo 30 senkt das Tempo, "Durchfahrt verboten" macht Routen hindurch teuer
+void Traffic::applyDistrictRules() {
+    m_districtsFor = m_districts ? m_districts->version() : 0u;
+    m_districtSegs = m_segs.size();
+    constexpr float k30 = 30.0f / 3.6f;
+    for (Seg& s : m_segs) {
+        s.limit = s.baseLimit;
+        s.noThrough = false;
+        s.district = 0;
+        if (!m_districts || s.connector || s.pts.empty()) {
+            continue;
+        }
+        const glm::vec2 mid = s.pts[s.pts.size() / 2];
+        const uint8_t rules = m_districts->rulesAt(mid);
+        if ((rules & kRuleSpeed30) != 0) {
+            s.limit = std::min(s.limit, k30);
+        }
+        s.noThrough = (rules & kRuleNoThrough) != 0;
+        s.district = m_districts->at(mid);
+    }
+    for (Seg& c : m_segs) { // Verbinder nicht schneller als die Spuren daran
+        if (c.connector && c.from >= 0 && c.to >= 0) {
+            c.limit = std::min({c.baseLimit, m_segs[static_cast<size_t>(c.from)].limit, m_segs[static_cast<size_t>(c.to)].limit});
+        }
+    }
+}
+} // namespace tt
+
+namespace tt {
+// Gleise aus den Straßen übernehmen (Leitungs-Bit kUtilityTram)
+void Traffic::refreshTramTracks() {
+    m_tramFor = m_roads ? m_roads->utilityVersion() : 0u;
+    m_tramSegs = m_segs.size();
+    for (Seg& s : m_segs) {
+        if (!s.connector) {
+            const RoadNetwork::Edge* e = m_roads ? m_roads->edge(s.edge) : nullptr;
+            s.tram = e != nullptr && (e->utilities & RoadNetwork::kUtilityTram) != 0;
+        }
+    }
+    for (Seg& c : m_segs) {
+        if (c.connector) {
+            c.tram = c.from >= 0 && c.to >= 0 && m_segs[static_cast<size_t>(c.from)].tram && m_segs[static_cast<size_t>(c.to)].tram &&
+                     c.turn != TurnKind::UTurn;
+        }
+    }
+}
+} // namespace tt
+
+namespace tt {
+// Haltelinien der Bahnübergänge auf die Spuren der Straße legen
+void Traffic::buildBarrierStops() {
+    m_barrierSegsFor = m_segs.size();
+    m_segBarriers.assign(m_segs.size(), {});
+    for (size_t si = 0; si < m_segs.size(); ++si) {
+        const Seg& S = m_segs[si];
+        if (S.connector || S.pts.size() < 2) {
+            continue;
+        }
+        for (size_t b = 0; b < m_barriers.size(); ++b) {
+            if (m_barriers[b].edge != S.edge) {
+                continue;
+            }
+            const ClosestPoint cp = closestPointOnPolyline(S.pts, m_barriers[b].pos);
+            if (cp.distance > 8.0f) {
+                continue;
+            }
+            m_segBarriers[si].push_back({static_cast<int>(b), cp.arcLength, m_barriers[b].half});
+        }
+    }
+}
+} // namespace tt
+
+namespace tt {
+// Stau je Spur: wie viel langsamer als erlaubt die Fahrzeuge darauf sind, geglättet über ~2 Minuten
+void Traffic::updateJam(float dt) {
+    if (m_jam.size() != m_segs.size()) {
+        m_jam.assign(m_segs.size(), 0.0f);
+    }
+    std::vector<float> slow(m_segs.size(), 0.0f);
+    std::vector<int> count(m_segs.size(), 0);
+    for (const Vehicle& v : m_vehicles) {
+        if (v.route.empty() || v.ri >= v.route.size() || v.dwell > 0.0f) {
+            continue;
+        }
+        int lane = v.route[v.ri];
+        if (lane < 0 || lane >= static_cast<int>(m_segs.size())) {
+            continue;
+        }
+        if (m_segs[static_cast<size_t>(lane)].connector) {
+            lane = m_segs[static_cast<size_t>(lane)].from; // an der Kreuzung: zählt zur ankommenden Spur
+        }
+        if (lane < 0) {
+            continue;
+        }
+        const float lim = std::max(m_segs[static_cast<size_t>(lane)].limit, 1.0f);
+        slow[static_cast<size_t>(lane)] += std::clamp(1.0f - v.v / lim, 0.0f, 1.0f);
+        ++count[static_cast<size_t>(lane)];
+    }
+    const float a = std::clamp(dt / 120.0f, 0.0f, 1.0f);
+    for (size_t i = 0; i < m_segs.size(); ++i) {
+        // leere Spur: fließt (Ziel 0); sonst Anteil langsamer Fahrzeuge, viele Fahrzeuge zählen mehr
+        const float target = count[i] == 0 ? 0.0f
+                                           : std::clamp(slow[i] / static_cast<float>(count[i]) *
+                                                            std::min(1.0f, 0.4f + 0.15f * static_cast<float>(count[i])),
+                                                        0.0f, 1.0f);
+        m_jam[i] += (target - m_jam[i]) * a;
+    }
+}
+
+std::vector<std::pair<glm::vec2, float>> Traffic::jamSamples() const {
+    std::vector<std::pair<glm::vec2, float>> out;
+    for (size_t i = 0; i < m_segs.size() && i < m_jam.size(); ++i) {
+        const Seg& s = m_segs[i];
+        if (s.connector) {
+            continue;
+        }
+        for (size_t k = 0; k < s.pts.size(); ++k) {
+            out.emplace_back(s.pts[k], m_jam[i]);
+        }
+    }
+    return out;
+}
+} // namespace tt

@@ -9,6 +9,7 @@
 #include "geometry/Polyline.h"
 
 #include <cstdint>
+#include <array>
 #include <functional>
 #include <map>
 #include <optional>
@@ -36,6 +37,10 @@ struct GardenAddon {
     AddonKind kind = AddonKind::Playground;
     int level = 1;
 };
+
+// Zone eines Grundstücks: None = wie bisher (Häuser gleich da); sonst entstehen die Häuser von selbst nach Nachfrage
+enum class Zone : uint8_t { None, Residential, Commercial, Industrial };
+const char* zoneName(Zone z);
 
 struct Lot {
     std::vector<glm::vec2> corners;
@@ -70,6 +75,9 @@ struct Lot {
     bool plaza = false;
     // Abgebrannte Häuser (Index in layout.houses): stehen als verkohlte Ruine, bis sie neu gebaut werden
     std::set<uint32_t> ruins;
+    // Zone (Wohnen / Gewerbe / Industrie) und Häuser bzw. Blöcke, die dort noch nicht gebaut sind
+    Zone zone = Zone::None;
+    std::set<uint32_t> unbuilt;
 };
 
 class LotCollection {
@@ -179,6 +187,14 @@ public:
     // Wachsen von selbst: ein zufälliges Haus, das noch nicht ganz hoch ist, bekommt ein Geschoss;
     // ist es schon ganz hoch, wächst es manchmal mit einem Nachbarn zusammen
     bool growRandom(uint32_t random);
+    // Zone setzen: alle Häuser des Grundstücks sind dann erst einmal unbebaut
+    void setZone(uint32_t lot, Zone zone, const RoadNetwork& roads);
+    // Ein unbebautes Haus in einer Zone mit Nachfrage bauen (demand: Wohnen, Gewerbe, Industrie -1..1).
+    // filter: darf an diesem Grundstück gebaut werden (z. B. Strom und Wasser). false = nichts gebaut
+    bool developZone(uint32_t random, const std::array<float, 3>& demand, const RoadNetwork& roads,
+                     const std::function<bool(uint32_t lot)>& filter);
+    // Freie Bauplätze je Zone (Wohnen, Gewerbe, Industrie)
+    std::array<int, 3> unbuiltByZone() const;
     // Welche Häuser wachsen dürfen (z. B. nur mit Strom und Wasser); leer = alle
     void setGrowFilter(std::function<bool(uint32_t lot, uint32_t house)> filter) { m_growFilter = std::move(filter); }
 

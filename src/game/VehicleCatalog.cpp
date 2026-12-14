@@ -84,6 +84,12 @@ const std::vector<VehicleModel>& vehicleModels() {
         {"truck_fire", "Löschfahrzeug", VehicleKind::Service, 8.20f, 2.50f, 1.08f, 0.0f, 0.85f, 1.0f, true, 1.0f, {{"Feuerwehr", 1}}},
         {"bus_city", "Stadtbus", VehicleKind::Bus, 10.0f, 2.45f, 0.85f, 4.0f, 0.8f, 1.1f, true, 1.0f,
          {{"Bus gelb", 1}, {"Bus rot", 1}, {"Bus blau-weiß", 1}}},
+        // Straßenbahn (Nahverkehr): Gewicht 0, fährt nur auf Linien
+        {"tram_car", "Straßenbahn", VehicleKind::Bus, 14.0f, 2.40f, 0.80f, 0.0f, 0.75f, 0.9f, true, 1.0f,
+         {{"Bus rot", 1}, {"Bus gelb", 1}, {"Bus blau-weiß", 1}}},
+        // Eisenbahn (nur Railway, Gewicht 0)
+        {"train_loco", "Lok", VehicleKind::Bus, 12.0f, 2.80f, 1.10f, 0.0f, 1.0f, 1.0f, true, 1.0f, {{"Bus rot", 1}}},
+        {"train_coach", "Personenwagen", VehicleKind::Bus, 14.0f, 2.80f, 1.10f, 0.0f, 1.0f, 1.0f, true, 1.0f, {{"Bus rot", 1}}},
     };
     return models;
 }

@@ -23,13 +23,18 @@ namespace tt {
 namespace {
 
 constexpr uint32_t kMagic = 0x56535454u; // "TTSV"
-constexpr uint32_t kVersion = 12;   // 2: Ruinen (Lot::ruins), 3: Gehwege an Straßen, 4: Einbahnstraßen, 5: Kreisverkehr,
+constexpr uint32_t kVersion = 16;   // 2: Ruinen (Lot::ruins), 3: Gehwege an Straßen, 4: Einbahnstraßen, 5: Kreisverkehr,
                                     // 6: Leitungen (Strom/Wasser) an Straßen,
                                     // 7: Blöcke des Blockrands in upgrades/facades/ruins (Schlüssel kBlockFlag | Nr.;
                                     //    Format gleich, ältere Programme sollen solche Stände aber nicht laden),
                                     // 8: Stadtwerte (Geld, Belegung der Häuser), 9: Einwohner je Haus statt Belegung,
                                     // 10: Sandkasten (unbegrenztes Geld), 11: was je Teil bezahlt wurde (Abriss),
-                                    // 12: Haushalt (Steuersätze, Kredite)
+                                    // 12: Haushalt (Steuersätze, Kredite),
+                                    // 13: Stadtteile (Umriss, Name, Regeln); Parks und Plätze als öffentliche Bauten,
+                                    // 14: Zonen (Wohnen/Gewerbe/Industrie) und unbebaute Plätze je Grundstück,
+                                    //     Alter je Haus (Kinder, Senioren), belegte Gräber
+                                    // 15: Nahverkehr (Haltestellen, Buslinien)
+                                    // 16: Eisenbahn (Gleise, Zuglinien)
 constexpr uint32_t kOldestVersion = 1; // ältere Stände lassen sich noch laden
 const char* const kExtension = ".ttsave";
 
@@ -273,9 +278,40 @@ void io(Archive& a, Lot& l) {
     if (a.version >= 2) {
         io(a, l.ruins);
     }
+    if (a.version >= 14) {
+        io(a, l.zone);
+        io(a, l.unbuilt);
+    }
 }
 
 // --- Natur, Gelände, Verkehr -------------------------------------------------
+void io(Archive& a, TransitStop& s) {
+    io(a, s.id);
+    io(a, s.pos);
+    io(a, s.dir);
+}
+void io(Archive& a, TransitLine& l) {
+    io(a, l.id);
+    io(a, l.depot);
+    io(a, l.stops);
+    io(a, l.color);
+}
+void io(Archive& a, RailTrack& t) {
+    io(a, t.id);
+    io(a, t.path);
+}
+void io(Archive& a, TrainLine& l) {
+    io(a, l.id);
+    io(a, l.stations);
+    io(a, l.color);
+}
+void io(Archive& a, District& d) {
+    io(a, d.name);
+    io(a, d.parts);
+    io(a, d.holes);
+    io(a, d.rules);
+    io(a, d.color);
+}
 void io(Archive& a, NatureItem& n) {
     io(a, n.piece);
     io(a, n.position);
@@ -382,6 +418,24 @@ void io(Archive& a, CityData& c) {
         }
         io(a, c.view.loans);
         c.view.hasBudget = a.ok();
+    }
+    if (a.version >= 13) {
+        io(a, c.view.districts);
+        c.view.hasDistricts = a.ok();
+    }
+    if (a.version >= 14) {
+        io(a, c.view.ages);
+        io(a, c.view.graves);
+    }
+    if (a.version >= 15) {
+        io(a, c.view.transitStops);
+        io(a, c.view.transitLines);
+        c.view.hasTransit = a.ok();
+    }
+    if (a.version >= 16) {
+        io(a, c.view.railTracks);
+        io(a, c.view.trainLines);
+        c.view.hasRail = a.ok();
     }
     uint32_t end = 0x444E45u; // "END": Datei vollständig
     io(a, end);

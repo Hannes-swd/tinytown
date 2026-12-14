@@ -299,6 +299,9 @@ void LotCollection::updateLot(uint32_t id, Lot& lot, const RoadNetwork& roads) {
     for (auto it = lot.upgrades.begin(); it != lot.upgrades.end();) {
         it = gone(it->first) ? lot.upgrades.erase(it) : std::next(it);
     }
+    for (auto it = lot.unbuilt.begin(); it != lot.unbuilt.end();) {
+        it = gone(*it) ? lot.unbuilt.erase(it) : std::next(it);
+    }
     for (auto it = lot.facades.begin(); it != lot.facades.end();) {
         it = isBlock(it->first) && gone(it->first) ? lot.facades.erase(it) : std::next(it);
     }
@@ -453,6 +456,9 @@ std::vector<BuildingType> LotCollection::nextStages(uint32_t lotId, uint32_t hou
 
 std::optional<LotLayout::House> LotCollection::houseAt(uint32_t lotId, uint32_t house) const {
     const auto it = m_lots.find(lotId);
+    if (it != m_lots.end() && it->second.unbuilt.count(house) > 0) {
+        return std::nullopt; // Zone: noch nicht gebaut
+    }
     if (it != m_lots.end() && isBlock(house)) {
         if (blockIndex(house) >= it->second.layout.blocks.size() || it->second.civic != CivicType::None) {
             return std::nullopt;
@@ -2121,7 +2127,7 @@ bool LotCollection::growRandom(uint32_t random) {
             continue; // öffentliche Gebäude baut der Spieler selbst aus
         }
         for (size_t i = 0; i < lot.layout.houses.size(); ++i) {
-            if (lot.absorbed.count(static_cast<uint32_t>(i)) > 0) {
+            if (lot.absorbed.count(static_cast<uint32_t>(i)) > 0 || lot.unbuilt.count(static_cast<uint32_t>(i)) > 0) {
                 continue;
             }
             if (m_growFilter && !m_growFilter(id, static_cast<uint32_t>(i))) {
@@ -2133,7 +2139,7 @@ bool LotCollection::growRandom(uint32_t random) {
         // Blöcke des Blockrands wachsen nur in die Höhe (nicht zusammen)
         for (size_t b = 0; b < lot.layout.blocks.size(); ++b) {
             const uint32_t key = blockId(b);
-            if (lot.ruins.count(key) > 0 || (m_growFilter && !m_growFilter(id, key))) {
+            if (lot.ruins.count(key) > 0 || lot.unbuilt.count(key) > 0 || (m_growFilter && !m_growFilter(id, key))) {
                 continue;
             }
             const LotLayout::House h = blockHouse(lot, b);
@@ -2919,6 +2925,14 @@ void LotCollection::rebuildMesh() {
         const Lot::Terraces& terr = lot.terraces;
         const size_t stripCount = std::max<size_t>(1, terr.levels.size());
         const bool terraced = stripCount > 1;
+        // Park: verschneite Wiese, Stadtplatz: Kopfsteinpflaster, Brunnen/Denkmal: helle Platten
+        const glm::vec3 plateColor = lot.civic == CivicType::Park     ? kGarden
+                                     : lot.civic == CivicType::Square ? glm::vec3(0.60f, 0.56f, 0.52f)
+                                     : isPark(lot.civic)              ? glm::vec3(0.78f, 0.75f, 0.70f)
+                                                                      : lot.color;
+        const Material plateMaterial = lot.civic == CivicType::Park     ? Material::Grass
+                                       : lot.civic == CivicType::Square ? Material::Cobble
+                                                                        : Material::Slabs;
         size_t mark = m_mesh.vertices.size();
         for (size_t k = 0; k < stripCount; ++k) {
             const Polyline strip = terraced ? stripPolygon(lot.outline, terr, k) : lot.outline;
@@ -2926,9 +2940,9 @@ void LotCollection::rebuildMesh() {
                 continue;
             }
             const float h = terr.levels.empty() ? kLotHeight : static_cast<float>(terr.levels[k]) * Terrain::kStep + kLotHeight;
-            appendPolygon(m_mesh, strip, h, lot.color);
+            appendPolygon(m_mesh, strip, h, plateColor);
         }
-        m_mesh.setMaterial(mark, materialValue(Material::Slabs));
+        m_mesh.setMaterial(mark, materialValue(plateMaterial));
         mark = m_mesh.vertices.size();
         for (size_t k = 0; k < stripCount; ++k) {
             const Polyline strip = terraced ? stripPolygon(lot.outline, terr, k) : lot.outline;
@@ -2982,8 +2996,38 @@ void LotCollection::rebuildMesh() {
         }
         m_mesh.setMaterial(mark, materialValue(Material::Hedge));
 
+        // Zone: farbiger Rand (grün Wohnen, blau Gewerbe, gelb Industrie), solange dort noch Platz frei ist
+        if (lot.zone != Zone::None && (lot.zone == Zone::Industrial ? lot.civic == CivicType::None : !lot.unbuilt.empty()) &&
+            lot.outline.size() >= 2) {
+            const glm::vec3 zc = lot.zone == Zone::Residential ? glm::vec3(0.30f, 0.66f, 0.32f)
+                                 : lot.zone == Zone::Commercial ? glm::vec3(0.27f, 0.50f, 0.86f)
+                                                                : glm::vec3(0.88f, 0.66f, 0.16f);
+            const size_t zmark = m_mesh.vertices.size();
+            glm::vec2 mid(0.0f);
+            for (const glm::vec2 p : lot.outline) {
+                mid += p / static_cast<float>(lot.outline.size());
+            }
+            for (size_t i = 0; i < lot.outline.size(); ++i) {
+                const glm::vec2 a = lot.outline[i];
+                const glm::vec2 b = lot.outline[(i + 1) % lot.outline.size()];
+                const float len = glm::distance(a, b);
+                if (len < 0.2f) {
+                    continue;
+                }
+                const glm::vec2 dir = (b - a) / len;
+                glm::vec2 inward(-dir.y, dir.x);
+                if (glm::dot(inward, mid - (a + b) * 0.5f) < 0.0f) {
+                    inward = -inward;
+                }
+                const glm::vec2 c = (a + b) * 0.5f + inward * 0.9f;
+                const float h = plateHeight(lot, c);
+                appendOrientedBox(m_mesh, c, dir, inward, glm::vec2(len * 0.5f, 0.5f), h, h + 0.06f, zc);
+            }
+            m_mesh.setMaterial(zmark, materialValue(Material::CarPaint)); // ohne Schnee: bleibt sichtbar
+        }
+
         for (size_t houseIndex = 0; houseIndex < lot.layout.houses.size(); ++houseIndex) {
-            if (lot.absorbed.count(static_cast<uint32_t>(houseIndex)) > 0) {
+            if (lot.absorbed.count(static_cast<uint32_t>(houseIndex)) > 0 || lot.unbuilt.count(static_cast<uint32_t>(houseIndex)) > 0) {
                 continue; // steckt in einem zusammengewachsenen Haus
             }
             const LotLayout::House house = applyUpgrade(lot, houseIndex);
@@ -3205,6 +3249,9 @@ void LotCollection::rebuildMesh() {
             std::vector<BlockPart> parts;
             for (size_t b = 0; b < lot.layout.blocks.size(); ++b) {
                 BlockPart p;
+                if (lot.unbuilt.count(blockId(b)) > 0) {
+                    continue; // Zone: noch nicht gebaut
+                }
                 p.index = b;
                 if (!blockSpecFor(id, lot, b, p.spec, p.style, p.palette, p.footY)) {
                     continue;
@@ -3606,6 +3653,110 @@ void LotCollection::addNature(uint32_t id, const Lot& lot) {
                   1000u + static_cast<uint32_t>(i));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Zonen: Wohnen / Gewerbe / Industrie. Häuser entstehen von selbst, je nach Nachfrage
+// ---------------------------------------------------------------------------
+const char* zoneName(Zone z) {
+    switch (z) {
+    case Zone::Residential: return "Wohngebiet";
+    case Zone::Commercial: return "Gewerbegebiet";
+    case Zone::Industrial: return "Industriegebiet";
+    default: return "Grundstück";
+    }
+}
+
+void LotCollection::setZone(uint32_t lotId, Zone zone, const RoadNetwork& roads) {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || it->second.plaza || (it->second.civic != CivicType::None && !isIndustry(it->second.civic))) {
+        return;
+    }
+    Lot& lot = it->second;
+    lot.zone = zone;
+    lot.unbuilt.clear();
+    if (lot.civic != CivicType::None) { // war Industrie: wieder freie Fläche
+        lot.civic = CivicType::None;
+        lot.civicLevel = 1;
+        updateLot(lotId, lot, roads);
+    }
+    if (zone != Zone::None) {
+        for (uint32_t i = 0; i < lot.layout.houses.size(); ++i) {
+            lot.unbuilt.insert(i);
+        }
+        for (size_t b = 0; b < lot.layout.blocks.size(); ++b) {
+            lot.unbuilt.insert(blockId(b));
+        }
+        lot.upgrades.clear();
+        lot.absorbed.clear();
+        lot.ruins.clear();
+    }
+    rebuildMesh();
+}
+
+std::array<int, 3> LotCollection::unbuiltByZone() const {
+    std::array<int, 3> n{};
+    for (const auto& [id, lot] : m_lots) {
+        if (lot.zone == Zone::Industrial) {
+            n[2] += lot.civic == CivicType::None ? 1 : 0;
+        } else if (lot.zone != Zone::None) {
+            n[lot.zone == Zone::Residential ? 0 : 1] += static_cast<int>(lot.unbuilt.size());
+        }
+    }
+    return n;
+}
+
+bool LotCollection::developZone(uint32_t random, const std::array<float, 3>& demand, const RoadNetwork& roads,
+                                const std::function<bool(uint32_t lot)>& filter) {
+    // Kandidaten: Grundstücke mit freien Plätzen in einer Zone mit Nachfrage; je höher die Nachfrage, desto eher
+    std::vector<std::pair<uint32_t, float>> candidates;
+    float total = 0.0f;
+    for (const auto& [id, lot] : m_lots) {
+        if (lot.zone == Zone::None) {
+            continue;
+        }
+        const bool open = lot.zone == Zone::Industrial ? lot.civic == CivicType::None : !lot.unbuilt.empty();
+        const float d = demand[static_cast<size_t>(lot.zone) - 1];
+        if (!open || d <= 0.05f || (filter && !filter(id))) {
+            continue;
+        }
+        candidates.emplace_back(id, d);
+        total += d;
+    }
+    if (candidates.empty()) {
+        return false;
+    }
+    float pick = static_cast<float>(random % 10000u) / 10000.0f * total;
+    uint32_t lotId = candidates.back().first;
+    for (const auto& [id, w] : candidates) {
+        if ((pick -= w) <= 0.0f) {
+            lotId = id;
+            break;
+        }
+    }
+    Lot& lot = m_lots.at(lotId);
+    if (lot.zone == Zone::Industrial) {
+        // Fabrik oder Lager auf der ganzen Fläche
+        lot.civic = (random >> 12) % 3u == 0 ? CivicType::Warehouse : CivicType::Factory;
+        lot.civicLevel = 1;
+        lot.unbuilt.clear();
+        updateLot(lotId, lot, roads);
+        m_fresh.push_back({lotId, kAllHouses});
+        rebuildMesh();
+        return true;
+    }
+    // Wohnen/Gewerbe: ein Haus (oder Block) nach dem anderen, von vorne nach hinten in Reihenfolge
+    const uint32_t key = *std::next(lot.unbuilt.begin(), static_cast<std::ptrdiff_t>((random >> 8) % lot.unbuilt.size()));
+    lot.unbuilt.erase(key);
+    if (lot.zone == Zone::Commercial && !isBlock(key) && key < lot.layout.houses.size()) {
+        const LotLayout::House& h = lot.layout.houses[key];
+        if (h.type != BuildingType::Hut) {
+            lot.upgrades[key] = {BuildingType::Commercial, std::max(2, h.floors)};
+        }
+    }
+    m_fresh.push_back({lotId, key});
+    rebuildMesh();
+    return true;
 }
 
 } // namespace tt

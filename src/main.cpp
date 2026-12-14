@@ -30,6 +30,8 @@
 #include "game/Traffic.h"
 #include "game/Emergency.h"
 #include "game/Utilities.h"
+#include "game/Transit.h"
+#include "game/Railway.h"
 #include "game/CityStats.h"
 #include "game/Budget.h"
 #include "game/People.h"
@@ -154,6 +156,10 @@ std::vector<glm::vec4> g_testCircles; // --circle art x z radius: 0 Kreisverkehr
 std::vector<glm::vec4> g_testRoadDrags; // --roaddrag fx fz tx tz: Straße anfassen und ziehen (Test)
 struct TestCivic { int type = 1, level = 1, style = -1, addons = 0; std::vector<glm::vec2> pts; };
 std::vector<TestCivic> g_testCivics; // --civic typ stufe stil anbauten x z ...: öffentliches Gebäude (Test)
+// --district regeln x z x z ...: Stadtteil (Test), regeln = Bitmaske (1 Tempo 30, 2 Durchfahrt, 4 Rauchen, 8 Nachtruhe)
+std::vector<std::pair<int, std::vector<glm::vec2>>> g_testDistricts;
+int g_districtClaim = 0; // --districtclaim n: Überlappungen dem n-ten Test-Stadtteil zuordnen
+int g_districtSel = 0;   // --districtsel n: n-ten Test-Stadtteil auswählen (Stadtteil-Fenster)
 int g_testTraffic = -1; // --traffic N: N Fahrzeuge (statt automatisch), sofort verteilt (Test)
 bool g_peopleLog = false; // --peoplelog: Leute-Zahlen alle 5 s ins Log (Test)
 int g_testPeople = -1; // --people N: N Leute (statt nach Stadt und Uhrzeit), sofort verteilt (Test)
@@ -177,6 +183,11 @@ struct TestLine {
     glm::vec2 at{0.0f};
 };
 std::vector<TestLine> g_testLines;
+std::vector<glm::vec2> g_testBusStops;              // --busstop x z: Haltestelle (Test)
+std::vector<glm::vec2> g_testTramTracks;            // --tramtrack x z: Straßenbahngleise auf die Straße dort (Test)
+std::vector<std::vector<glm::vec2>> g_testRails;     // --rail x z x z ...: Bahngleis (Test)
+std::vector<std::vector<glm::vec2>> g_testTrainLines; // --trainline x z x z ...: Bahnhöfe (Punkte in den Grundstücken)
+std::vector<std::vector<glm::vec2>> g_testBusLines; // --busline depotX depotZ x z ...: Linie über die Haltestellen nahe der Punkte
 int g_lineAll = 0;
 bool g_utilReport = false;
 float g_garbageRate = 1.0f;
@@ -187,8 +198,10 @@ bool g_statsReport = false; // --statsreport: Stadtwerte alle 10 s nach stderr
 double g_startMoney = 0.0;  // --money m: Test, so viel Geld gutschreiben
 float g_moveRate = 1.0f;     // --moverate f: Test, Zuzug/Wegzug f-mal so schnell
 bool g_sandbox = false;      // --sandbox: Test, unbegrenztes Geld
+bool g_zoneTest = false;     // --zonetest: drei Grundstücke werden Zonen (W/G/I), Häuser entstehen von selbst
 bool g_costTest = false;     // --costtest: Test, baut nach ein paar Bildern einen Platz und reißt ihn wieder ab
 uint32_t g_costLot = 0;
+bool g_panels = false;  // --panels: Haushalt + Statistik beim Start offen (Screenshots)
 float g_simSpeed = 1.0f; // --simspeed f: Verkehr und Einsätze f-mal so schnell (nur für Tests)
 bool g_overlapCheck = false; // --overlapcheck: ineinander stehende Fahrzeuge melden (Test)
 bool g_fpsLog = false; // --fpslog: Bildrate alle 2 s nach stderr (Test; mit --novsync ungebremst)
@@ -1379,11 +1392,33 @@ int run(bool testScene, bool noInput, bool styleTest) {
         tt::Utilities utilities;
         // Stadtwerte: Einwohner, Geld, Zufriedenheit (Karten, Wachsen, dunkle leere Häuser, Leute an Türen)
         tt::CityStats cityStats;
+        // Stadtteile: Umriss, Name, Regeln (wirken auf die Stadtwerte; Verkehr fragt rulesAt)
+        tt::Districts districts;
+        cityStats.setDistricts(&districts);
         cityStats.setMoney(tt::kStartBudget + g_startMoney);
         cityStats.setSandbox(g_sandbox);
         cityStats.setMoveRate(g_moveRate);
         uint32_t vacancyFor = 0;
         utilities.setGarbageRate(g_garbageRate);
+        tt::Transit transit; // Nahverkehr: Haltestellen, Linien, Linienbusse
+        tt::Railway railway; // Eisenbahn: Gleise, Bahnhöfe, Züge, Bahnübergänge
+        railway.setTerrain(&terrain);
+        const tt::MeshHandle railMesh = renderer.createMesh({});
+        {
+            tt::SceneObject obj;
+            obj.mesh = railMesh;
+            obj.color = glm::vec3(1.0f);
+            scene.push_back(obj);
+        }
+        uint32_t railMeshFor = 0;
+        const tt::MeshHandle transitMesh = renderer.createMesh({});
+        {
+            tt::SceneObject obj;
+            obj.mesh = transitMesh;
+            obj.color = glm::vec3(1.0f);
+            scene.push_back(obj);
+        }
+        uint32_t transitMeshFor = 0;
         const tt::MeshHandle utilityMesh = renderer.createMesh({});
         {
             tt::SceneObject obj;
@@ -1733,11 +1768,17 @@ int run(bool testScene, bool noInput, bool styleTest) {
         ui.setEmergency(&emergency);
         // Versorgung: Anzeige, Wachsen nur mit Strom und Wasser
         ui.setUtilities(&utilities);
+        ui.setTransit(&transit);
+        ui.setRailway(&railway);
         ui.setUtilityView(g_utilView);
         // Wachsen: nur mit Strom und Wasser, und je glücklicher das Haus, desto eher ist es dran
         uint32_t growDice = 0x2545F491u;
-        lots.setGrowFilter([&utilities, &cityStats, &growDice](uint32_t lot, uint32_t house) {
+        lots.setGrowFilter([&utilities, &cityStats, &growDice, &lots](uint32_t lot, uint32_t house) {
             if (!utilities.supplied(lot, house)) {
+                return false;
+            }
+            // Bodenwert begrenzt die Höhe
+            if (const auto hh = lots.houseAt(lot, house); hh && hh->floors >= cityStats.maxFloors(lot, house)) {
                 return false;
             }
             growDice ^= growDice << 13;
@@ -1746,8 +1787,11 @@ int run(bool testScene, bool noInput, bool styleTest) {
             return static_cast<float>(growDice >> 8) / 16777216.0f < cityStats.growChance(lot, house);
         });
         ui.setCityStats(&cityStats);
+        ui.openPanels(g_panels, g_panels);
         // Baukosten (game/Budget.h): Wert der Stadt vor und nach den Eingaben des Spielers vergleichen
         tools.setBudget([&cityStats](double cost) { return cityStats.canAfford(cost); });
+        tools.setTransit(&transit);
+        tools.setRailway(&railway);
         const auto citySig = [&]() {
             return static_cast<uint64_t>(lots.version()) * 2654435761ull ^ static_cast<uint64_t>(roads.utilityVersion()) * 40503ull ^
                    static_cast<uint64_t>(nature.version()) * 97ull;
@@ -1808,6 +1852,28 @@ int run(bool testScene, bool noInput, bool styleTest) {
         }
         // Kreuzungs-Editor: Kreuzung oder Straße anklicken (Auswählen)
         tools.setTraffic(&traffic);
+        tools.setDistricts(&districts);
+        traffic.setDistricts(&districts);
+        {
+            std::vector<uint32_t> ids;
+            for (const auto& [rules, pts] : g_testDistricts) {
+                const uint32_t id = tools.debugDistrict(pts);
+                districts.setRules(id, static_cast<uint8_t>(rules));
+                ids.push_back(id);
+                if (const tt::District* d = districts.get(id)) {
+                    std::fprintf(stderr, "[TinyTown] Stadtteil %u: %s, Regeln %d, %.0f m2\n", id, d->name.c_str(), rules, districts.area(id));
+                }
+            }
+            if (g_districtClaim > 0 && g_districtClaim <= static_cast<int>(ids.size())) {
+                const uint32_t id = ids[static_cast<size_t>(g_districtClaim - 1)];
+                std::fprintf(stderr, "[TinyTown] Zuordnen an %u: %d Überlappungen -> %s\n", id, static_cast<int>(districts.overlaps(id).size()),
+                             districts.claimOverlaps(id) ? "zugeordnet" : "nichts");
+                for (const auto& [did, d] : districts.all()) {
+                    std::fprintf(stderr, "[TinyTown]   %s: %zu Flächen, %zu Löcher, %.0f m2\n", d.name.c_str(), d.parts.size(), d.holes.size(), districts.area(did));
+                }
+            }
+            tools.selectDistrict(g_districtSel > 0 && g_districtSel <= static_cast<int>(ids.size()) ? ids[static_cast<size_t>(g_districtSel - 1)] : 0);
+        }
         if (g_hasJSelect) {
             if (const uint32_t node = traffic.junctionAt(glm::vec2(g_jSelect.x, g_jSelect.y), 3.0f)) {
                 tools.selectJunction(node);
@@ -2231,6 +2297,14 @@ int run(bool testScene, bool noInput, bool styleTest) {
             }
             tt::g_watchStage = 10;
             // Versorgung: Masten/Kanaldeckel/Müllberge neu, Lichter neu, wenn sich Strom ändert
+            if (transit.version() + roadHeightsFor * 131u + lots.version() * 7u + roads.utilityVersion() * 977u != transitMeshFor) {
+                transitMeshFor = transit.version() + roadHeightsFor * 131u + lots.version() * 7u + roads.utilityVersion() * 977u;
+                renderer.updateMesh(transitMesh, transit.buildMesh(roads, lots));
+            }
+            if (railway.version() * 131u + railway.barrierVersion() * 7u + roadHeightsFor * 977u != railMeshFor) {
+                railMeshFor = railway.version() * 131u + railway.barrierVersion() * 7u + roadHeightsFor * 977u;
+                renderer.updateMesh(railMesh, railway.buildMesh(roads));
+            }
             if (utilities.meshVersion() + roadHeightsFor * 131u != utilityMeshFor) {
                 utilityMeshFor = utilities.meshVersion() + roadHeightsFor * 131u;
                 utilityMeshData = utilities.buildMesh(roads, lots);
@@ -2265,6 +2339,11 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 ui.drawUtilities(tools, roads, params.camera, windowSize.x, windowSize.y);
                 ui.setPlanCost(tools.planCost(), tools.planTooExpensive());
                 ui.drawCityStats(params.camera, windowSize.x, windowSize.y);
+                ui.drawDistricts(tools, districts, params.camera, windowSize.x, windowSize.y, cameraController.distance(),
+                                 [&](glm::vec2 p) {
+                                     const std::optional<float> s = lots.surfaceAt(p);
+                                     return std::max(s ? *s : 0.0f, terrain.heightAt(p));
+                                 });
             }
 
             if (g_costTest) { // Test: wie eine Eingabe des Spielers (wird gleich unten abgerechnet)
@@ -2367,6 +2446,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     cityStats.clear();
                     lots.takeFresh();
                     cityStats.setMoney(tt::kStartBudget); // neue Stadt bzw. alter Stand ohne Geld: Startbudget
+                    districts.clear();
+                    tools.selectDistrict(0);
                 };
                 switch (req.kind) {
                 case tt::Ui::SaveRequest::Kind::Save: {
@@ -2383,6 +2464,16 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         v.hasBudget = eco.hasBudget;
                         v.taxes = eco.taxes;
                         v.loans = eco.loans;
+                        v.ages = eco.ages;
+                        v.graves = eco.graves;
+                        v.hasDistricts = true;
+                        v.districts = districts.save();
+                        v.hasTransit = true;
+                        v.transitStops = transit.stops();
+                        v.transitLines = transit.lines();
+                        v.hasRail = true;
+                        v.railTracks = railway.tracks();
+                        v.trainLines = railway.lines();
                         v.hasPaid = true;
                         for (const auto& [k, p] : ledger.paid()) {
                             v.paid[k] = static_cast<float>(p);
@@ -2406,8 +2497,16 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         }
                         timeOfDay.hour = v.hour;
                         cityReplaced();
+                        transit.restore(v.hasTransit ? v.transitStops : std::map<uint32_t, tt::TransitStop>{},
+                                        v.hasTransit ? v.transitLines : std::map<uint32_t, tt::TransitLine>{});
+                        railway.restore(v.hasRail ? v.railTracks : std::map<uint32_t, tt::RailTrack>{},
+                                        v.hasRail ? v.trainLines : std::map<uint32_t, tt::TrainLine>{});
+                        if (v.hasDistricts) {
+                            districts.restore(v.districts);
+                        }
                         if (v.hasEconomy) {
-                            cityStats.restore({v.money, v.earned, v.occupancy, v.occupancyIsFraction, v.sandbox, v.hasBudget, v.taxes, v.loans});
+                            cityStats.restore({v.money, v.earned, v.occupancy, v.occupancyIsFraction, v.sandbox, v.hasBudget, v.taxes, v.loans,
+                                              v.ages, v.graves});
                         }
                         if (v.hasPaid) {
                             std::map<uint64_t, double> paid;
@@ -2442,6 +2541,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     break;
                 case tt::Ui::SaveRequest::Kind::NewCity:
                     tt::newCity(city, g_terrainSeed);
+                    transit.clear();
+                    railway.clear();
                     cityReplaced();
                     cityStats.setSandbox(req.sandbox);
                     ledgerReset = 1;
@@ -2452,6 +2553,38 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
 
+            // Zonen (Wohnen / Gewerbe / Industrie): alle paar Spielsekunden entsteht ein Haus, wo Nachfrage ist
+            {
+                static float zoneTimer = 0.0f;
+                zoneTimer += std::min(dt, 0.1f) * simSpeed;
+                if (zoneTimer >= 6.0f) {
+                    zoneTimer = 0.0f;
+                    growRandom = growRandom * 1664525u + 1013904223u;
+                    if (lots.developZone(growRandom, cityStats.zoneDemand(), roads, nullptr) && g_statsReport) {
+                        const auto d = cityStats.zoneDemand();
+                        std::fprintf(stderr, "[Zonen] gebaut (Nachfrage W %.2f G %.2f I %.2f, Waren %.0f %%, Lieferungen %d)\n", d[0], d[1],
+                                     d[2], cityStats.goodsSupply() * 100.0f, cityStats.deliveriesDone());
+                    }
+                }
+            }
+            if (g_zoneTest) { // Test: drei vorhandene Grundstücke werden Zonen (W, G, I)
+                static int zoneFrame = 0;
+                if (++zoneFrame == 30) {
+                    int n = 0;
+                    for (const auto& [id, lot] : lots.lots()) {
+                        if (lot.civic == tt::CivicType::None && !lot.plaza && n < 3) {
+                            const tt::Zone z = n == 0 ? tt::Zone::Industrial : (n == 1 ? tt::Zone::Commercial : tt::Zone::Residential);
+                            lots.setZone(id, z, roads);
+                            glm::vec2 mid(0.0f);
+                            for (const glm::vec2 c : lot.corners) {
+                                mid += c / static_cast<float>(lot.corners.size());
+                            }
+                            std::fprintf(stderr, "[Zonen] Grundstueck %u -> %s bei %.0f %.0f\n", id, tt::zoneName(z), mid.x, mid.y);
+                            ++n;
+                        }
+                    }
+                }
+            }
             tt::g_watchStage = 14;
             // Wachsen von selbst: pro halber Spielstunde stockt ein zufälliges Haus auf
             if (autoGrow && !g_fixedTime) {
@@ -2557,6 +2690,93 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 emergency.update(std::min(dt * simSpeed, 0.1f * simSpeed), params.time, lots, traffic);
                 tt::g_watchStage = 301; // Versorgung (Netze, Müllwagen)
                 utilities.update(std::min(dt * simSpeed, 0.1f * simSpeed), roads, lots, traffic);
+                tt::g_watchStage = 303; // Nahverkehr
+                for (glm::vec2 p : g_testTramTracks) { // Test: Gleise
+                    if (const uint32_t eid = roads.edgeAt(p)) {
+                        roads.setUtilities(eid, static_cast<uint8_t>(roads.edge(eid)->utilities | tt::RoadNetwork::kUtilityTram));
+                    }
+                }
+                g_testTramTracks.clear();
+                for (const auto& pts : g_testRails) {
+                    if (railway.addTrack(pts, std::vector<bool>(pts.size(), true)) == 0) {
+                        std::fprintf(stderr, "[Zug] Gleis nicht gebaut\n");
+                    }
+                }
+                g_testRails.clear();
+                for (const auto& pts : g_testTrainLines) {
+                    std::vector<uint32_t> st;
+                    for (glm::vec2 p : pts) {
+                        if (const uint32_t s = tt::Railway::stationAt(lots, p)) {
+                            st.push_back(s);
+                        }
+                    }
+                    std::fprintf(stderr, "[Zug] Linie %u (%zu Bahnhöfe)\n", railway.addLine(st), st.size());
+                }
+                g_testTrainLines.clear();
+                if (!g_testBusStops.empty() || !g_testBusLines.empty()) { // Test: Haltestellen + Linien einmal anlegen
+                    for (glm::vec2 p : g_testBusStops) {
+                        if (transit.addStop(roads, p) == 0) {
+                            std::fprintf(stderr, "[Bus] keine Haltestelle bei (%.1f, %.1f) möglich\n", p.x, p.y);
+                        }
+                    }
+                    for (const auto& pts : g_testBusLines) {
+                        const uint32_t depot = tt::Transit::depotAt(lots, pts.front());
+                        std::vector<uint32_t> ids;
+                        for (size_t k = 1; k < pts.size(); ++k) {
+                            if (const uint32_t s = transit.stopNear(pts[k], 25.0f)) {
+                                ids.push_back(s);
+                            }
+                        }
+                        const uint32_t line = transit.addLine(depot, ids);
+                        std::fprintf(stderr, "[Bus] Linie %u: Busbahnhof %u, %zu Haltestellen\n", line, depot, ids.size());
+                    }
+                    g_testBusStops.clear();
+                    g_testBusLines.clear();
+                }
+                transit.update(std::min(dt * simSpeed, 0.1f * simSpeed), traffic, lots);
+                cityStats.addMoney(transit.takeIncome());
+                railway.update(std::min(dt * simSpeed, 0.1f * simSpeed), lots, roads, traffic);
+                cityStats.addMoney(railway.takeIncome());
+                {   // Nahverkehr wirkt auf die Stadt: Wert Nahverkehr, weniger Autos, Stau-Karte (alle 2 s)
+                    static float transitFx = 0.0f;
+                    transitFx -= dt * simSpeed;
+                    if (transitFx <= 0.0f) {
+                        transitFx = 2.0f;
+                        std::vector<std::pair<glm::vec2, float>> src;
+                        for (const auto& [lid, line] : transit.lines()) {
+                            for (uint32_t sid : line.stops) {
+                                if (const tt::TransitStop* st = transit.stop(sid)) {
+                                    src.emplace_back(st->pos, 300.0f);
+                                }
+                            }
+                        }
+                        for (const auto& [lid, line] : railway.lines()) {
+                            for (uint32_t sid : line.stations) {
+                                if (const auto p = railway.stationStop(lots, sid)) {
+                                    src.emplace_back(*p, 450.0f);
+                                }
+                            }
+                        }
+                        cityStats.setTransitSources(std::move(src));
+                        cityStats.setJamPoints(traffic.jamSamples());
+                        traffic.setTransitShare(cityStats.transitShare());
+                    }
+                }
+                if (g_statsReport && !transit.lines().empty()) {
+                    static float nextBusReport = 0.0f;
+                    if (params.time >= nextBusReport) {
+                        nextBusReport = params.time + 10.0f;
+                        for (const auto& [lid, l] : transit.lines()) {
+                            float waiting = 0.0f;
+                            for (uint32_t s : l.stops) {
+                                if (const tt::TransitStop* st = transit.stop(s)) {
+                                    waiting += st->waiting;
+                                }
+                            }
+                            std::fprintf(stderr, "[Bus] t=%.0f Linie %u: %zu Busse, %.0f Fahrgäste, %.1f wartend, %.0f €/min\n", params.time, lid, l.buses.size(), l.riders, waiting, transit.incomePerMinute());
+                        }
+                    }
+                }
                 tt::g_watchStage = 302; // Stadtwerte
                 cityStats.setViewer(params.camera.eye);
                 cityStats.update(std::min(dt * simSpeed, 0.1f * simSpeed), roads, lots, nature, utilities, emergency, traffic);
@@ -2605,7 +2825,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                            glm::vec4(color, seed)});
                 };
                 tt::g_watchStage = 21;
-                const std::vector<tt::VehicleView> allViews = traffic.views();
+                std::vector<tt::VehicleView> allViews = traffic.views();
+                railway.appendViews(allViews);
                 tt::g_watchStage = 22;
                 for (const tt::VehicleView& v : allViews) {
                     // weit rausgezoomt: Fahrzeuge in großer Entfernung sind kleiner als ein Bildpunkt
@@ -3086,6 +3307,28 @@ int main(int argc, char* argv[]) {
             l.at.x = std::strtof(argv[++i], nullptr);
             l.at.y = std::strtof(argv[++i], nullptr);
             g_testLines.push_back(l);
+        } else if (std::strcmp(argv[i], "--rail") == 0 || std::strcmp(argv[i], "--trainline") == 0) {
+            auto& list = std::strcmp(argv[i], "--rail") == 0 ? g_testRails : g_testTrainLines;
+            list.emplace_back();
+            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
+                const float x = std::strtof(argv[++i], nullptr);
+                const float z = std::strtof(argv[++i], nullptr);
+                list.back().emplace_back(x, z);
+            }
+        } else if (std::strcmp(argv[i], "--tramtrack") == 0 && i + 2 < argc) {
+            const float x = std::strtof(argv[++i], nullptr);
+            const float z = std::strtof(argv[++i], nullptr);
+            g_testTramTracks.emplace_back(x, z);
+        } else if (std::strcmp(argv[i], "--busstop") == 0 && i + 2 < argc) {
+            const float x = std::strtof(argv[++i], nullptr);
+            const float z = std::strtof(argv[++i], nullptr);
+            g_testBusStops.emplace_back(x, z);
+        } else if (std::strcmp(argv[i], "--busline") == 0) {
+            g_testBusLines.emplace_back();
+            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
+                g_testBusLines.back().emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr));
+                i += 2;
+            }
         } else if (std::strcmp(argv[i], "--lineall") == 0 && i + 1 < argc) {
             g_lineAll = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--utilreport") == 0) {
@@ -3096,6 +3339,10 @@ int main(int argc, char* argv[]) {
             g_statsReport = true;
         } else if (std::strcmp(argv[i], "--costtest") == 0) {
             g_costTest = true;
+        } else if (std::strcmp(argv[i], "--zonetest") == 0) {
+            g_zoneTest = true;
+        } else if (std::strcmp(argv[i], "--panels") == 0) {
+            g_panels = true; // Test: Haushalt und Statistik offen
         } else if (std::strcmp(argv[i], "--sandbox") == 0) {
             g_sandbox = true;
         } else if (std::strcmp(argv[i], "--moverate") == 0 && i + 1 < argc) {
@@ -3119,6 +3366,18 @@ int main(int argc, char* argv[]) {
                 i += 2;
             }
             g_testCivics.push_back(c);
+        } else if (std::strcmp(argv[i], "--district") == 0 && i + 1 < argc) {
+            std::pair<int, std::vector<glm::vec2>> d;
+            d.first = std::atoi(argv[++i]);
+            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
+                d.second.emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
+                i += 2;
+            }
+            g_testDistricts.push_back(d);
+        } else if (std::strcmp(argv[i], "--districtclaim") == 0 && i + 1 < argc) {
+            g_districtClaim = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--districtsel") == 0 && i + 1 < argc) {
+            g_districtSel = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--roaddrag") == 0 && i + 4 < argc) {
             glm::vec4 d;
             for (int k = 0; k < 4; ++k) {

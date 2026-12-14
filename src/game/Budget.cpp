@@ -36,6 +36,17 @@ double civicBase(CivicType t) {
     case CivicType::PowerSolar: return 2500.0;
     case CivicType::WaterWorks: return 8000.0;
     case CivicType::WasteDepot: return 6000.0;
+    case CivicType::Park: return 1500.0;
+    case CivicType::Square: return 2000.0;
+    case CivicType::Fountain: return 1800.0;
+    case CivicType::Monument: return 2500.0;
+    case CivicType::BusDepot: return 7000.0;
+    case CivicType::Factory: return 9000.0;
+    case CivicType::Warehouse: return 6000.0;
+    case CivicType::NursingHome: return 9000.0;
+    case CivicType::Cemetery: return 3000.0;
+    case CivicType::TramDepot: return 12000.0;
+    case CivicType::TrainStation: return 15000.0;
     default: return 0.0;
     }
 }
@@ -55,7 +66,8 @@ double roadPricePerMeter(RoadType type, int lanes, bool sidewalk) {
 }
 
 double utilityPricePerMeter(uint8_t bits) {
-    return ((bits & RoadNetwork::kUtilityPower) ? 3.0 : 0.0) + ((bits & RoadNetwork::kUtilityWater) ? 4.0 : 0.0);
+    return ((bits & RoadNetwork::kUtilityPower) ? 3.0 : 0.0) + ((bits & RoadNetwork::kUtilityWater) ? 4.0 : 0.0) +
+           ((bits & RoadNetwork::kUtilityTram) ? 25.0 : 0.0);
 }
 
 double housePricePerSquareMeter(BuildingType type) {
@@ -263,6 +275,8 @@ double estimateLot(const std::vector<glm::vec2>& corners, CivicType civic) {
     // etwa 40 % der Fläche bebaut, im Schnitt zwei Geschosse
     return lotPrice(area, false) + area * 0.4 * 2.0 * housePricePerSquareMeter(BuildingType::House);
 }
+
+double estimateZonedLot(const std::vector<glm::vec2>& corners) { return lotPrice(polygonArea(corners), false); }
 
 std::string euro(double v) {
     const long long n = std::llround(std::abs(v));

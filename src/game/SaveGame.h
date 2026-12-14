@@ -1,5 +1,9 @@
 #pragma once
 
+#include "game/Districts.h"
+#include "game/Transit.h"
+#include "game/Railway.h"
+
 #include <glm/glm.hpp>
 
 #include <cstdint>
@@ -53,6 +57,19 @@ struct ViewState {
     bool hasBudget = false;
     std::array<float, 3> taxes{9.0f, 9.0f, 9.0f};
     std::vector<float> loans; // je Kredit: Betrag, Rest, Rate pro Minute
+    // Alter, ab Version 14: Haus -> Kinder | Senioren << 16; belegte Gräber
+    std::map<uint64_t, uint32_t> ages;
+    int graves = 0;
+    // Stadtteile, ab Version 13
+    bool hasDistricts = false;
+    std::map<uint32_t, District> districts;
+    // Nahverkehr, ab Version 15
+    bool hasTransit = false;
+    std::map<uint32_t, TransitStop> transitStops;
+    std::map<uint32_t, TransitLine> transitLines;
+    bool hasRail = false;
+    std::map<uint32_t, RailTrack> railTracks;
+    std::map<uint32_t, TrainLine> trainLines;
 };
 
 struct SaveInfo {

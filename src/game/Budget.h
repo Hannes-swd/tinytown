@@ -82,6 +82,8 @@ private:
 
 // Grobe Schätzung für ein neues Grundstück (vor dem Bauen): Fläche + die Häuser, die darauf entstehen
 double estimateLot(const std::vector<glm::vec2>& corners, CivicType civic);
+// Zone (Wohnen/Gewerbe/Industrie): nur die Fläche, die Häuser kommen später von selbst
+double estimateZonedLot(const std::vector<glm::vec2>& corners);
 
 // "12.340 €"
 std::string euro(double v);

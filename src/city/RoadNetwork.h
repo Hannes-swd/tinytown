@@ -58,6 +58,7 @@ public:
     // Leitungen (Edge::utilities)
     static constexpr uint8_t kUtilityPower = 1; // Stromleitung (Masten mit Kabeln)
     static constexpr uint8_t kUtilityWater = 2; // Wasserleitung (unter der Straße: Kanaldeckel, Hydranten)
+    static constexpr uint8_t kUtilityTram = 4;  // Straßenbahngleise in der Fahrbahn (Nahverkehr)
     // Leitungen eines Straßenstücks setzen. Ändert nur utilityVersion(), nicht version() (kein Neuaufbau
     // von Grundstücken und Verkehr). false = keine Änderung
     bool setUtilities(uint32_t edge, uint8_t bits);

@@ -123,6 +123,7 @@ add_executable(TinyTown
     src/game/FirstPerson.cpp
     src/game/BuildTools.h
     src/game/BuildTools.cpp
+    src/game/BuildToolsTransit.cpp
     src/game/Construction.h
     src/game/Construction.cpp
     src/game/Traffic.h
@@ -132,10 +133,13 @@ add_executable(TinyTown
     src/game/Emergency.cpp
     src/game/Utilities.h
     src/game/Utilities.cpp
+    src/game/Transit.cpp
+    src/game/Railway.cpp
     src/game/CityStats.h
     src/game/CityStats.cpp
     src/game/Budget.h
     src/game/Budget.cpp
+    src/game/Districts.cpp
     src/game/SaveGame.h
     src/game/SaveGame.cpp
     src/game/Picking.h

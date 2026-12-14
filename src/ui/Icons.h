@@ -40,8 +40,12 @@ enum class Icon {
     Utility, PowerCoal, PowerWind, PowerSolar, WaterTower, Recycle, PowerLine, WaterPipe, Overlay, Bolt, Drop,
     // Stadtwerte (Einwohner, Geld, Zufriedenheit, Karten)
     Smile, Frown, People, Coin, Noise, Leisure, Clean, Map, Work, Van, Chart,
+    // Parks und Plätze, Stadtteile und ihre Regeln
+    Park, Square, Fountain, Monument, District, Speed30, NoThrough, NoSmoking, NightQuiet, Claim,
     // Ego-Modus (zu Fuß durch die Stadt)
     Walk,
+    // Nahverkehr
+    Bus, BusStop, BusLine, BusDepot, Tram, Rails, Train,
 };
 
 // Symbol in ein Quadrat der Kantenlänge size um center zeichnen

@@ -30,6 +30,22 @@ enum class CivicType : uint8_t {
     PowerSolar,  // Solarpark: Reihen von Solarmodulen (mehr Fläche = mehr Module)
     WaterWorks,  // Wasserwerk: Pumpenhaus, Filterbecken, Wasserturm
     WasteDepot,  // Müllhof: Halle, Container, Müllwagen; Verbrennung mit Schornstein
+    // Parks und Plätze: füllen die ganze Fläche, kein Gebäude (brennen nicht, brauchen keine Versorgung)
+    Park,        // Park: verschneite Wiese, Wege, Bäume, Bänke, zugefrorener Teich
+    Square,      // Stadtplatz: Pflaster, Laternen, Bänke, Marktstände
+    Fountain,    // Brunnenplatz: großer (zugefrorener) Zierbrunnen
+    Monument,    // Denkmal: Statue auf Sockel, Beete
+    // Nahverkehr: füllt die ganze Fläche (Halle + Abstellplatz); größere Fläche = mehr Busse
+    BusDepot,    // Busbahnhof: Wagenhalle, Bussteige mit Dach, abgestellte Linienbusse
+    // Industrie (entsteht von selbst in Industriegebieten): füllt die ganze Fläche
+    Factory,     // Fabrik: Halle mit Sheddach, Schornstein, Laderampen
+    Warehouse,   // Lager: große flache Halle, Rolltore, Lkw an der Rampe
+    // Alter (Pflege und Friedhof)
+    NursingHome, // Pflegeheim: Wohnflügel mit Balkonen, Garten mit Bänken
+    Cemetery,    // Friedhof: Mauer, Kapelle, Gräberreihen, Bäume
+    // Nahverkehr (Schiene)
+    TramDepot,   // Straßenbahn-Betriebshof: Wagenhalle mit Gleisen, abgestellte Bahnen
+    TrainStation, // Bahnhof: Empfangsgebäude, Bahnsteig mit Dach am Gleis
     Count
 };
 constexpr int kCivicTypes = static_cast<int>(CivicType::Count) - 1; // ohne None
@@ -38,6 +54,17 @@ constexpr int kCivicMaxLevel = 3;
 // Was ein Versorgungsgebäude liefert
 enum class UtilityService : uint8_t { None, Power, Water, Waste };
 UtilityService utilityOf(CivicType type);
+// Park, Stadtplatz, Brunnen, Denkmal
+inline bool isPark(CivicType type) { return type >= CivicType::Park && type <= CivicType::Monument; }
+// Busbahnhof (Depot der Linienbusse)
+inline bool isTransitDepot(CivicType type) { return type == CivicType::BusDepot || type == CivicType::TramDepot; }
+inline bool isTrainStation(CivicType type) { return type == CivicType::TrainStation; }
+// Industrie: entsteht nur in Industriegebieten (nicht im Werkzeug "Öffentlich")
+inline bool isIndustry(CivicType type) { return type == CivicType::Factory || type == CivicType::Warehouse; }
+// Füllt die ganze Fläche (kein Hof): Werke, Parks, Depots, Industrie, Friedhof
+inline bool fillsLot(CivicType type) {
+    return isPark(type) || isTransitDepot(type) || isIndustry(type) || type == CivicType::Cemetery || isTrainStation(type);
+}
 // Leistung eines Versorgungsgebäudes: Strom/Wasser = Haushalte (Bedarfseinheiten), Müll = Müllwagen.
 // layout = Aufteilung der Fläche (Windräder und Solarmodule richten sich nach der Fläche)
 int civicCapacity(CivicType type, int level, const LotLayout& layout);
@@ -48,7 +75,7 @@ struct CivicInfo {
     glm::vec3 color;                    // Knopf/Markierung
 };
 const CivicInfo& civicInfo(CivicType type);
-inline uint16_t civicBit(CivicType type) { return static_cast<uint16_t>(1u << static_cast<unsigned>(type)); }
+inline uint32_t civicBit(CivicType type) { return static_cast<uint32_t>(1u << static_cast<unsigned>(type)); }
 
 // Aufteilung einer Fläche: layout.houses[0] = Grundriss des Hauptgebäudes (Vorderseite zur Straße),
 // layout.gardenSlots = Hof-Bauplätze. base liefert die Ausrichtung (Straßenseite).

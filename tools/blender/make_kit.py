@@ -930,6 +930,9 @@ exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "car_door_kit
 # Ampeln und Verkehrsschilder (eigene Datei)
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "traffic_kit.py"), encoding="utf-8").read())
 
+# Nahverkehr: Straßenbahn usw. (eigene Datei)
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "transit_kit.py"), encoding="utf-8").read())
+
 bpy.ops.export_scene.gltf(
     filepath=OUT,
     export_format="GLB",

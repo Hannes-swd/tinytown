@@ -139,6 +139,8 @@ struct LaneHandle {
     int approach = 0;
 };
 
+class Districts;
+
 class Traffic {
 public:
     // Spurnetz aus dem Straßennetz neu aufbauen. Fahrzeuge auf unveränderten Straßen bleiben.
@@ -153,6 +155,14 @@ public:
     // Zebrastreifen (Index wie RoadNetwork::zebras()): busy = jemand geht darüber oder wartet am Rand.
     // Autos halten dann vor dem Streifen, wenn sie noch bequem bremsen können.
     void setZebraBusy(std::vector<uint8_t> busy) { m_zebraBusy = std::move(busy); }
+    // Bahnübergänge (Railway): Haltelinie vor dem Gleis; closed (Index wie setBarriers) = Schranke zu
+    struct Barrier {
+        uint32_t edge = 0;
+        glm::vec2 pos{0.0f};
+        float half = 3.5f; // halbe Breite des Gleisbereichs entlang der Straße
+    };
+    void setBarriers(std::vector<Barrier> barriers) { m_barriers = std::move(barriers); m_barrierSegsFor = ~size_t(0); }
+    void setBarrierClosed(std::vector<uint8_t> closed) { m_barrierClosed = std::move(closed); }
     // Spieler zu Fuß (Ego-Modus): Autos halten vor ihm an, wenn er auf ihrer Spur steht (nullopt = keiner)
     void setWalker(std::optional<glm::vec2> p);
     // Ein-/Aussteigen (für People): ein abgestelltes Auto lässt jemanden aussteigen (arrive), ein Auto,
@@ -173,6 +183,12 @@ public:
 
     // Test: feste Anzahl Fahrzeuge (statt automatisch nach Größe der Stadt), -1 = automatisch
     void setFixedCount(int count) { m_fixedCount = count; }
+    // Anteil, der Bus/Bahn nimmt (0..1): so viel weniger Autos unterwegs
+    void setTransitShare(float share) { m_transitShare = share < 0.0f ? 0.0f : (share > 0.9f ? 0.9f : share); }
+    // Stau je Straßenstück (Mittel der letzten Minuten): Punkte auf den Spuren, 0 fließt .. 1 steht
+    std::vector<std::pair<glm::vec2, float>> jamSamples() const;
+    // Stadtteil-Regeln (Tempo 30, Durchfahrt verboten, Nachtruhe); nullptr = keine
+    void setDistricts(const Districts* districts) { m_districts = districts; m_districtsFor = ~0u; }
     // Test: Fahrzeuge sofort verteilen (ohne langsames Einsetzen)
     void prefill(int steps);
     // Kamera (jedes Bild): Fahrzeuge erscheinen und verschwinden nur, wo man gerade nicht hinschaut.
@@ -200,6 +216,23 @@ public:
     bool randomRoadSpot(glm::vec2& pos, bool unseenOnly);
     // Nächster Punkt am Bordstein, den man von p aus erreicht (Haltepunkt der Einsatzfahrzeuge)
     bool curbPoint(glm::vec2 p, glm::vec3& out) const;
+    // --- Linienbusse ------------------------------------------------------
+    // Bus fährt vom Bordstein nahe depot los und dann die Haltestellen (Punkte am Bordstein) im Kreis ab.
+    // 0 = geht gerade nicht (kein Weg, Platz belegt)
+    uint32_t startLineBus(int model, int palette, glm::vec2 depot, std::vector<glm::vec2> stops, uint32_t line, bool tram = false);
+    // Haltestellen einer Linie geändert; leer = Bus fährt nicht mehr (verschwindet außer Sicht)
+    void setLineStops(uint32_t bus, std::vector<glm::vec2> stops);
+    bool lineBusAlive(uint32_t bus) const;
+    struct StopEvent {
+        uint32_t bus = 0;
+        uint32_t line = 0;
+        int stop = 0; // Index in den Haltestellen der Linie
+    };
+    std::vector<StopEvent> takeStopEvents() {
+        std::vector<StopEvent> out;
+        out.swap(m_stopEvents);
+        return out;
+    }
     std::string debugDescribe(uint32_t id) const; // Test: Zustand eines Fahrzeugs als Text
     std::string debugStuck(float minStuck) const; // Test: alle, die länger stehen
 
@@ -281,6 +314,10 @@ private:
         std::vector<float> edgeArcs; // Spur: Lage entlang der Straße je Punkt (für die Höhe)
         float length = 0.0f;
         float limit = 7.0f; // erlaubte Geschwindigkeit (m/s)
+        float baseLimit = 7.0f; // ohne Stadtteil-Regeln
+        bool noThrough = false;  // Spur in einem Stadtteil mit "Durchfahrt verboten"
+        bool tram = false;       // Straßenbahngleise auf dieser Spur (bzw. beiden Enden des Verbinders)
+        uint32_t district = 0;   // Stadtteil der Spur (0 = keiner)
         // Spur
         uint32_t edge = 0;
         bool forward = true;
@@ -356,6 +393,12 @@ private:
         uint32_t holdFor = 0;     // wartet (ggf. nach Zurücksetzen) auf diesen Entgegenkommenden
         float holdTime = 0.0f;
         float reverseLeft = 0.0f; // noch so viele Meter zurücksetzen
+        // Linienbus: fährt die Haltestellen der Reihe nach im Kreis ab
+        bool tram = false;      // Straßenbahn: fährt nur auf Gleisen, kann nicht wenden
+        uint32_t line = 0;
+        std::vector<glm::vec2> lineStops;
+        int nextStop = 0;
+        float dwell = 0.0f; // steht so lange schon an der Haltestelle
         float avoidK = 0.0f;      // wie weit das Ausweichen um Abgestellte schon eingeblendet ist (sanft beim Losfahren)
         bool siren = false; // Blaulicht: Vorrang an Kreuzungen
         float pull = 0.0f;    // fährt für ein Blaulicht-Fahrzeug an den Rand (0..1)
@@ -422,12 +465,25 @@ private:
     bool yieldsTo(const Seg& mine, const Seg& other) const;
     bool firstInLane(int vehicle) const; // vorderstes Fahrzeug seiner Spur (Front noch auf der Spur)
     bool findRoute(int fromLane, float fromS, int toLane, float toS, bool bus, std::vector<int>& route) const;
+    // wie findRoute, Straßenbahnen nur über Spuren mit Gleisen
+    bool findRouteV(const Vehicle& v, int fromLane, float fromS, int toLane, float toS, bool bus, std::vector<int>& route) const {
+        m_routeTram = v.tram;
+        const bool ok = findRoute(fromLane, fromS, toLane, toS, bus, route);
+        m_routeTram = false;
+        return ok;
+    }
+    mutable bool m_routeTram = false;
+    uint32_t m_tramFor = ~0u;
+    size_t m_tramSegs = 0;
+    void refreshTramTracks();
     bool replan(Vehicle& v);
     bool access(glm::vec2 p, int& lane, float& s) const;
     bool trySpawn();                        // neues Fahrzeug außer Sicht am Bordstein
     bool tryDepart(bool boardedOnly = false);
     bool parkedDoor(const Parked& q, glm::vec3& door, glm::vec3& forward) const; // Bordstein-Tür
     std::vector<DoorEvent> m_doorEvents;                       // ein lange stehendes Fahrzeug fährt wieder los
+    std::vector<StopEvent> m_stopEvents;
+    bool routeToStop(Vehicle& v, int fromLane, float fromS); // Linienbus: Weg zur nächsten Haltestelle
     void setupVehicle(Vehicle& v, int model); // Maße, Fahrverhalten, Farbe nach Katalog
     int pickModel(bool shopDest, bool alleyOk);
     // freier Platz am Bordstein nahe s (Fahrzeuglänge len), -1 = keiner
@@ -479,6 +535,11 @@ private:
     };
     std::vector<std::vector<ZebraStop>> m_segZebras; // je Spur
     std::vector<uint8_t> m_zebraBusy;
+    std::vector<Barrier> m_barriers;
+    std::vector<uint8_t> m_barrierClosed;
+    std::vector<std::vector<ZebraStop>> m_segBarriers; // je Spur (zebra = Index der Schranke)
+    size_t m_barrierSegsFor = ~size_t(0);
+    void buildBarrierStops();
     std::optional<glm::vec2> m_walker;
     std::vector<std::pair<int, float>> m_walkerOn; // Spuren, auf denen der Spieler steht (Segment, Lage entlang)
     void buildZebraStops(const RoadNetwork& roads);
@@ -509,6 +570,13 @@ private:
     float m_hour = 12.0f;
     float m_time = 0.0f;
     int m_fixedCount = -1;
+    float m_transitShare = 0.0f;
+    std::vector<float> m_jam;   // je Spur: geglätteter Stau 0..1
+    void updateJam(float dt);
+    const Districts* m_districts = nullptr;
+    uint32_t m_districtsFor = ~0u; // Version der Stadtteile, für die die Regeln gelten
+    size_t m_districtSegs = 0;
+    void applyDistrictRules();
 
     uint32_t rnd();
     float rndf() { return static_cast<float>(rnd() & 0xFFFFFF) / 16777216.0f; }

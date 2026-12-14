@@ -20,6 +20,9 @@ union SDL_Event;
 namespace tt {
 
 class Traffic;
+class Districts;
+class Transit;
+class Railway;
 
 // Kreis-Werkzeug: was entsteht
 enum class CircleKind {
@@ -39,6 +42,8 @@ enum class Tool {
     RiverFill, // Fluss auffüllen (Pinsel: Klicken oder Ziehen)
     Circle,    // Kreisverkehr, Sternplatz oder runder Platz (Mitte klicken, Radius ziehen, klicken)
     Utility,   // Leitung (Strom/Wasser) auf Straßen legen oder entfernen (Klicken oder Ziehen)
+    District,  // Stadtteil umranden (Ecken klicken, Enter = fertig; Ecken ziehen = verschieben)
+    Transit,   // Nahverkehr: Haltestelle setzen/entfernen, Linie anlegen (Busbahnhof + Haltestellen anklicken)
 };
 
 // Bau-Werkzeuge: Eingaben -> Änderungen an Straßen und Grundstücken.
@@ -84,6 +89,13 @@ public:
         m_civic = type;
     }
     CivicType civic() const { return m_tool == Tool::Lot ? m_civic : CivicType::None; }
+    // Zone für neue Grundstücke (Wohnen / Gewerbe / Industrie): Häuser entstehen dann von selbst
+    void setZone(Zone zone) {
+        setTool(Tool::Lot);
+        m_civic = CivicType::None;
+        m_zone = zone;
+    }
+    Zone zone() const { return m_tool == Tool::Lot && m_civic == CivicType::None ? m_zone : Zone::None; }
     RoadType roadType() const { return m_roadType; }
     void setRoadType(RoadType type, bool sidewalk = false) {
         m_roadType = type;
@@ -229,6 +241,14 @@ public:
     // Kreuzung: farbige Pfeile je Fahrweg. Pfeil anklicken = sperren/freigeben (Ampelphase: grün/rot);
     // vom Spurende (Punkt vor der Kreuzung) zu einem Spuranfang ziehen = neuer Fahrweg.
     void setTraffic(Traffic* traffic) { m_traffic = traffic; }
+    // Stadtteile (Werkzeug District): ausgewählter Stadtteil für das Stadtteil-Fenster (0 = keiner)
+    void setDistricts(Districts* districts) { m_districts = districts; }
+    uint32_t selectedDistrict() const { return m_districtSel; }
+    void selectDistrict(uint32_t id) { m_districtSel = id; }
+    bool drawingNow() const { return !m_points.empty(); }
+    const std::vector<glm::vec2>& drawnPoints() const { return m_points; }
+    // Test: Stadtteil mit diesen Ecken anlegen (wie gezeichnet)
+    uint32_t debugDistrict(const std::vector<glm::vec2>& corners);
     Traffic* traffic() const { return m_traffic; }
     uint32_t selectedJunction() const { return m_junction; }
     void selectJunction(uint32_t node);
@@ -247,6 +267,15 @@ public:
     bool setSelectedRoadUtility(uint8_t bit, bool on);
 
     // --- Leitungs-Werkzeug: über Straßen klicken/ziehen = Leitung verlegen (bzw. entfernen) ---------
+    // Nahverkehr
+    enum class TransitMode { Stop, Line, Erase, Rail, RailErase };
+    void setTransit(Transit* transit) { m_transit = transit; }
+    void setRailway(Railway* railway) { m_railway = railway; }
+    void setTransitTool(TransitMode mode) {
+        setTool(Tool::Transit);
+        m_transitMode = mode;
+    }
+    TransitMode transitMode() const { return m_transitMode; }
     void setUtilityTool(uint8_t bit, bool erase) {
         setTool(Tool::Utility);
         m_utilityBit = bit;
@@ -318,6 +347,7 @@ private:
     std::optional<glm::vec2> riverProblem(const Polyline& path) const;
     mutable float m_previewLift = 0.0f;
     CivicType m_civic = CivicType::None;
+    Zone m_zone = Zone::None;
     bool m_curveMode = false; // false = eckig zeichnen, true = Kurven
     CircleKind m_circleKind = CircleKind::Roundabout;
     struct CirclePlan {
@@ -522,10 +552,23 @@ private:
 
     // Verkehr
     Traffic* m_traffic = nullptr;
+    Districts* m_districts = nullptr;
+    uint32_t m_districtSel = 0;
+    std::optional<std::array<size_t, 3>> m_districtDrag; // Stadtteil, Fläche, Ecke
     uint32_t m_junction = 0;   // ausgewählte Kreuzung (Knoten), 0 = keine
     uint32_t m_roadSel = 0;    // ausgewählte Straße, 0 = keine
     uint8_t m_utilityBit = 1;  // Leitungs-Werkzeug: welche Leitung (RoadNetwork::kUtilityPower/-Water)
     bool m_utilityErase = false;
+    Transit* m_transit = nullptr;
+    Railway* m_railway = nullptr;
+    bool m_lineTrain = false; // Linien-Werkzeug: erster Klick war ein Bahnhof (Zuglinie)
+    TransitMode m_transitMode = TransitMode::Stop;
+    uint32_t m_lineDepot = 0; // Linie anlegen: gewählter Busbahnhof (Grundstück)
+    void transitClick(glm::vec2 p, bool doubleClick);
+    void railClick(glm::vec2 p, bool doubleClick);
+    bool finishTransit();
+    void transitPreview(MeshData& mesh) const;
+    std::string transitStatus() const;
     int m_phase = -1;          // gezeigte Ampelphase, -1 = Fahrwege
     int m_arrowHover = -1;     // Fahrweg unter der Maus (Index in Traffic::arrows)
     int m_handleHover = -1;    // Anfasser unter der Maus (Index in Traffic::handles)

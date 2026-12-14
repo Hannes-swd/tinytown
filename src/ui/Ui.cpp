@@ -6,6 +6,7 @@
 #include "city/RoadNetwork.h"
 #include "game/BuildTools.h"
 #include "game/CityStats.h"
+#include "game/Districts.h"
 #include "game/Budget.h"
 #include "game/DayNight.h"
 #include "game/Emergency.h"
@@ -25,6 +26,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include "game/Transit.h"
+#include "game/Railway.h"
+
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -193,11 +197,18 @@ Icon factorIcon(Factor f) {
     case Factor::Leisure: return Icon::Leisure;
     case Factor::Quiet: return Icon::Noise;
     case Factor::Jobs: return Icon::Work;
+    case Factor::Transit: return Icon::Bus;
     default: return Icon::Help;
     }
 }
 
 Icon statMapIcon(StatMap m) {
+    if (m == StatMap::LandValue) {
+        return Icon::Coin;
+    }
+    if (m == StatMap::Jam) {
+        return Icon::Street;
+    }
     if (m == StatMap::Happiness) {
         return Icon::Smile;
     }
@@ -1198,11 +1209,8 @@ void Ui::buildSelectionPanel(BuildTools& tools, LotCollection& lots) {
                 }
             }
         }
-        ImGui::SetCursorPos(ImVec2(right - 2.0f * bs - 6.0f, rowY));
-        if (iconButton("##down", Icon::Down, false, bs, "Zurückbauen", nullptr, false, level > 1)) {
-            lots.setCivicLevel(ref.lot, level - 1, tools.roads());
-        }
-        ImGui::SameLine(0.0f, 6.0f);
+        // Nur Ausbauen (Zurückbauen gibt es nicht); feste Position, damit der Knopf auf der Zeile sitzt
+        ImGui::SetCursorPos(ImVec2(right - bs, rowY));
         const double civicUp = civicPrice(civicLot->civic, level + 1, 0.0f) - civicPrice(civicLot->civic, level, 0.0f);
         const std::string upName = "Ausbauen" + costSuffix(civicUp);
         if (iconButton("##up", Icon::Up, level < kCivicMaxLevel, bs, upName.c_str(),
@@ -1212,7 +1220,7 @@ void Ui::buildSelectionPanel(BuildTools& tools, LotCollection& lots) {
             lots.setCivicLevel(ref.lot, level + 1, tools.roads());
         }
         ImGui::Spacing();
-        if (utilityOf(civicLot->civic) == UtilityService::None) {
+        if (utilityOf(civicLot->civic) == UtilityService::None && !isPark(civicLot->civic)) {
             hint("Hof: Garten-Symbol anklicken = Anbau");
         }
         ImGui::End();
@@ -1964,7 +1972,7 @@ void Ui::setCityStats(CityStats* stats) {
 }
 
 void Ui::openCategory(int index) {
-    if (index < 0 || index > static_cast<int>(Tab::Maps)) {
+    if (index < 0 || index > static_cast<int>(Tab::Transit)) {
         return;
     }
     m_tab = static_cast<Tab>(index);
@@ -1984,11 +1992,15 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         case Tool::Road:
         case Tool::Circle: out = Tab::Transport; return true;
         case Tool::Lot:
-            out = tools.civic() == CivicType::None                       ? Tab::Buildings
+            out = isPark(tools.civic())                                   ? Tab::Parks
+                  : tools.civic() == CivicType::None                       ? Tab::Buildings
+                  : isTransitDepot(tools.civic()) || isTrainStation(tools.civic())                  ? Tab::Transit
                   : utilityOf(tools.civic()) != UtilityService::None ? Tab::Utility
                                                                      : Tab::Civic;
             return true;
-        case Tool::Utility: out = Tab::Utility; return true;
+        case Tool::Utility: out = tools.utilityBit() == RoadNetwork::kUtilityTram ? Tab::Transit : Tab::Utility; return true;
+        case Tool::Transit: out = Tab::Transit; return true;
+        case Tool::District: out = Tab::Districts; return true;
         case Tool::Demolish: out = Tab::Demolish; return true;
         case Tool::Nature: out = Tab::Nature; return true;
         case Tool::Terrain: out = Tab::Terrain; return true;
@@ -2055,10 +2067,13 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         {Tab::Transport, Icon::Road, "Straßen", "Gasse, Straße oder Hauptstraße ziehen  ·  Taste 1"},
         {Tab::Buildings, Icon::House, "Wohnhäuser", "Grundstücke zeichnen, Häuser wachsen lassen  ·  Taste 2"},
         {Tab::Civic, Icon::Civic, "Öffentliche Gebäude", "Feuerwehr, Krankenhaus, Schule, Kirche und mehr"},
+        {Tab::Parks, Icon::Park, "Parks und Plätze", "Park, Stadtplatz, Brunnen, Denkmal: Fläche markieren wie ein Grundstück"},
         {Tab::Utility, Icon::Utility, "Versorgung", "Strom, Wasser und Müll: Werke bauen, Leitungen auf Straßen legen"},
+        {Tab::Transit, Icon::Bus, "Nahverkehr", "Busbahnhof, Haltestellen und Buslinien"},
         {Tab::Nature, Icon::Tree, "Natur", "Bäume, Büsche und Laternen setzen"},
         {Tab::Terrain, Icon::Mountain, "Gelände", "Gelände heben und senken"},
         {Tab::Water, Icon::Water, "Wasser", "Bäche und Flüsse zeichnen, Wasser auffüllen"},
+        {Tab::Districts, Icon::District, "Stadtteile", "Bereiche umranden und benennen, Regeln wie Tempo 30 oder Rauchverbot"},
         {Tab::Demolish, Icon::Demolish, "Abreißen", "Grundstück, Straßenstück oder Baum anklicken  ·  Taste 3"},
     };
     bool first = true;
@@ -2086,6 +2101,15 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                     case Tab::Buildings: use(Tool::Lot); break;
                     case Tab::Civic:
                         tools.setCivic(CivicType::FireStation);
+                        m_lastTool = static_cast<int>(tools.tool());
+                        break;
+                    case Tab::Parks:
+                        tools.setCivic(CivicType::Park);
+                        m_lastTool = static_cast<int>(tools.tool());
+                        break;
+                    case Tab::Districts: use(Tool::District); break;
+                    case Tab::Transit:
+                        tools.setTransitTool(BuildTools::TransitMode::Stop);
                         m_lastTool = static_cast<int>(tools.tool());
                         break;
                     case Tab::Utility:
@@ -2273,10 +2297,59 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         break;
     }
     case Tab::Buildings: {
-        if (tool("##lot", Icon::Lot, tools.tool() == Tool::Lot && tools.civic() == CivicType::None, "Grundstück",
+        if (tool("##lot", Icon::Lot, tools.tool() == Tool::Lot && tools.civic() == CivicType::None && tools.zone() == Zone::None, "Grundstück",
                  "Fläche zeichnen: Linksklick setzt Ecken, Enter = fertig\nHäuser entstehen aus der Form  ·  Haus "
                  "anklicken (Auswählen) = ausbauen")) {
-            use(Tool::Lot);
+            tools.setZone(Zone::None);
+            m_lastTool = static_cast<int>(tools.tool());
+        }
+        // Zonen: Wohnen / Gewerbe / Industrie. Buchstabe und Nachfrage-Balken auf dem Knopf
+        {
+            struct ZoneButton {
+                Zone zone;
+                const char* letter;
+                ImVec4 color;
+                const char* detail;
+            };
+            const ZoneButton zones[] = {
+                {Zone::Residential, "W", rgb(0.30f, 0.66f, 0.32f),
+                 "Fläche zeichnen wie ein Grundstück: erst leer, Wohnhäuser entstehen von selbst\nje mehr Nachfrage (Balken), "
+                 "desto schneller  ·  kostet nur die Fläche"},
+                {Zone::Commercial, "G", rgb(0.27f, 0.50f, 0.86f),
+                 "Läden und Büros entstehen von selbst\nNachfrage: Arbeitslose und zu wenig Läden  ·  Läden brauchen Waren aus "
+                 "der Industrie"},
+                {Zone::Industrial, "I", rgb(0.88f, 0.66f, 0.16f),
+                 "Fabriken und Lager entstehen von selbst: viele Arbeitsplätze, Waren für die Läden (Lkw)\nMacht Lärm und "
+                 "Schmutz: nicht direkt neben Wohnhäuser"},
+            };
+            const std::array<float, 3> demand = m_stats ? m_stats->zoneDemand() : std::array<float, 3>{};
+            for (int i = 0; i < 3; ++i) {
+                const ZoneButton& z = zones[i];
+                ImGui::PushID(i);
+                char name[64];
+                std::snprintf(name, sizeof(name), "%s  (Nachfrage %+d %%)", zoneName(z.zone),
+                              static_cast<int>(std::lround(demand[static_cast<size_t>(i)] * 100.0f)));
+                if (tool("##zone", Icon::Lot, tools.zone() == z.zone, name, z.detail)) {
+                    tools.setZone(z.zone);
+                    m_lastTool = static_cast<int>(tools.tool());
+                }
+                const ImVec2 a = ImGui::GetItemRectMin();
+                const ImVec2 b = ImGui::GetItemRectMax();
+                ImDrawList* d = ImGui::GetWindowDrawList();
+                ImFont* bold = g_fontBold ? g_fontBold : ImGui::GetFont();
+                d->AddCircleFilled(ImVec2(b.x - 8.0f, a.y + 8.0f), 8.0f, ImGui::GetColorU32(z.color));
+                const ImVec2 ts = bold->CalcTextSizeA(bold->FontSize * 0.8f, FLT_MAX, 0.0f, z.letter);
+                d->AddText(bold, bold->FontSize * 0.8f, ImVec2(b.x - 8.0f - ts.x * 0.5f, a.y + 8.0f - ts.y * 0.5f),
+                           IM_COL32(255, 255, 255, 255), z.letter);
+                // Nachfrage-Balken unten (nach rechts = gefragt)
+                const float v = std::clamp(demand[static_cast<size_t>(i)], -1.0f, 1.0f);
+                const float mx = (a.x + b.x) * 0.5f;
+                const float w = (b.x - a.x) * 0.5f - 5.0f;
+                d->AddRectFilled(ImVec2(a.x + 5.0f, b.y - 4.0f), ImVec2(b.x - 5.0f, b.y - 2.0f), ImGui::GetColorU32(kHover));
+                d->AddRectFilled(ImVec2(std::min(mx, mx + v * w), b.y - 5.0f), ImVec2(std::max(mx, mx + v * w), b.y - 1.0f),
+                                 ImGui::GetColorU32(v >= 0.0f ? z.color : rgb(0.80f, 0.25f, 0.18f)), 2.0f);
+                ImGui::PopID();
+            }
         }
         curveToggle();
         if (tool("##grow", Icon::Grow, autoGrow, autoGrow ? "Wachsen: an" : "Wachsen: aus",
@@ -2309,11 +2382,14 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                               Icon::TownHall, Icon::Church,   Icon::Library, Icon::Museum};
         for (int i = 1; i <= kCivicTypes; ++i) {
             const auto type = static_cast<CivicType>(i);
-            if (utilityOf(type) != UtilityService::None) {
-                continue; // Werke stehen unter "Versorgung"
+            if (utilityOf(type) != UtilityService::None || isPark(type) || isIndustry(type) || isTransitDepot(type) || isTrainStation(type)) {
+                continue; // Werke unter "Versorgung", Parks unter "Parks und Plätze", Industrie entsteht in Industriegebieten
             }
             ImGui::PushID(i);
-            if (tool("##civic", icons[std::min(i - 1, 7)], tools.civic() == type, civicInfo(type).name,
+            const Icon civicIcon = type == CivicType::NursingHome ? Icon::Hospital
+                                   : type == CivicType::Cemetery  ? Icon::Church
+                                                                  : icons[std::min(i - 1, 7)];
+            if (tool("##civic", civicIcon, tools.civic() == type, civicInfo(type).name,
                      "Fläche markieren wie ein Grundstück\nGrößere Fläche = größeres Gebäude + Hof-Plätze  ·  "
                      "anklicken = Ausbaustufe 1-3")) {
                 tools.setCivic(type);
@@ -2325,6 +2401,50 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         showProblem();
         break;
     }
+    case Tab::Parks: {
+        struct ParkButton {
+            CivicType type;
+            Icon icon;
+            const char* detail;
+        };
+        const ParkButton parks[] = {
+            {CivicType::Park, Icon::Park,
+             "Wiese, Wege, Bäume, Bänke, Teich zum Schlittschuhlaufen\nNatur ++ und Freizeit + im Umkreis (90-130 m)\n"
+             "Fläche markieren wie ein Grundstück  ·  anklicken = Ausbaustufe 1-3"},
+            {CivicType::Square, Icon::Square,
+             "Pflaster, Laternen, Bänke, Marktstände\nFreizeit ++ und Kultur + im Umkreis (140-190 m)\n"
+             "Fläche markieren wie ein Grundstück  ·  anklicken = Ausbaustufe 1-3"},
+            {CivicType::Fountain, Icon::Fountain,
+             "Großer zugefrorener Zierbrunnen mit Bänken\nKultur + und Freizeit + im Umkreis (130-210 m)\n"
+             "Kleine Fläche genügt  ·  anklicken = Ausbaustufe 1-3"},
+            {CivicType::Monument, Icon::Monument,
+             "Standbild auf Sockel, Beete, Laternen\nKultur ++ im Umkreis (170-270 m)\n"
+             "Kleine Fläche genügt  ·  anklicken = Ausbaustufe 1-3"},
+        };
+        for (const ParkButton& pb : parks) {
+            ImGui::PushID(static_cast<int>(pb.type));
+            const std::string name = std::string(civicInfo(pb.type).name) + costSuffix(civicPrice(pb.type, 1, 0.0f));
+            if (tool("##park", pb.icon, tools.civic() == pb.type, name.c_str(), pb.detail)) {
+                tools.setCivic(pb.type);
+                m_lastTool = static_cast<int>(tools.tool());
+            }
+            ImGui::PopID();
+        }
+        curveToggle();
+        showProblem();
+        break;
+    }
+    case Tab::Districts: {
+        if (tool("##district", Icon::District, tools.tool() == Tool::District, "Stadtteil umranden",
+                 "Ecken klicken, Startpunkt / Enter / Rechtsklick = fertig\nEcke ziehen = verschieben  ·  "
+                 "Namen auf der Karte anklicken = Name und Regeln")) {
+            use(Tool::District);
+        }
+        break;
+    }
+    case Tab::Transit:
+        transitTray(tools, firstTool);
+        break;
     case Tab::Utility: {
         // Werke (wie öffentliche Gebäude: Fläche markieren), dann Leitungen, dann Ansicht
         struct Plant {
@@ -3310,6 +3430,17 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
         if (s.unemployed() > 0) {
             tip += "\n" + groupDigits(s.unemployed()) + " arbeitslos: Läden, Geschäftshäuser und öffentliche Gebäude bringen Arbeit";
         }
+        {
+            const CityStats::AgeInfo& ai = s.ages();
+            tip += "\n\nKinder " + groupDigits(ai.kids) + "  \xc2\xb7  Erwachsene " + groupDigits(ai.adults) + "  \xc2\xb7  Senioren " +
+                   groupDigits(ai.seniors);
+            tip += "\nSchulplätze: " + groupDigits(ai.schoolSeats) + (ai.kids > ai.schoolSeats ? "  (zu wenig!)" : "");
+            tip += "\nPflegeplätze: " + groupDigits(ai.careSeats) + " (je 3 Senioren)" +
+                   (ai.seniors > ai.careSeats * 3 ? "  (zu wenig!)" : "");
+            tip += "\nFriedhof: " + groupDigits(ai.gravesUsed) + " von " + groupDigits(ai.graves) + " Gräbern belegt" +
+                   (ai.deaths > 0 && ai.gravesUsed >= ai.graves ? "  (voll!)" : "");
+            tip += "\nGeburten " + groupDigits(ai.births) + ", Sterbefälle " + groupDigits(ai.deaths);
+        }
         tip += "\n\nFamilien ziehen von außerhalb in die besten freien Wohnungen.\nUnzufriedene und Arbeitslose ziehen weg.";
         block("##pop", Icon::People, ImGui::GetColorU32(kInk), groupDigits(s.population()), "Einwohner", tip);
     }
@@ -3583,6 +3714,548 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
         draw->AddRectFilled(p0, p1, ImGui::GetColorU32(rgb(0.98f, 0.97f, 0.95f, alpha)), 10.0f);
         drawIcon(draw, Icon::People, ImVec2(p0.x + 7.0f + iconW * 0.5f, c.y), iconW, ImGui::GetColorU32(col));
         draw->AddText(bold, fs, ImVec2(p0.x + 7.0f + iconW + 4.0f, c.y - ts.y * 0.5f), ImGui::GetColorU32(col), text);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Haushalt: Einnahmen und Ausgaben pro Minute, Steuersätze, Kredite
+// ---------------------------------------------------------------------------
+void Ui::drawBudgetWindow() {
+    if (!m_budgetOpen || !m_statsEdit) {
+        return;
+    }
+    CityStats& s = *m_statsEdit;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f - 250.0f, vp->WorkPos.y + 70.0f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(400.0f, 0.0f), ImGuiCond_Always);
+    ImGui::Begin("Haushalt", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        softShadow(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), ImGui::GetStyle().WindowRounding);
+    }
+    const float right = ImGui::GetWindowContentRegionMax().x;
+    {
+        const float y = ImGui::GetCursorPosY();
+        ImGui::SetCursorPosY(y + 3.0f);
+        title("Haushalt");
+        ImGui::SetCursorPos(ImVec2(right - 30.0f, y));
+        if (iconButton("##budgetclose", Icon::Close, false, 30.0f, "Schließen")) {
+            m_budgetOpen = false;
+        }
+    }
+    if (s.sandbox()) {
+        hint("Sandkasten: unbegrenztes Geld, nichts kostet etwas.");
+    }
+    const CityStats::BudgetLines& b = s.budget();
+    const auto row = [&](const char* name, double perMin, bool expense) {
+        ImGui::TextUnformatted(name);
+        const std::string v = (expense && perMin > 0.5 ? "\xe2\x88\x92" : "") + euro(perMin);
+        ImGui::SameLine(right - ImGui::CalcTextSize(v.c_str()).x);
+        ImGui::PushStyleColor(ImGuiCol_Text, expense ? rgb(0.78f, 0.25f, 0.18f) : rgb(0.18f, 0.55f, 0.28f));
+        ImGui::TextUnformatted(v.c_str());
+        ImGui::PopStyleColor();
+    };
+    label("Einnahmen pro Minute");
+    row("Steuern Einwohner", b.residential, false);
+    row("Steuern Läden und Büros", b.commercial, false);
+    row("Steuern Industrie", b.industrial, false);
+    ImGui::Spacing();
+    label("Ausgaben pro Minute");
+    row("Öffentliche Gebäude", b.services, true);
+    row("Kraftwerke, Wasser, Müll, Leitungen", b.utilities, true);
+    row("Straßen", b.roads, true);
+    row("Kreditraten", b.loans, true);
+    ImGui::Separator();
+    {
+        const double net = b.income() - b.expenses();
+        ImGui::TextUnformatted("Bilanz pro Minute");
+        const std::string v = (net >= 0.0 ? "+" : "") + euro(net);
+        ImGui::SameLine(right - ImGui::CalcTextSize(v.c_str()).x);
+        ImGui::PushStyleColor(ImGuiCol_Text, net >= 0.0 ? rgb(0.18f, 0.55f, 0.28f) : rgb(0.78f, 0.25f, 0.18f));
+        ImGui::TextUnformatted(v.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::Spacing();
+    label("Steuersätze");
+    const char* names[] = {"Wohnen", "Gewerbe", "Industrie"};
+    for (int i = 0; i < 3; ++i) {
+        const auto t = static_cast<CityStats::Tax>(i);
+        float v = s.taxRate(t);
+        ImGui::PushID(i);
+        ImGui::SetNextItemWidth(right - 90.0f);
+        if (ImGui::SliderFloat("##tax", &v, 0.0f, 20.0f, "%.0f %%")) {
+            s.setTaxRate(t, std::round(v));
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(names[i]);
+        ImGui::PopID();
+    }
+    hint("Über 9 % bringt mehr Geld, macht die Leute aber unzufrieden.");
+    ImGui::Spacing();
+    label("Kredite (10 % Zinsen, Raten über 40 Spielminuten)");
+    const std::vector<CityStats::Loan>& loans = s.loans();
+    for (size_t i = 0; i < loans.size(); ++i) {
+        ImGui::PushID(static_cast<int>(i));
+        const std::string txt = euro(loans[i].amount) + ": noch " + euro(loans[i].remaining) + " (" + euro(loans[i].perMinute) + "/min)";
+        ImGui::TextUnformatted(txt.c_str());
+        ImGui::SameLine(right - 110.0f);
+        if (ImGui::SmallButton("Zurückzahlen") && !s.repayLoan(i)) {
+            g_moneyFlash = "Nicht genug Geld zum Zurückzahlen";
+            g_moneyFlashTime = ImGui::GetTime();
+        }
+        ImGui::PopID();
+    }
+    if (!s.sandbox() && static_cast<int>(loans.size()) < CityStats::kMaxLoans) {
+        for (double amount : {10000.0, 25000.0, 50000.0}) {
+            ImGui::PushID(static_cast<int>(amount));
+            const std::string t = euro(amount) + " leihen";
+            if (ImGui::Button(t.c_str())) {
+                s.takeLoan(amount);
+            }
+            ImGui::PopID();
+            ImGui::SameLine();
+        }
+        ImGui::NewLine();
+    }
+    ImGui::End();
+}
+
+// ---------------------------------------------------------------------------
+// Statistik: Verläufe als Liniendiagramme
+// ---------------------------------------------------------------------------
+void Ui::drawHistoryWindow() {
+    if (!m_historyOpen || !m_stats) {
+        return;
+    }
+    const std::vector<CityStats::HistoryPoint>& h = m_stats->history();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f + 230.0f, vp->WorkPos.y + 70.0f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_Always);
+    ImGui::Begin("Statistik", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        softShadow(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), ImGui::GetStyle().WindowRounding);
+    }
+    const float right = ImGui::GetWindowContentRegionMax().x;
+    {
+        const float y = ImGui::GetCursorPosY();
+        ImGui::SetCursorPosY(y + 3.0f);
+        title("Statistik");
+        ImGui::SetCursorPos(ImVec2(right - 30.0f, y));
+        if (iconButton("##histclose", Icon::Close, false, 30.0f, "Schließen")) {
+            m_historyOpen = false;
+        }
+    }
+    if (h.size() < 2) {
+        hint("Noch zu wenig Daten: alle paar Sekunden kommt ein Punkt dazu.");
+        ImGui::End();
+        return;
+    }
+    {
+        const float span = h.back().time - h.front().time;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Letzte %.0f Spielminuten", std::max(1.0f, span / 60.0f));
+        hint(buf);
+    }
+    struct Series {
+        float (*get)(const CityStats::HistoryPoint&);
+        ImVec4 color;
+    };
+    const auto chart = [&](const char* name, std::initializer_list<Series> series, const char* fmt, float scale) {
+        label(name);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = right - ImGui::GetCursorPosX();
+        const float ht = 70.0f;
+        ImGui::Dummy(ImVec2(w, ht));
+        ImDrawList* d = ImGui::GetWindowDrawList();
+        d->AddRectFilled(p, ImVec2(p.x + w, p.y + ht), ImGui::GetColorU32(rgb(0.95f, 0.94f, 0.92f)), 8.0f);
+        float lo = 1e30f, hi = -1e30f;
+        for (const Series& s : series) {
+            for (const auto& pt : h) {
+                lo = std::min(lo, s.get(pt));
+                hi = std::max(hi, s.get(pt));
+            }
+        }
+        if (hi - lo < 1e-3f) {
+            hi = lo + 1.0f;
+        }
+        const float t0 = h.front().time, t1 = std::max(h.back().time, t0 + 1.0f);
+        for (const Series& s : series) {
+            std::vector<ImVec2> pts;
+            for (const auto& pt : h) {
+                pts.emplace_back(p.x + 6.0f + (pt.time - t0) / (t1 - t0) * (w - 12.0f),
+                                 p.y + ht - 6.0f - (s.get(pt) - lo) / (hi - lo) * (ht - 12.0f));
+            }
+            d->AddPolyline(pts.data(), static_cast<int>(pts.size()), ImGui::GetColorU32(s.color), 0, 2.0f);
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), fmt, hi * scale);
+        d->AddText(ImVec2(p.x + 8.0f, p.y + 3.0f), ImGui::GetColorU32(kMuted), buf);
+        std::snprintf(buf, sizeof(buf), fmt, lo * scale);
+        d->AddText(ImVec2(p.x + 8.0f, p.y + ht - ImGui::GetTextLineHeight() - 3.0f), ImGui::GetColorU32(kMuted), buf);
+        ImGui::Spacing();
+    };
+    const ImVec4 blue = rgb(0.25f, 0.45f, 0.80f), green = rgb(0.20f, 0.62f, 0.32f), red = rgb(0.82f, 0.28f, 0.20f),
+                 gold = rgb(0.80f, 0.60f, 0.12f);
+    chart("Einwohner", {{[](const CityStats::HistoryPoint& p) { return p.population; }, blue}}, "%.0f", 1.0f);
+    chart("Stadtkasse (€)", {{[](const CityStats::HistoryPoint& p) { return p.money; }, gold}}, "%.0f", 1.0f);
+    chart("Zufriedenheit (%)", {{[](const CityStats::HistoryPoint& p) { return p.happiness; }, green}}, "%.0f", 100.0f);
+    chart("Arbeitsplätze (grün) / Arbeitende (blau)",
+          {{[](const CityStats::HistoryPoint& p) { return p.jobs; }, green},
+           {[](const CityStats::HistoryPoint& p) { return p.workers; }, blue}},
+          "%.0f", 1.0f);
+    chart("Einnahmen (grün) / Ausgaben (rot) pro Minute",
+          {{[](const CityStats::HistoryPoint& p) { return p.income; }, green},
+           {[](const CityStats::HistoryPoint& p) { return p.expenses; }, red}},
+          "%.0f", 1.0f);
+    ImGui::End();
+}
+
+
+// ---------------------------------------------------------------------------
+// Stadtteile: Rand und Name auf der Karte, Fenster des ausgewählten Stadtteils
+// ---------------------------------------------------------------------------
+void Ui::drawDistricts(BuildTools& tools, Districts& districts, const Camera& camera, float windowW, float windowH,
+                       float viewDistance, const std::function<float(glm::vec2)>& ground) {
+    const uint32_t sel = districts.get(tools.selectedDistrict()) ? tools.selectedDistrict() : 0;
+    if (sel == 0 && tools.selectedDistrict() != 0) {
+        tools.selectDistrict(0);
+    }
+    const bool toolOn = tools.tool() == Tool::District;
+    // Sichtbar beim Rauszoomen (weich eingeblendet), im Stadtteil-Werkzeug und für den ausgewählten immer
+    const float fade = std::clamp((viewDistance - 140.0f) / 80.0f, 0.0f, 1.0f);
+    const glm::mat4 viewProj = cameraProjection(camera, windowW / windowH) * cameraView(camera);
+    const auto project = [&](glm::vec3 p, ImVec2& out) {
+        const glm::vec4 clip = viewProj * glm::vec4(p, 1.0f);
+        if (clip.w <= 0.1f) {
+            return false;
+        }
+        const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+        out = ImVec2((ndc.x * 0.5f + 0.5f) * windowW, (ndc.y * 0.5f + 0.5f) * windowH);
+        return std::abs(ndc.x) < 1.6f && std::abs(ndc.y) < 1.6f;
+    };
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    ImFont* bold = g_fontBold ? g_fontBold : ImGui::GetFont();
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    for (const auto& [id, d] : districts.all()) {
+        const float alpha = (toolOn || id == sel) ? 1.0f : fade;
+        if (alpha <= 0.01f) {
+            continue;
+        }
+        const ImVec4 c = rgb(d.color.r, d.color.g, d.color.b, alpha);
+        const ImU32 col = ImGui::GetColorU32(c);
+        const ImU32 shade = IM_COL32(255, 255, 255, static_cast<int>(150 * alpha));
+        const float width = id == sel ? 4.0f : 2.6f;
+        // Rand: gestrichelt über dem Boden (alle ~3 m ein Punkt, jeder zweite Abschnitt gezeichnet)
+        const auto ring = [&](const Polyline& poly, bool hole) {
+            int k = 0;
+            for (size_t i = 0; i < poly.size(); ++i) {
+                const glm::vec2 a = poly[i];
+                const glm::vec2 b = poly[(i + 1) % poly.size()];
+                const float len = glm::distance(a, b);
+                const float step = std::max(2.0f, viewDistance * 0.012f);
+                const int n = std::max(1, static_cast<int>(len / step));
+                for (int s = 0; s < n; ++s, ++k) {
+                    if (k % 2 == 1) {
+                        continue;
+                    }
+                    const glm::vec2 p0 = a + (b - a) * (static_cast<float>(s) / static_cast<float>(n));
+                    const glm::vec2 p1 = a + (b - a) * (static_cast<float>(s + 1) / static_cast<float>(n));
+                    ImVec2 s0, s1;
+                    if (project(glm::vec3(p0.x, ground(p0) + 0.6f, p0.y), s0) &&
+                        project(glm::vec3(p1.x, ground(p1) + 0.6f, p1.y), s1)) {
+                        draw->AddLine(s0, s1, shade, width + 2.5f);
+                        draw->AddLine(s0, s1, col, hole ? width * 0.7f : width);
+                    }
+                }
+            }
+        };
+        for (const Polyline& part : d.parts) {
+            ring(part, false);
+        }
+        for (const Polyline& h : d.holes) {
+            ring(h, true);
+        }
+        // Name groß in der Mitte, darunter die Regeln als kleine Symbole
+        const glm::vec2 lp = districts.labelPos(id);
+        ImVec2 at;
+        if (!project(glm::vec3(lp.x, ground(lp) + 2.0f, lp.y), at)) {
+            continue;
+        }
+        const float size = std::clamp(30.0f * std::sqrt(std::max(districts.area(id), 1.0f)) / std::max(viewDistance, 40.0f), 26.0f, 56.0f);
+        const ImVec2 ts = bold->CalcTextSizeA(size, FLT_MAX, 0.0f, d.name.c_str());
+        const ImVec2 tp(at.x - ts.x * 0.5f, at.y - ts.y * 0.5f);
+        int ruleCount = 0;
+        for (int b = 0; b < kDistrictRules; ++b) {
+            ruleCount += (d.rules >> b) & 1;
+        }
+        const float iconS = size * 0.8f;
+        const float boxW = std::max(ts.x, static_cast<float>(ruleCount) * (iconS + 4.0f)) + 20.0f;
+        const float boxH = ts.y + (ruleCount > 0 ? iconS + 6.0f : 0.0f) + 8.0f;
+        const ImVec2 b0(at.x - boxW * 0.5f, tp.y - 4.0f);
+        const ImVec2 b1(at.x + boxW * 0.5f, b0.y + boxH);
+        draw->AddRectFilled(b0, b1, ImGui::GetColorU32(rgb(0.985f, 0.98f, 0.975f, 0.80f * alpha)), 8.0f);
+        draw->AddRect(b0, b1, col, 8.0f, 0, id == sel ? 3.0f : 1.5f);
+        draw->AddText(bold, size, tp, ImGui::GetColorU32(rgb(0.20f, 0.21f, 0.25f, alpha)), d.name.c_str());
+        float ix = at.x - static_cast<float>(ruleCount) * (iconS + 4.0f) * 0.5f + iconS * 0.5f;
+        const Icon ruleIcons[kDistrictRules] = {Icon::Speed30, Icon::NoThrough, Icon::NoSmoking, Icon::NightQuiet};
+        for (int b = 0; b < kDistrictRules; ++b) {
+            if ((d.rules >> b) & 1) {
+                drawIcon(draw, ruleIcons[b], ImVec2(ix, tp.y + ts.y + 3.0f + iconS * 0.5f), iconS, col);
+                ix += iconS + 4.0f;
+            }
+        }
+        // Name anklicken = auswählen (unsichtbares Fenster fängt den Klick, damit das Werkzeug ihn nicht bekommt)
+        const bool hover = mouse.x >= b0.x && mouse.x <= b1.x && mouse.y >= b0.y && mouse.y <= b1.y;
+        if (hover && alpha > 0.5f && !tools.drawingNow()) {
+            char wid[32];
+            std::snprintf(wid, sizeof(wid), "##districtlabel%u", id);
+            ImGui::SetNextWindowPos(b0);
+            ImGui::SetNextWindowSize(ImVec2(b1.x - b0.x, b1.y - b0.y));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+            ImGui::Begin(wid, nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+            if (ImGui::InvisibleButton("##pick", ImVec2(b1.x - b0.x, b1.y - b0.y))) {
+                tools.selectDistrict(id);
+            }
+            if (ImGui::IsItemHovered()) {
+                char tip[160];
+                std::snprintf(tip, sizeof(tip), "%.1f ha  ·  anklicken = Name und Regeln", districts.area(id) / 10000.0f);
+                tooltip(d.name.c_str(), tip);
+            }
+            ImGui::End();
+            ImGui::PopStyleVar();
+        }
+    }
+
+    // ---- Fenster des ausgewählten Stadtteils ----
+    const District* d = districts.get(sel);
+    if (d == nullptr) {
+        m_districtNameFor = 0;
+        return;
+    }
+    if (m_districtNameFor != sel) {
+        m_districtNameFor = sel;
+        std::snprintf(m_districtName, sizeof(m_districtName), "%s", d->name.c_str());
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float width = 300.0f;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 16.0f, vp->WorkPos.y + 120.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, vp->WorkSize.y));
+    ImGui::Begin("Stadtteil", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        softShadow(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), ImGui::GetStyle().WindowRounding);
+    }
+    const float right = ImGui::GetWindowContentRegionMax().x;
+    const float y0 = ImGui::GetCursorPosY();
+    drawIcon(ImGui::GetWindowDrawList(), Icon::District,
+             ImVec2(ImGui::GetCursorScreenPos().x + 15.0f, ImGui::GetCursorScreenPos().y + 15.0f), 26.0f,
+             ImGui::GetColorU32(rgb(d->color.r, d->color.g, d->color.b)));
+    ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + 36.0f, y0 + 2.0f));
+    ImGui::SetNextItemWidth(right - 36.0f - 40.0f - ImGui::GetCursorPosX() + 36.0f);
+    if (ImGui::InputText("##districtname", m_districtName, sizeof(m_districtName))) {
+        if (m_districtName[0] != '\0') {
+            districts.rename(sel, m_districtName);
+        }
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+        tooltip("Name", "Anklicken und tippen zum Umbenennen");
+    }
+    ImGui::SetCursorPos(ImVec2(right - 30.0f, y0));
+    if (iconButton("##close", Icon::Close, false, 30.0f, "Schließen", "Esc")) {
+        tools.selectDistrict(0);
+    }
+    ImGui::Spacing();
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "%.1f ha", districts.area(sel) / 10000.0f);
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+    ImGui::TextUnformatted(buf);
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+    // Regeln: Symbol-Knöpfe zum Umschalten
+    const Icon ruleIcons[kDistrictRules] = {Icon::Speed30, Icon::NoThrough, Icon::NoSmoking, Icon::NightQuiet};
+    for (int b = 0; b < kDistrictRules; ++b) {
+        if (b > 0) {
+            ImGui::SameLine(0.0f, 8.0f);
+        }
+        const bool on = (d->rules >> b) & 1;
+        ImGui::PushID(b);
+        const std::string tipTitle = std::string(districtRuleName(b)) + (on ? ": an" : ": aus");
+        if (iconButton("##rule", ruleIcons[b], on, 48.0f, tipTitle.c_str(), districtRuleDetail(b), false, true, true)) {
+            districts.setRules(sel, static_cast<uint8_t>(d->rules ^ (1u << b)));
+        }
+        ImGui::PopID();
+    }
+    ImGui::Spacing();
+    ImGui::Spacing();
+    // Überlappungen: einem zuordnen; Löschen
+    const std::vector<uint32_t> over = districts.overlaps(sel);
+    std::string overTip = "Überschneidet sich mit: ";
+    for (size_t i = 0; i < over.size(); ++i) {
+        const District* o = districts.get(over[i]);
+        overTip += (i > 0 ? ", " : "") + (o ? o->name : std::string("?"));
+    }
+    overTip += "\nDort gelten bisher die Regeln beider. Anklicken: die Überschneidung gehört nur noch zu diesem Stadtteil";
+    if (iconButton("##claim", Icon::Claim, false, 40.0f, "Überschneidung diesem Stadtteil zuordnen",
+                   over.empty() ? "Keine Überschneidung mit anderen Stadtteilen" : overTip.c_str(), false, !over.empty(), true)) {
+        districts.claimOverlaps(sel);
+    }
+    ImGui::SameLine(0.0f, 8.0f);
+    if (iconButton("##deldistrict", Icon::Trash, false, 40.0f, "Stadtteil auflösen", "Grenze, Name und Regeln entfernen (kostenlos)",
+                   false, true, true)) {
+        districts.remove(sel);
+        tools.selectDistrict(0);
+    }
+    ImGui::End();
+}
+
+
+// Werkzeugreihe "Nahverkehr": Busbahnhof (Fläche), Haltestelle, Linie, Entfernen; darüber die Linienliste
+void Ui::transitTray(BuildTools& tools, bool& firstTool) {
+    const auto tool = [&](const char* id, Icon icon, bool on, const char* name, const char* detail) {
+        if (!firstTool) {
+            ImGui::SameLine();
+        }
+        firstTool = false;
+        return iconButton(id, icon, on, kToolSize, name, detail);
+    };
+    const bool transitTool = tools.tool() == Tool::Transit;
+    if (tool("##busdepot", Icon::BusDepot, tools.civic() == CivicType::BusDepot, civicInfo(CivicType::BusDepot).name,
+             "Fläche markieren wie ein Grundstück\nGrößere Fläche = mehr Busse  ·  Ausbaustufe = bessere Busse, mehr Fahrgeld")) {
+        tools.setCivic(CivicType::BusDepot);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    if (tool("##busstop", Icon::BusStop, transitTool && tools.transitMode() == BuildTools::TransitMode::Stop,
+             "Bushaltestelle", "An den Straßenrand klicken\nDie Straßenseite bestimmt die Fahrtrichtung der Busse")) {
+        tools.setTransitTool(BuildTools::TransitMode::Stop);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    if (tool("##busline", Icon::BusLine, transitTool && tools.transitMode() == BuildTools::TransitMode::Line,
+             "Neue Buslinie", "Busbahnhof anklicken, dann die Haltestellen der Reihe nach\nErste Haltestelle nochmal "
+                              "oder Enter = Ring schließen  ·  Busse fahren im Kreis")) {
+        tools.setTransitTool(BuildTools::TransitMode::Line);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    if (tool("##busstopdel", Icon::Eraser, transitTool && tools.transitMode() == BuildTools::TransitMode::Erase,
+             "Haltestelle entfernen", "Haltestelle anklicken")) {
+        tools.setTransitTool(BuildTools::TransitMode::Erase);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    // Straßenbahn: Betriebshof, Gleise in die Fahrbahn legen / entfernen
+    ImGui::SameLine();
+    vSeparator(kToolSize);
+    if (tool("##tramdepot", Icon::Tram, tools.civic() == CivicType::TramDepot, civicInfo(CivicType::TramDepot).name,
+             "Fläche markieren wie ein Grundstück\nEine Linie ab hier fährt mit Straßenbahnen (nur auf Gleisen)\n"
+             "Größere Fläche = mehr Bahnen  ·  Ausbaustufe = mehr Fahrgeld")) {
+        tools.setCivic(CivicType::TramDepot);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    const bool rails = tools.tool() == Tool::Utility && tools.utilityBit() == RoadNetwork::kUtilityTram;
+    if (tool("##tramrails", Icon::Rails, rails && !tools.utilityErase(), "Straßenbahngleise",
+             "Über Straßen ziehen: Gleise in die Fahrbahn (25 €/m)\nDie Bahn kann nicht wenden: Linie als Ring "
+             "über Kreuzungen planen")) {
+        tools.setUtilityTool(RoadNetwork::kUtilityTram, false);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    if (tool("##tramrailsdel", Icon::Eraser, rails && tools.utilityErase(), "Gleise entfernen", "Über Straßen ziehen")) {
+        tools.setUtilityTool(RoadNetwork::kUtilityTram, true);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    // Eisenbahn: Bahnhof, Gleise, Gleise entfernen
+    ImGui::SameLine();
+    vSeparator(kToolSize);
+    if (tool("##trainstation", Icon::Train, tools.civic() == CivicType::TrainStation, civicInfo(CivicType::TrainStation).name,
+             "Fläche neben ein Bahngleis zeichnen (Straße vorn, Gleis hinten)\nZuglinie: Linien-Werkzeug, Bahnhöfe der Reihe nach "
+             "anklicken  ·  der Zug pendelt\nAusbaustufe = mehr Fahrgeld")) {
+        tools.setCivic(CivicType::TrainStation);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    if (tool("##railtrack", Icon::Rails, transitTool && tools.transitMode() == BuildTools::TransitMode::Rail, "Bahngleis",
+             "Punkte setzen wie bei Straßen, Doppelklick/Enter = bauen (60 €/m)\nQuer über eine Straße = Bahnübergang mit "
+             "Schranke  ·  Gleisenden fangen")) {
+        tools.setTransitTool(BuildTools::TransitMode::Rail);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    if (tool("##railerase", Icon::Eraser, transitTool && tools.transitMode() == BuildTools::TransitMode::RailErase,
+             "Bahngleis entfernen", "Gleis anklicken")) {
+        tools.setTransitTool(BuildTools::TransitMode::RailErase);
+        m_lastTool = static_cast<int>(tools.tool());
+    }
+    if (m_railway) { // Zuglinien
+        uint32_t removeTrain = 0;
+        for (const auto& [id, line] : m_railway->lines()) {
+            ImGui::SameLine();
+            ImGui::PushID(static_cast<int>(id) + 100000);
+            ImGui::BeginGroup();
+            const ImVec2 p0 = ImGui::GetCursorScreenPos();
+            ImGui::GetWindowDrawList()->AddRectFilled(p0, ImVec2(p0.x + 14.0f, p0.y + kToolSize),
+                                                      ImGui::ColorConvertFloat4ToU32(toIm(lineColor(line.color))), 4.0f);
+            ImGui::Dummy(ImVec2(16.0f, kToolSize));
+            ImGui::SameLine(0.0f, 4.0f);
+            ImGui::BeginGroup();
+            ImGui::Text("Zug %u", static_cast<unsigned>(id));
+            ImGui::TextDisabled("%zu Bahnhöfe", line.stations.size());
+            ImGui::EndGroup();
+            ImGui::EndGroup();
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%zu Bahnhöfe, %d Zug\n%.0f Fahrgäste bisher\nRechtsklick = Linie löschen", line.stations.size(),
+                                  m_railway->trainsOn(id), line.riders);
+            }
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                removeTrain = id;
+            }
+            ImGui::PopID();
+        }
+        if (removeTrain != 0) {
+            m_railway->removeLine(removeTrain);
+        }
+    }
+    if (!m_transit || m_transit->lines().empty()) {
+        return;
+    }
+    // Linien: Farbkarte je Linie (Busse, Fahrgäste), Papierkorb löscht
+    ImGui::SameLine();
+    vSeparator(kToolSize);
+    uint32_t remove = 0;
+    for (const auto& [id, line] : m_transit->lines()) {
+        ImGui::SameLine();
+        ImGui::PushID(static_cast<int>(id));
+        ImGui::BeginGroup();
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const glm::vec3 c = lineColor(line.color);
+        dl->AddRectFilled(p0, ImVec2(p0.x + 14.0f, p0.y + kToolSize), ImGui::ColorConvertFloat4ToU32(toIm(c)), 4.0f);
+        ImGui::Dummy(ImVec2(16.0f, kToolSize));
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::BeginGroup();
+        ImGui::Text("Linie %u", static_cast<unsigned>(id));
+        ImGui::TextDisabled("%zu Halte · %zu Busse", line.stops.size(), line.buses.size());
+        ImGui::EndGroup();
+        ImGui::EndGroup();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%zu Haltestellen, %zu Busse unterwegs\n%.0f Fahrgäste bisher\nRechtsklick = Linie löschen",
+                              line.stops.size(), line.buses.size(), line.riders);
+        }
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+            remove = id;
+        }
+        ImGui::PopID();
+    }
+    if (remove != 0) {
+        m_transit->removeLine(remove);
     }
 }
 

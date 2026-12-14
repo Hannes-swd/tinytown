@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <algorithm>
 #include <string>
+#include <functional>
+#include <glm/glm.hpp>
 
 struct SDL_Window;
 union SDL_Event;
@@ -19,6 +21,9 @@ class Emergency;
 class Utilities;
 class RoadNetwork;
 class CityStats;
+class Districts;
+class Transit;
+class Railway;
 enum class StatMap : uint8_t;
 struct TimeOfDay;
 struct Camera;
@@ -63,6 +68,8 @@ public:
     // Versorgung: Symbole über unversorgten Häusern, Versorgungs-Ansicht (Leitungen eingefärbt),
     // Umkreis des ausgewählten Müllhofs
     void setUtilities(const Utilities* utilities) { m_utilities = utilities; }
+    void setTransit(Transit* transit) { m_transit = transit; }
+    void setRailway(Railway* railway) { m_railway = railway; }
     void drawUtilities(const BuildTools& tools, const RoadNetwork& roads, const Camera& camera, float windowW,
                        float windowH);
     bool utilityView() const { return m_utilityView; }
@@ -78,12 +85,18 @@ public:
         }
         m_gameSpeed = std::clamp(s, 0, 3);
     }
+    void openPanels(bool budget, bool history) { m_budgetOpen = budget; m_historyOpen = history; } // Test
     void togglePause() { setGameSpeed(m_gameSpeed == 0 ? m_speedBeforePause : 0); }
     void setPlanCost(double cost, bool tooExpensive) {
         m_planCost = cost;
         m_planTooExpensive = tooExpensive;
     }
     void drawCityStats(const Camera& camera, float windowW, float windowH);
+    // Stadtteile: Rand und großer Name beim Rauszoomen (bzw. im Stadtteil-Werkzeug), Namen anklicken = auswählen;
+    // Fenster des ausgewählten Stadtteils (Name, Regeln, Überlappung zuordnen, löschen).
+    // ground: Bodenhöhe an einer Stelle; viewDistance: Abstand der Kamera
+    void drawDistricts(BuildTools& tools, Districts& districts, const Camera& camera, float windowW, float windowH,
+                       float viewDistance, const std::function<float(glm::vec2)>& ground);
     StatMap statMap() const { return m_statMap; }
     void setStatMap(StatMap m) { m_statMap = m; }
     ImDrawData* endFrame();
@@ -114,7 +127,12 @@ public:
     void drawWalkHud(bool lampOn, bool running, float windowW, float windowH);
 
 private:
-    enum class Tab { Transport, Buildings, Civic, Utility, Nature, Terrain, Water, Demolish, View, Maps };
+    enum class Tab { Transport, Buildings, Civic, Utility, Nature, Terrain, Water, Demolish, View, Maps, Parks, Districts, Transit };
+    Transit* m_transit = nullptr;
+    Railway* m_railway = nullptr;
+    void transitTray(BuildTools& tools, bool& firstTool);
+    uint32_t m_districtNameFor = 0; // Stadtteil, dessen Name gerade im Textfeld steht
+    char m_districtName[64] = {};
 
     void applyStyle();
     void buildSelectionPanel(BuildTools& tools, LotCollection& lots);

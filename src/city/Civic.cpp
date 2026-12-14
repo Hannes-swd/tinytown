@@ -50,6 +50,17 @@ glm::vec2 baseSize(CivicType type, int level) {
         {{30, 24}, {40, 30}, {50, 36}}, // Solarpark
         {{30, 24}, {40, 30}, {50, 36}}, // Wasserwerk
         {{30, 24}, {40, 30}, {50, 36}}, // Müllhof
+        {{20, 16}, {30, 24}, {40, 32}}, // Park (füllt die Fläche)
+        {{16, 12}, {24, 18}, {32, 24}}, // Stadtplatz
+        {{10, 10}, {14, 14}, {18, 18}}, // Brunnen
+        {{10, 10}, {14, 14}, {18, 18}}, // Denkmal
+        {{30, 24}, {40, 30}, {50, 36}}, // Busbahnhof (füllt die Fläche)
+        {{30, 24}, {40, 30}, {50, 36}}, // Fabrik (füllt die Fläche)
+        {{30, 24}, {40, 30}, {50, 36}}, // Lager (füllt die Fläche)
+        {{20, 12}, {28, 14}, {38, 16}}, // Pflegeheim
+        {{24, 20}, {34, 28}, {44, 36}}, // Friedhof (füllt die Fläche)
+        {{30, 24}, {40, 30}, {50, 36}}, // Straßenbahn-Betriebshof (füllt die Fläche)
+        {{40, 16}, {50, 20}, {60, 24}}, // Bahnhof (füllt die Fläche)
     };
     const int t = std::clamp(static_cast<int>(type) - 1, 0, kCivicTypes - 1);
     return kSizes[t][std::clamp(level, 1, kCivicMaxLevel) - 1];
@@ -1096,7 +1107,550 @@ void wasteDepot(Frame& f, int level, int city, uint32_t seed) {
     f.lamp(f.hx - 1.0f, -f.hz + 0.8f);
 }
 
+
+// ===========================================================================
+// Parks und Plätze: füllen die ganze Fläche (Rahmen = größtes Rechteck darin). Kein Gebäude.
+// ===========================================================================
+float rand01(uint32_t seed, uint32_t k) { return static_cast<float>(hashU(seed * 747796405u + k * 2891336453u) % 10000) / 10000.0f; }
+
+// Bänke entlang eines Wegs (zu beiden Seiten)
+void parkBench(Frame& f, float x, float z, float yaw) { f.piece("ga_bench", x, 0.0f, z, yaw, 1.0f, 0); }
+
+const char* kParkTrees[] = {"tree_round", "tree_round_b", "tree_fir", "tree_conifer", "tree_poplar"};
+
+void parkTree(Frame& f, float x, float z, uint32_t seed, uint32_t k, float scale) {
+    const char* name = kParkTrees[hashU(seed + k * 13u) % 5u];
+    f.piece(name, x, 0.0f, z, rand01(seed, k) * 6.28f, scale * (0.8f + 0.4f * rand01(seed, k + 99u)),
+            pickNaturePalette(seed + k));
+}
+
+// --- Park ---------------------------------------------------------------------
+void park(Frame& f, int level, uint32_t seed) {
+    const glm::vec3 path = hex("#b9b2a6");
+    const float w = 1.2f + 0.3f * static_cast<float>(level); // halbe Wegbreite... (ganze Breite)
+    // Wegkreuz durch den Park und Rundweg
+    f.box(0.0f, 0.0f, w * 0.5f, f.hz - 0.4f, -0.04f, 0.05f, path, Material::Gravel);
+    f.box(0.0f, 0.0f, f.hx - 0.4f, w * 0.5f, -0.04f, 0.05f, path, Material::Gravel);
+    if (level >= 2 && f.hx > 8.0f && f.hz > 8.0f) {
+        const float rx = f.hx - 2.2f, rz = f.hz - 2.2f;
+        f.box(0.0f, -rz, rx, w * 0.4f, -0.04f, 0.05f, path, Material::Gravel);
+        f.box(0.0f, rz, rx, w * 0.4f, -0.04f, 0.05f, path, Material::Gravel);
+        f.box(-rx, 0.0f, w * 0.4f, rz, -0.04f, 0.05f, path, Material::Gravel);
+        f.box(rx, 0.0f, w * 0.4f, rz, -0.04f, 0.05f, path, Material::Gravel);
+    }
+    // Teich (zugefroren) in einem Viertel, ab Stufe 2 größer
+    const float qx = f.hx * 0.5f, qz = f.hz * 0.5f;
+    const float pondR = std::min(qx, qz) * (level >= 2 ? 0.62f : 0.45f);
+    const bool pond = pondR > 1.6f;
+    if (pond) {
+        f.cylinder(qx, -0.03f, qz, pondR + 0.35f, 0.12f, hex("#8c8a84"), Material::Stone, 24);
+        f.cylinder(qx, -0.02f, qz, pondR, 0.15f, hex("#bcd6e4"), Material::Ice, 24);
+        if (level >= 3) { // Steg und Schlittschuhläufer-Schneemann
+            f.box(qx - pondR * 0.6f, qz, pondR * 0.45f, 0.5f, 0.12f, 0.22f, hex("#7a5a3c"), Material::Wood);
+            f.piece("ga_snowman", qx + pondR + 1.0f, 0.0f, qz - 1.0f, 0.4f, 0.8f, 0);
+        }
+    }
+    // Bäume im Raster der übrigen Viertel (nicht auf Wegen / Teich)
+    const float step = 5.5f - 0.7f * static_cast<float>(level);
+    uint32_t k = 0;
+    for (float x = -f.hx + 1.8f; x <= f.hx - 1.8f; x += step) {
+        for (float z = -f.hz + 1.8f; z <= f.hz - 1.8f; z += step) {
+            ++k;
+            const float jx = x + (rand01(seed, k) - 0.5f) * step * 0.5f;
+            const float jz = z + (rand01(seed, k + 500u) - 0.5f) * step * 0.5f;
+            if (std::abs(jx) < w + 1.0f || std::abs(jz) < w + 1.0f) {
+                continue; // Wegkreuz
+            }
+            if (level >= 2 && (std::abs(std::abs(jx) - (f.hx - 2.2f)) < 1.3f || std::abs(std::abs(jz) - (f.hz - 2.2f)) < 1.3f)) {
+                continue; // Rundweg
+            }
+            if (pond && glm::distance(glm::vec2(jx, jz), glm::vec2(qx, qz)) < pondR + 1.6f) {
+                continue;
+            }
+            if (rand01(seed, k + 77u) < 0.25f) {
+                f.piece(rand01(seed, k + 3u) < 0.5f ? "bush" : "bush_berry", jx, 0.0f, jz, rand01(seed, k) * 6.0f, 0.9f,
+                        pickNaturePalette(seed + k));
+            } else {
+                parkTree(f, jx, jz, seed, k, 0.9f + 0.15f * static_cast<float>(level));
+            }
+        }
+    }
+    // Bänke und Laternen am Wegkreuz
+    const float along = std::min(f.hz - 2.0f, 4.0f);
+    parkBench(f, w + 0.6f, -along, -kPi * 0.5f);
+    parkBench(f, -w - 0.6f, along, kPi * 0.5f);
+    if (level >= 2) {
+        parkBench(f, std::min(f.hx - 2.0f, 4.0f), -w - 0.6f, 0.0f);
+        parkBench(f, -std::min(f.hx - 2.0f, 4.0f), w + 0.6f, kPi);
+    }
+    f.lamp(w + 0.5f, w + 0.5f);
+    f.lamp(-w - 0.5f, -w - 0.5f);
+    if (level >= 3) {
+        f.lamp(w + 0.5f, -f.hz + 2.5f);
+        f.lamp(-w - 0.5f, f.hz - 2.5f);
+        // Pavillon in der Mitte
+        f.piece("ga_gazebo", 0.0f, 0.0f, 0.0f, kPi, std::min(1.0f, w * 1.2f), gardenPalette(4));
+    } else if (level >= 2) {
+        f.piece("ga_sled", w + 1.2f, 0.0f, w + 2.0f, 0.6f, 1.0f, 0);
+    }
+}
+
+// --- Stadtplatz ---------------------------------------------------------------
+void square(Frame& f, int level, uint32_t seed) {
+    // Plattenband als Rahmen, Laternen im Raster am Rand
+    const glm::vec3 border = hex("#c9c3b8");
+    f.box(0.0f, -f.hz + 0.6f, f.hx - 0.3f, 0.35f, -0.03f, 0.05f, border, Material::Slabs);
+    f.box(0.0f, f.hz - 0.6f, f.hx - 0.3f, 0.35f, -0.03f, 0.05f, border, Material::Slabs);
+    f.box(-f.hx + 0.6f, 0.0f, 0.35f, f.hz - 0.3f, -0.03f, 0.05f, border, Material::Slabs);
+    f.box(f.hx - 0.6f, 0.0f, 0.35f, f.hz - 0.3f, -0.03f, 0.05f, border, Material::Slabs);
+    const int nx = std::max(1, static_cast<int>(f.hx * 2.0f / 9.0f));
+    const int nz = std::max(1, static_cast<int>(f.hz * 2.0f / 9.0f));
+    for (int i = 0; i <= nx; ++i) {
+        const float x = -f.hx + 1.2f + (f.hx * 2.0f - 2.4f) * static_cast<float>(i) / static_cast<float>(nx);
+        f.lamp(x, -f.hz + 1.2f);
+        f.lamp(x, f.hz - 1.2f);
+    }
+    for (int j = 1; j < nz; ++j) {
+        const float z = -f.hz + 1.2f + (f.hz * 2.0f - 2.4f) * static_cast<float>(j) / static_cast<float>(nz);
+        f.lamp(-f.hx + 1.2f, z);
+        f.lamp(f.hx - 1.2f, z);
+    }
+    // Bäume in Kübeln/Scheiben an den Ecken
+    uint32_t k = 0;
+    for (float sx : {-1.0f, 1.0f}) {
+        for (float sz : {-1.0f, 1.0f}) {
+            const float x = sx * (f.hx - 3.0f), z = sz * (f.hz - 3.0f);
+            if (f.hx > 5.0f && f.hz > 5.0f) {
+                f.cylinder(x, 0.0f, z, 1.0f, 0.35f, hex("#8c877e"), Material::Stone, 16);
+                parkTree(f, x, z, seed, ++k, 0.75f);
+            }
+        }
+    }
+    // Marktstände (Stufe 2+), Mitte: Brunnen (Stufe 3) oder Litfaßsäule
+    if (level >= 2) {
+        const int stalls = std::clamp(static_cast<int>(f.hx * 2.0f / 5.0f) - 1, 1, 2 + 2 * level);
+        const float span = f.hx * 2.0f - 8.0f;
+        for (int i = 0; i < stalls; ++i) {
+            const float x = stalls == 1 ? 0.0f : -span * 0.5f + span * static_cast<float>(i) / static_cast<float>(stalls - 1);
+            const float z = -std::min(f.hz - 4.5f, 5.0f);
+            f.piece("ga_stall", x, 0.0f, z, kPi, 1.0f, gardenPalette(static_cast<int>(i % 4)));
+            if (level >= 3 && f.hz > 9.0f) {
+                f.piece("ga_stall", x, 0.0f, -z, 0.0f, 1.0f, gardenPalette(static_cast<int>((i + 2) % 4)));
+            }
+        }
+    }
+    if (level >= 3 && f.hx > 4.0f && f.hz > 4.0f) {
+        f.piece("ga_fountain", 0.0f, 0.0f, 0.0f, 0.0f, std::min(1.4f, std::min(f.hx, f.hz) * 0.3f), 0);
+    } else {
+        f.cylinder(0.0f, 0.0f, 0.0f, 0.45f, 2.6f, hex("#3d5a45"), Material::Paint, 16); // Litfaßsäule
+        f.cylinder(0.0f, 2.6f, 0.0f, 0.55f, 0.25f, hex("#2e4434"), Material::Metal, 16);
+    }
+    // Bänke um die Mitte
+    for (int i = 0; i < 2 + level; ++i) {
+        const float a = kPi * 2.0f * static_cast<float>(i) / static_cast<float>(2 + level);
+        const float r = std::min(std::min(f.hx, f.hz) - 1.5f, 3.5f);
+        parkBench(f, std::sin(a) * r, std::cos(a) * r, a + kPi);
+    }
+}
+
+// --- Brunnenplatz ---------------------------------------------------------------
+void fountainSquare(Frame& f, int level, uint32_t seed) {
+    const float room = std::min(f.hx, f.hz);
+    const float r = std::clamp(room * 0.45f, 1.5f, 1.8f + 1.2f * static_cast<float>(level));
+    const glm::vec3 stone = hex("#d9d2c4");
+    // Becken: Rand, gefrorenes Wasser, Mittelsäule mit Schalen (Stufe 2/3 mehr Schalen)
+    f.lathe(0.0f, 0.0f, 0.0f, {{r, 0.0f}, {r, 0.7f}, {r - 0.35f, 0.7f}, {r - 0.35f, 0.5f}}, stone, Material::Stone, 32);
+    f.cylinder(0.0f, 0.0f, 0.0f, r - 0.3f, 0.5f, hex("#c4dceb"), Material::Ice, 32);
+    float y = 0.5f;
+    float bowl = r * 0.55f;
+    for (int i = 0; i < level; ++i) {
+        f.cylinder(0.0f, y, 0.0f, 0.22f - 0.03f * static_cast<float>(i), 1.1f, stone, Material::Stone, 12);
+        y += 1.1f;
+        f.lathe(0.0f, y, 0.0f, {{0.2f, 0.0f}, {bowl, 0.25f}, {bowl, 0.38f}, {bowl - 0.15f, 0.38f}}, stone, Material::Stone, 24);
+        f.cylinder(0.0f, y + 0.12f, 0.0f, bowl - 0.15f, 0.24f, hex("#d4e7f2"), Material::Ice, 24);
+        y += 0.38f;
+        bowl *= 0.62f;
+    }
+    // Eiszapfen-Krone obenauf
+    f.spire(0.0f, y, 0.0f, 0.15f, 0.8f, hex("#e2f0f8"), Material::Ice, 8);
+    // Bänke und Laternen im Kreis, Bäume außen
+    const int n = 4 + 2 * level;
+    for (int i = 0; i < n; ++i) {
+        const float a = kPi * 2.0f * (static_cast<float>(i) + 0.5f) / static_cast<float>(n);
+        const float br = r + 1.8f;
+        if (br + 0.8f < room) {
+            if (i % 2 == 0) {
+                parkBench(f, std::sin(a) * br, std::cos(a) * br, a + kPi);
+            } else {
+                f.lamp(std::sin(a) * br, std::cos(a) * br);
+            }
+        }
+        const float tr = r + 4.5f;
+        if (level >= 2 && tr + 1.0f < room) {
+            parkTree(f, std::sin(a) * tr, std::cos(a) * tr, seed, static_cast<uint32_t>(i), 0.7f);
+        }
+    }
+}
+
+// --- Denkmal ---------------------------------------------------------------------
+// Busbahnhof: Wagenhalle hinten, davor Bussteige (Stufe 2+: mit Dach, Stufe 3: Glasdach + Anzeigetafeln),
+// Linienbusse auf dem Hof. Mehr Fläche = mehr Stellplätze.
+void busDepot(Frame& f, int level, int city, uint32_t seed) {
+    Look hall = lookOf(BuildingType::Commercial, city, seed, {RoofKind::Flat}, 6.0f);
+    hall.style.plinthHeight = 0.3f;
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, kYardGrey, Material::Asphalt);
+    const int busPal = std::max(0, vehiclePaletteIndex("Bus gelb"));
+    // Wagenhalle hinten über die ganze Breite
+    const float hd = std::clamp(f.hz * 0.7f, 7.0f, 16.0f);
+    const float hzp = f.hz - hd * 0.5f - 0.5f;
+    const float hw = f.hx - 0.5f;
+    f.house(hall.style, hall.palette, 0.0f, hzp, hw, hd * 0.5f, 1, seed, false);
+    const int doors = std::max(1, static_cast<int>(hw * 2.0f / 4.6f));
+    for (int i = 0; i < doors; ++i) {
+        const float x = -hw + hw * 2.0f * (static_cast<float>(i) + 0.5f) / static_cast<float>(doors);
+        f.box(x, hzp - hd * 0.5f - 0.04f, 1.75f, 0.06f, 0.05f, 4.6f, kWhiteStone, Material::Stone);
+        f.box(x, hzp - hd * 0.5f - 0.08f, 1.6f, 0.06f, 0.1f, 4.45f, hex("#d9a514"), Material::Paint);
+        f.wallLight(x, 5.0f, hzp - hd * 0.5f - 0.12f, glm::vec3(1.0f, 0.86f, 0.6f), 5.0f);
+    }
+    // Bussteige quer zur Straße: Inseln mit Bordstein, Bus daneben
+    const float yardZ0 = -f.hz + 1.0f;
+    const float yardZ1 = hzp - hd * 0.5f - 2.0f;
+    const float yardD = yardZ1 - yardZ0;
+    if (yardD > 6.0f) {
+        const float busLen = std::min(10.0f, yardD - 1.0f);
+        const float zc = 0.5f * (yardZ0 + yardZ1);
+        const int bays = std::max(1, static_cast<int>(f.hx * 2.0f / 7.0f));
+        for (int i = 0; i < bays; ++i) {
+            const float x = -f.hx + f.hx * 2.0f * (static_cast<float>(i) + 0.5f) / static_cast<float>(bays);
+            // Insel (Bussteig)
+            f.box(x - 2.4f, zc, 0.8f, busLen * 0.5f, 0.0f, 0.16f, kWhiteStone, Material::Stone);
+            if (level >= 2) {
+                // Dach auf zwei Stützen, Stufe 3 aus Glas
+                f.box(x - 2.4f, zc - busLen * 0.35f, 0.07f, 0.07f, 0.16f, 3.2f, kSteelGrey, Material::Metal);
+                f.box(x - 2.4f, zc + busLen * 0.35f, 0.07f, 0.07f, 0.16f, 3.2f, kSteelGrey, Material::Metal);
+                f.box(x - 2.4f, zc, 1.3f, busLen * 0.5f, 3.2f, 3.3f, level >= 3 ? hex("#bfe0ea") : kSteelGrey,
+                      level >= 3 ? Material::ClearGlass : Material::Metal);
+                f.piece("ga_bench", x - 2.4f, 0.16f, zc, kPi * 0.5f, 1.0f, 0);
+            }
+            if (level >= 3) { // Anzeigetafel
+                f.box(x - 2.4f, zc - busLen * 0.5f + 0.4f, 0.05f, 0.5f, 2.2f, 2.8f, hex("#20262c"), Material::Metal);
+                f.box(x - 2.36f, zc - busLen * 0.5f + 0.4f, 0.02f, 0.42f, 2.3f, 2.7f, hex("#f5b52a"), Material::Emissive);
+            }
+            // abgestellter Linienbus (jeder zweite Platz)
+            if ((hashU(seed + static_cast<uint32_t>(i) * 31u) & 1u) == 0u && busLen >= 9.0f) {
+                f.piece("bus_city", x, 0.03f, zc + busLen * 0.5f - 0.5f, kPi, 1.0f, busPal);
+            }
+        }
+    }
+    f.lamp(-f.hx + 1.0f, -f.hz + 0.8f);
+    f.lamp(f.hx - 1.0f, -f.hz + 0.8f);
+}
+
+// Straßenbahn-Betriebshof: lange Wagenhalle hinten, davor Gleise auf Schotter mit abgestellten Bahnen
+// Bahnhof: Empfangsgebäude zur Straße, dahinter Bahnsteig an der hinteren Kante (dort liegt das Gleis)
+void trainStation(Frame& f, int level, int city, uint32_t seed) {
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.05f, kYardGrey, Material::Asphalt);
+    // Bahnsteig: erhöhte Kante hinten, weiße Sicherheitslinie
+    const float pw = std::clamp(f.hz * 0.35f, 2.5f, 4.5f);
+    const float pz = f.hz - pw * 0.5f;
+    f.box(0.0f, pz, f.hx, pw * 0.5f, 0.0f, 0.55f, hex("#b8b2a6"), Material::Stone);
+    f.box(0.0f, f.hz - 0.45f, f.hx, 0.08f, 0.55f, 0.57f, hex("#f2f0e8"), Material::Paint);
+    if (level >= 2) { // Bahnsteigdach auf Stützen
+        const float roofHx = f.hx * (level >= 3 ? 0.95f : 0.7f);
+        for (float x = -roofHx + 1.0f; x <= roofHx - 0.9f; x += 6.0f) {
+            f.box(x, pz - pw * 0.15f, 0.1f, 0.1f, 0.55f, 3.6f, kSteelGrey, Material::Metal);
+        }
+        f.box(0.0f, pz, roofHx, pw * 0.5f + 0.3f, 3.6f, 3.75f, level >= 3 ? hex("#9fb8c4") : hex("#5a4b42"),
+              level >= 3 ? Material::ClearGlass : Material::Paint);
+    } else { // Wartehaus
+        f.box(0.0f, pz - pw * 0.2f, 2.0f, 0.7f, 0.55f, 2.8f, hex("#5a4b42"), Material::Wood);
+    }
+    // Empfangsgebäude
+    const float bd = std::max(4.0f, f.hz * 2.0f - pw - 2.0f);
+    const float bz = -f.hz + bd * 0.5f + 0.5f;
+    Look hall = lookOf(BuildingType::Villa, city, seed, {RoofKind::Hip}, level >= 2 ? 7.0f : 4.5f);
+    f.house(hall.style, hall.palette, 0.0f, bz, std::min(f.hx - 1.0f, 4.0f + 3.0f * static_cast<float>(level)),
+            bd * 0.5f - 0.3f, level >= 2 ? 2 : 1, seed, false);
+    if (level >= 3) { // Uhrturm
+        const float tx = std::min(f.hx - 1.5f, 4.0f + 3.0f * static_cast<float>(level)) + 1.2f;
+        f.box(tx, bz, 1.2f, 1.2f, 0.0f, 13.0f, hex("#8a5a44"), Material::Brick);
+        f.box(tx, bz - 1.22f, 0.7f, 0.02f, 10.3f, 11.7f, hex("#f4f0e4"), Material::Paint);
+    }
+    f.lamp(-f.hx + 1.0f, -f.hz + 0.8f);
+    f.lamp(f.hx - 1.0f, -f.hz + 0.8f);
+    for (float x = -f.hx + 4.0f; x < f.hx - 3.0f; x += 12.0f) {
+        f.lamp(x, pz);
+    }
+}
+
+void tramDepot(Frame& f, int level, int city, uint32_t seed) {
+    Look hall = lookOf(BuildingType::Commercial, city, seed, {RoofKind::Flat}, 7.0f);
+    hall.style.plinthHeight = 0.3f;
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.05f, kYardGrey, Material::Asphalt);
+    const int tramPal = std::max(0, vehiclePaletteIndex("Bus rot"));
+    const float hd = std::clamp(f.hz * 0.8f, 8.0f, 18.0f);
+    const float hzp = f.hz - hd * 0.5f - 0.5f;
+    f.house(hall.style, hall.palette, 0.0f, hzp, f.hx - 0.5f, hd * 0.5f, 1, seed, false);
+    // Gleise quer zur Straße, je 4,2 m
+    const int tracks = std::clamp(static_cast<int>(f.hx * 2.0f / 4.2f), 1, 4 + 2 * level);
+    const float z0 = -f.hz + 1.0f;
+    const float z1 = hzp + hd * 0.5f;
+    for (int i = 0; i < tracks; ++i) {
+        const float x = -f.hx + f.hx * 2.0f * (static_cast<float>(i) + 0.5f) / static_cast<float>(tracks);
+        f.box(x, 0.5f * (z0 + z1), 1.4f, 0.5f * (z1 - z0), 0.0f, 0.08f, hex("#7d766c"), Material::Gravel);
+        for (float side : {-0.72f, 0.72f}) {
+            f.box(x + side, 0.5f * (z0 + z1), 0.04f, 0.5f * (z1 - z0), 0.08f, 0.2f, kSteelGrey, Material::Metal);
+        }
+        // Tor in der Halle
+        f.box(x, hzp - hd * 0.5f - 0.06f, 1.7f, 0.06f, 0.1f, 5.0f, hex("#7a1f18"), Material::Paint);
+        if ((hashU(seed + static_cast<uint32_t>(i) * 17u) % 3u) != 0u && hzp - hd * 0.5f - z0 > 12.0f) {
+            f.piece("tram_car", x, 0.2f, hzp - hd * 0.5f - 1.0f, kPi, 1.0f, tramPal);
+        }
+    }
+    if (level >= 2) { // Fahrleitungsmasten vorn
+        for (float x : {-f.hx + 0.6f, f.hx - 0.6f}) {
+            f.box(x, z0 + 2.0f, 0.12f, 0.12f, 0.0f, 6.2f, kSteelGrey, Material::Metal);
+        }
+        f.box(0.0f, z0 + 2.0f, f.hx - 0.6f, 0.05f, 6.0f, 6.1f, kSteelGrey, Material::Metal);
+    }
+    f.lamp(-f.hx + 1.0f, -f.hz + 0.8f);
+    f.lamp(f.hx - 1.0f, -f.hz + 0.8f);
+}
+
+void monument(Frame& f, int level, uint32_t seed) {
+    const glm::vec3 stone = hex("#bdb6aa");
+    const glm::vec3 bronze = hex("#4f8a74"); // Grünspan
+    const float s = 0.8f + 0.35f * static_cast<float>(level);
+    // Stufen und Sockel
+    f.box(0.0f, 0.0f, 1.6f * s, 1.6f * s, 0.0f, 0.25f, stone * 0.9f, Material::Stone);
+    f.box(0.0f, 0.0f, 1.25f * s, 1.25f * s, 0.25f, 0.5f, stone * 0.95f, Material::Stone);
+    f.box(0.0f, 0.0f, 0.8f * s, 0.8f * s, 0.5f, 0.5f + 1.6f * s, stone, Material::Stone);
+    f.box(0.0f, 0.0f, 0.9f * s, 0.9f * s, 0.5f + 1.6f * s, 0.7f + 1.6f * s, stone * 0.92f, Material::Stone);
+    const float top = 0.7f + 1.6f * s;
+    // Tafel vorne
+    f.box(0.0f, -0.8f * s - 0.03f, 0.45f * s, 0.03f, 0.9f, 0.9f + 0.5f * s, hex("#a88a3c"), Material::Metal);
+    if (level >= 3) {
+        // Reiterstandbild: Pferd (Rumpf, Beine, Hals, Kopf) und Reiter
+        const float h = 0.55f * s;
+        f.box(0.0f, 0.0f, 0.22f * s, 0.6f * s, top + h, top + h + 0.45f * s, bronze, Material::Copper);
+        for (float lx : {-0.15f, 0.15f}) {
+            for (float lz : {-0.45f, 0.45f}) {
+                f.box(lx * s, lz * s, 0.06f * s, 0.06f * s, top, top + h + 0.05f, bronze, Material::Copper);
+            }
+        }
+        f.beam({0.0f, top + h + 0.4f * s, -0.5f * s}, {0.0f, top + h + 0.85f * s, -0.8f * s}, 0.2f * s, 0.22f * s, bronze,
+               Material::Copper);
+        f.box(0.0f, -0.92f * s, 0.09f * s, 0.2f * s, top + h + 0.7f * s, top + h + 0.95f * s, bronze, Material::Copper);
+        f.box(0.0f, 0.0f, 0.16f * s, 0.14f * s, top + h + 0.45f * s, top + h + 1.05f * s, bronze, Material::Copper);
+        f.dome(0.0f, top + h + 1.25f * s, 0.0f, 0.14f * s, bronze, Material::Copper);
+    } else {
+        // Standfigur: Beine, Mantel, Kopf, erhobener Arm (Stufe 2)
+        f.cylinder(0.0f, top, 0.0f, 0.22f * s, 0.75f * s, bronze, Material::Copper, 10);
+        f.cylinder(0.0f, top + 0.75f * s, 0.0f, 0.26f * s, 0.6f * s, bronze, Material::Copper, 10);
+        f.dome(0.0f, top + 1.58f * s, 0.0f, 0.17f * s, bronze, Material::Copper);
+        if (level >= 2) {
+            f.beam({0.2f * s, top + 1.25f * s, 0.0f}, {0.45f * s, top + 1.85f * s, -0.1f * s}, 0.09f * s, 0.09f * s, bronze,
+                   Material::Copper);
+        }
+    }
+    // Schnee auf dem Sockel
+    f.box(0.0f, 0.0f, 0.88f * s, 0.88f * s, top, top + 0.06f, hex("#f4f6f8"), Material::Snow);
+    // Beete (Hecken) an den Seiten, Laternen und Bänke
+    const float room = std::min(f.hx, f.hz);
+    const float ring = 1.6f * s + 1.6f;
+    if (ring + 1.0f < room) {
+        for (int i = 0; i < 4; ++i) {
+            const float a = kPi * 0.5f * static_cast<float>(i) + kPi * 0.25f;
+            const float x = std::sin(a) * ring, z = std::cos(a) * ring;
+            f.box(x, z, 0.9f, 0.9f, 0.0f, 0.5f, hex("#3f6b3a"), Material::Hedge);
+            if (level >= 2) {
+                f.lamp(std::sin(a) * (ring + 1.6f), std::cos(a) * (ring + 1.6f));
+            }
+        }
+        parkBench(f, ring + 0.4f, 0.0f, -kPi * 0.5f);
+        parkBench(f, -ring - 0.4f, 0.0f, kPi * 0.5f);
+    }
+    if (level >= 2 && room > ring + 5.0f) {
+        for (int i = 0; i < 6; ++i) {
+            const float a = kPi * 2.0f * static_cast<float>(i) / 6.0f;
+            parkTree(f, std::sin(a) * (ring + 3.5f), std::cos(a) * (ring + 3.5f), seed, static_cast<uint32_t>(i), 0.65f);
+        }
+    }
+}
+
 } // namespace
+
+// --- Fabrik -------------------------------------------------------------------
+void factory(Frame& f, int level, int city, uint32_t seed) {
+    (void)city;
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, kYardGrey, Material::Asphalt);
+    const float W = f.hx * 2.0f, D = f.hz * 2.0f;
+    const float hw = std::clamp(W * 0.72f, 8.0f, 44.0f);
+    const float hd = std::clamp(D * 0.62f, 7.0f, 32.0f);
+    const float hx = -f.hx + hw * 0.5f + 1.0f;
+    const float hz = -f.hz + hd * 0.5f + 3.0f;
+    const float wallH = 5.5f + static_cast<float>(level);
+    // Backsteinhalle mit Fensterband
+    f.box(hx, hz, hw * 0.5f, hd * 0.5f, 0.0f, wallH, kBrickRed, Material::Brick);
+    f.box(hx, hz - hd * 0.5f - 0.05f, hw * 0.5f - 0.6f, 0.06f, wallH * 0.45f, wallH * 0.8f, hex("#e8d9a8"), Material::Emissive);
+    // Sheddach: Sägezähne quer, Glas zur Nordseite
+    const int teeth = std::max(2, static_cast<int>(hd / 4.0f));
+    const float tooth = hd / static_cast<float>(teeth);
+    for (int i = 0; i < teeth; ++i) {
+        const float z0 = hz - hd * 0.5f + tooth * static_cast<float>(i);
+        f.beam(glm::vec3(hx, wallH, z0), glm::vec3(hx, wallH + 2.0f, z0 + tooth), hw, 0.25f, kSteelGrey, Material::Metal);
+        f.box(hx, z0 + tooth - 0.08f, hw * 0.5f - 0.2f, 0.08f, wallH, wallH + 1.9f, hex("#bcd2dc"), Material::Glass);
+    }
+    // Laderampe mit Rolltoren an der Front
+    const int doors = std::max(1, static_cast<int>(hw / 9.0f));
+    for (int i = 0; i < doors; ++i) {
+        const float x = hx - hw * 0.5f + hw * (static_cast<float>(i) + 0.5f) / static_cast<float>(doors);
+        f.box(x, hz - hd * 0.5f - 0.08f, 1.8f, 0.06f, 0.0f, 3.8f, hex("#5a6770"), Material::Metal);
+        f.wallLight(x, 4.2f, hz - hd * 0.5f - 0.12f, glm::vec3(1.0f, 0.85f, 0.6f), 5.0f);
+    }
+    f.piece("truck_box", hx - hw * 0.3f, 0.03f, hz - hd * 0.5f - 4.6f, kPi, 0.9f, 0);
+    // Schornsteine
+    stack(f, std::min(hx + hw * 0.5f + 2.5f, f.hx - 2.0f), hz + hd * 0.25f, 16.0f + 4.0f * level, 1.1f);
+    if (level >= 2) {
+        stack(f, std::min(hx + hw * 0.5f + 2.5f, f.hx - 2.0f), hz - hd * 0.25f, 12.0f + 3.0f * level, 0.9f);
+    }
+    // Silos hinten (Stufe 3)
+    if (level >= 3) {
+        const float sz = std::min(f.hz - 3.0f, hz + hd * 0.5f + 4.0f);
+        for (int i = 0; i < 3; ++i) {
+            const float sx = hx - hw * 0.3f + 5.0f * static_cast<float>(i);
+            f.cylinder(sx, 0.0f, sz, 2.0f, 11.0f, hex("#c9ccce"), Material::Metal, 16);
+            f.dome(sx, 11.0f, sz, 2.0f, hex("#b5b9bc"), Material::Metal);
+        }
+    }
+    // Paletten und Kisten auf dem Hof
+    for (int i = 0; i < 4 + 2 * level; ++i) {
+        const float x = -f.hx + 2.0f + rand01(seed, static_cast<uint32_t>(i)) * (W - 4.0f);
+        const float z = f.hz - 2.0f - rand01(seed, static_cast<uint32_t>(i) + 40u) * 3.0f;
+        f.box(x, z, 0.6f, 0.5f, 0.0f, 0.15f, hex("#a27c52"), Material::Wood);
+        f.box(x, z, 0.5f, 0.45f, 0.15f, 0.9f, hex("#b48a5a"), Material::Wood);
+    }
+    f.lamp(-f.hx + 1.0f, -f.hz + 0.8f);
+    f.lamp(f.hx - 1.0f, -f.hz + 0.8f);
+}
+
+// --- Lager --------------------------------------------------------------------
+void warehouse(Frame& f, int level, int city, uint32_t seed) {
+    Look hall = lookOf(BuildingType::Commercial, city, seed, {RoofKind::Flat}, 6.5f + static_cast<float>(level));
+    hall.style.plinthHeight = 0.3f;
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, kYardGrey, Material::Asphalt);
+    const float W = f.hx * 2.0f, D = f.hz * 2.0f;
+    const float hw = std::clamp(W - 4.0f, 8.0f, 60.0f);
+    const float hd = std::clamp(D * 0.55f, 7.0f, 34.0f);
+    const float hz = f.hz - hd * 0.5f - 1.0f; // Halle hinten, Hof mit Rampe vorne
+    f.house(hall.style, hall.palette, 0.0f, hz, hw * 0.5f, hd * 0.5f, 1, seed, false);
+    // Rampe und Tore zur Hofseite
+    f.box(0.0f, hz - hd * 0.5f - 1.0f, hw * 0.5f, 1.0f, 0.0f, 1.2f, kConcrete, Material::Stone);
+    const int doors = std::max(2, static_cast<int>(hw / (6.0f - level)));
+    for (int i = 0; i < doors; ++i) {
+        const float x = -hw * 0.5f + hw * (static_cast<float>(i) + 0.5f) / static_cast<float>(doors);
+        f.box(x, hz - hd * 0.5f - 0.06f, 1.5f, 0.06f, 1.2f, 4.6f, i % 2 ? hex("#2f6fa8") : hex("#3a7bb5"), Material::Metal);
+        f.wallLight(x, 5.0f, hz - hd * 0.5f - 0.1f, glm::vec3(1.0f, 0.9f, 0.7f), 5.0f);
+        if (i % 3 == static_cast<int>(seed % 3u) && i < 2 + 2 * level) {
+            f.piece("truck_box", x, 0.03f, hz - hd * 0.5f - 5.6f, kPi, 0.9f, static_cast<int>(i % 3));
+        }
+    }
+    // Lagerstapel draußen
+    for (int i = 0; i < 3 + 2 * level; ++i) {
+        const float x = -f.hx + 2.5f + rand01(seed, static_cast<uint32_t>(i) + 9u) * (W - 5.0f);
+        const float z = -f.hz + 1.5f + rand01(seed, static_cast<uint32_t>(i) + 19u) * 2.0f;
+        f.box(x, z, 0.9f, 0.6f, 0.0f, 0.9f + 0.6f * static_cast<float>(i % 3), hex("#8b6b45"), Material::Wood);
+    }
+    f.lamp(-f.hx + 1.0f, -f.hz + 0.8f);
+    f.lamp(f.hx - 1.0f, -f.hz + 0.8f);
+}
+
+// --- Pflegeheim ---------------------------------------------------------------
+void nursingHome(Frame& f, int level, int city, uint32_t seed) {
+    Look l = lookOf(BuildingType::Apartment, city, seed, {RoofKind::Hip, RoofKind::GableEaves});
+    const float W = f.hx * 2.0f;
+    const float mainW = level == 1 ? W * 0.8f : W * 0.5f;
+    const float depth = std::min(f.hz * 2.0f * 0.55f, 14.0f);
+    const float mz = -f.hz + depth * 0.5f;
+    const int floors = 1 + level;
+    f.house(l.style, l.palette, 0.0f, mz, mainW * 0.5f, depth * 0.5f, floors, seed, true,
+            {false, false, level >= 2, level >= 2});
+    if (level >= 2) {
+        const float wingW = (W - mainW) * 0.5f;
+        const float wingD = std::min(f.hz * 2.0f * 0.75f, 22.0f);
+        for (float s : {-1.0f, 1.0f}) {
+            f.house(l.style, l.palette, s * (mainW * 0.5f + wingW * 0.5f), -f.hz + wingD * 0.5f, wingW * 0.5f, wingD * 0.5f,
+                    floors - 1, seed + (s > 0 ? 5u : 9u), false, {false, false, s > 0, s < 0});
+        }
+    }
+    // Garten hinten: Wege, Bänke, Bäume
+    const float gz = mz + depth * 0.5f;
+    const float gd = f.hz - gz;
+    if (gd > 3.0f) {
+        f.box(0.0f, gz + gd * 0.5f, 0.7f, gd * 0.5f - 0.5f, -0.04f, 0.05f, hex("#b9b2a6"), Material::Gravel);
+        parkBench(f, 1.5f, gz + gd * 0.5f, -kPi * 0.5f);
+        parkBench(f, -1.5f, gz + gd * 0.5f, kPi * 0.5f);
+        for (int i = 0; i < 2 + 2 * level; ++i) {
+            const float x = (i % 2 ? 1.0f : -1.0f) * (3.0f + rand01(seed, static_cast<uint32_t>(i)) * (f.hx - 4.0f));
+            const float z = gz + 1.5f + rand01(seed, static_cast<uint32_t>(i) + 30u) * (gd - 2.5f);
+            parkTree(f, x, z, seed, static_cast<uint32_t>(i), 0.9f);
+        }
+    }
+    // Vordach am Eingang
+    f.box(0.0f, -f.hz - 1.4f, 2.6f, 1.4f, 2.8f, 3.0f, kWhiteStone, Material::Metal);
+    f.wallLight(0.0f, 2.7f, -f.hz - 1.4f, glm::vec3(1.0f, 0.92f, 0.8f), 6.0f);
+}
+
+// --- Friedhof -----------------------------------------------------------------
+void cemetery(Frame& f, int level, uint32_t seed) {
+    const glm::vec3 wall = hex("#a8a196");
+    // Mauer rundum mit Tor vorne
+    f.box(0.0f, f.hz - 0.2f, f.hx, 0.2f, 0.0f, 1.6f, wall, Material::Stone);
+    f.box(-f.hx + 0.2f, 0.0f, 0.2f, f.hz, 0.0f, 1.6f, wall, Material::Stone);
+    f.box(f.hx - 0.2f, 0.0f, 0.2f, f.hz, 0.0f, 1.6f, wall, Material::Stone);
+    const float gate = 2.0f;
+    f.box(-(f.hx + gate) * 0.5f, -f.hz + 0.2f, (f.hx - gate) * 0.5f, 0.2f, 0.0f, 1.6f, wall, Material::Stone);
+    f.box((f.hx + gate) * 0.5f, -f.hz + 0.2f, (f.hx - gate) * 0.5f, 0.2f, 0.0f, 1.6f, wall, Material::Stone);
+    // Hauptweg
+    f.box(0.0f, 0.0f, 1.0f, f.hz - 0.5f, -0.04f, 0.05f, hex("#b9b2a6"), Material::Gravel);
+    // Kapelle (ab Stufe 2) hinten in der Mitte
+    float chapelZ = f.hz + 10.0f;
+    if (level >= 2 && f.hz > 9.0f) {
+        chapelZ = f.hz - 5.0f;
+        f.box(0.0f, chapelZ, 2.6f, 3.5f, 0.0f, 4.5f, hex("#d8d0c2"), Material::Plaster);
+        f.beam(glm::vec3(-2.8f, 4.5f, chapelZ), glm::vec3(0.0f, 7.0f, chapelZ), 7.2f, 0.3f, hex("#5a5f66"), Material::RoofTiles);
+        f.beam(glm::vec3(2.8f, 4.5f, chapelZ), glm::vec3(0.0f, 7.0f, chapelZ), 7.2f, 0.3f, hex("#5a5f66"), Material::RoofTiles);
+        f.spire(0.0f, 7.0f, chapelZ - 3.0f, 0.7f, 4.0f, hex("#5a5f66"), Material::Copper);
+        f.box(0.0f, chapelZ - 3.55f, 0.6f, 0.05f, 0.0f, 2.4f, hex("#6b4a2e"), Material::Wood);
+        f.wallLight(0.0f, 3.0f, chapelZ - 3.6f, glm::vec3(1.0f, 0.85f, 0.6f), 5.0f);
+    }
+    // Gräberreihen links und rechts des Weges
+    uint32_t k = 0;
+    for (float z = -f.hz + 2.5f; z < f.hz - 1.5f; z += 2.6f) {
+        for (float x = 2.2f; x < f.hx - 1.0f; x += 1.8f) {
+            for (float s : {-1.0f, 1.0f}) {
+                ++k;
+                if (std::abs(z - chapelZ) < 4.5f && x < 4.5f) {
+                    continue;
+                }
+                const float gx = s * x;
+                const float r = rand01(seed, k);
+                if (r < 0.08f) {
+                    parkTree(f, gx, z, seed, k, 0.8f);
+                    continue;
+                }
+                const glm::vec3 stone = r < 0.5f ? hex("#8e8a84") : (r < 0.8f ? hex("#5c5a58") : hex("#c8c2b6"));
+                f.box(gx, z + 0.5f, 0.45f, 0.9f, -0.02f, 0.18f, hex("#6d6a60"), Material::Stone); // Grab
+                f.box(gx, z - 0.4f, 0.4f, 0.1f, 0.0f, 0.75f + r * 0.5f, stone, Material::Stone);  // Stein
+                if (r > 0.9f && level >= 3) {
+                    f.box(gx, z + 0.4f, 0.65f, 1.0f, 0.0f, 2.0f, hex("#9a948a"), Material::Stone); // Gruft
+                }
+            }
+        }
+    }
+    f.lamp(1.6f, -f.hz + 1.2f);
+    f.lamp(-1.6f, -f.hz + 1.2f);
+}
 
 UtilityService utilityOf(CivicType type) {
     switch (type) {
@@ -1163,6 +1717,27 @@ const CivicInfo& civicInfo(CivicType type) {
          {0.25f, 0.55f, 0.85f}},
         {"Müllhof", {"Wertstoffhof mit Halle und Containern", "Mehr Müllwagen, Presse", "Müllverbrennung mit Schornstein"},
          {0.88f, 0.48f, 0.12f}},
+        {"Park", {"Wiese mit Wegkreuz, Bäumen und Bänken", "Rundweg, großer Teich zum Schlittschuhlaufen", "Pavillon, Steg und viele Laternen"},
+         {0.42f, 0.66f, 0.32f}},
+        {"Stadtplatz", {"Pflaster, Laternen und Bänke", "Marktstände", "Großer Markt mit Brunnen"}, {0.62f, 0.56f, 0.50f}},
+        {"Brunnen", {"Zierbrunnen mit einer Schale", "Zwei Schalen, Baumring", "Prachtbrunnen mit drei Schalen"},
+         {0.55f, 0.75f, 0.90f}},
+        {"Denkmal", {"Standbild auf Sockel", "Größeres Standbild, Laternen und Bäume", "Reiterstandbild"},
+         {0.31f, 0.54f, 0.45f}},
+        {"Busbahnhof", {"Wagenhalle und Bussteig", "Überdachte Bussteige, Wartehalle", "Großer Busbahnhof mit Glasdach und Anzeigetafeln"},
+         {0.95f, 0.78f, 0.15f}},
+        {"Fabrik", {"Werkhalle mit Schornstein", "Größere Halle, zweiter Schornstein", "Großes Werk mit Kran und Silos"},
+         {0.62f, 0.42f, 0.25f}},
+        {"Lager", {"Lagerhalle mit Rampe", "Größere Halle, mehr Tore", "Logistikzentrum mit vielen Lkw"},
+         {0.55f, 0.50f, 0.42f}},
+        {"Pflegeheim", {"Haus mit Garten", "Zwei Flügel, Wintergarten", "Großes Seniorenzentrum"},
+         {0.86f, 0.70f, 0.78f}},
+        {"Friedhof", {"Gräber und Mauer", "Kapelle und Allee", "Großer Friedhof mit Kapelle und Gruften"},
+         {0.40f, 0.45f, 0.40f}},
+        {"Straßenbahn-Betriebshof", {"Wagenhalle mit zwei Gleisen", "Größere Halle, Werkstatt", "Großer Betriebshof mit Glasdach"},
+         {0.85f, 0.25f, 0.20f}},
+        {"Bahnhof", {"Haltepunkt mit Wartehaus", "Bahnhof mit Empfangsgebäude", "Großer Bahnhof mit Uhrturm und Bahnsteigdach"},
+         {0.55f, 0.35f, 0.25f}},
     };
     const int t = std::clamp(static_cast<int>(type) - 1, 0, kCivicTypes - 1);
     return kInfos[t];
@@ -1187,7 +1762,7 @@ LotLayout layoutCivic(const Polyline& outline, const LotLayout& base, CivicType 
         return out;
     }
     // Versorgung: das Werk nimmt die ganze Fläche ein (Windräder/Module/Halden verteilen sich darin)
-    if (utilityOf(type) != UtilityService::None) {
+    if (utilityOf(type) != UtilityService::None || fillsLot(type)) {
         LotLayout::House main;
         main.type = BuildingType::Commercial;
         main.center = origin + ax * (0.5f * (r.u0 + r.u1)) + ay * (0.5f * (r.v0 + r.v1) + 0.25f);
@@ -1278,6 +1853,17 @@ void buildCivic(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit& 
     case CivicType::PowerSolar: solarPark(f, level); break;
     case CivicType::WaterWorks: waterWorks(f, level, cityStyle, seed); break;
     case CivicType::WasteDepot: wasteDepot(f, level, cityStyle, seed); break;
+    case CivicType::Park: park(f, level, seed); break;
+    case CivicType::Square: square(f, level, seed); break;
+    case CivicType::Fountain: fountainSquare(f, level, seed); break;
+    case CivicType::Monument: monument(f, level, seed); break;
+    case CivicType::BusDepot: busDepot(f, level, cityStyle, seed); break;
+    case CivicType::TramDepot: tramDepot(f, level, cityStyle, seed); break;
+    case CivicType::TrainStation: trainStation(f, level, cityStyle, seed); break;
+    case CivicType::Factory: factory(f, level, cityStyle, seed); break;
+    case CivicType::Warehouse: warehouse(f, level, cityStyle, seed); break;
+    case CivicType::NursingHome: nursingHome(f, level, cityStyle, seed); break;
+    case CivicType::Cemetery: cemetery(f, level, seed); break;
     default: break;
     }
 }

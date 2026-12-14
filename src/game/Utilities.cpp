@@ -18,6 +18,11 @@ namespace tt {
 
 namespace {
 
+bool isParkLot(const LotCollection& lots, uint32_t id) {
+    const Lot* l = lots.lot(id);
+    return l != nullptr && isPark(l->civic);
+}
+
 constexpr uint8_t kBits[2] = {RoadNetwork::kUtilityPower, RoadNetwork::kUtilityWater};
 constexpr float kPoleSpacing = 22.0f;
 constexpr float kPoleHeight = 8.0f;
@@ -306,7 +311,7 @@ void Utilities::recompute(const RoadNetwork& roads, const LotCollection& lots) {
     std::vector<HouseSupply> houses;
     std::map<uint64_t, size_t> index;
     for (const LotCollection::HouseHit& hit : lots.houseHits()) {
-        if (hit.ruin) {
+        if (hit.ruin || isParkLot(lots, hit.lot)) { // Parks und Plätze brauchen keine Versorgung
             continue;
         }
         const uint64_t k = key(hit.lot, hit.house);
