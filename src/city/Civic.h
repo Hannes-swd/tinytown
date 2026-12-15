@@ -46,6 +46,16 @@ enum class CivicType : uint8_t {
     // Nahverkehr (Schiene)
     TramDepot,   // Straßenbahn-Betriebshof: Wagenhalle mit Gleisen, abgestellte Bahnen
     TrainStation, // Bahnhof: Empfangsgebäude, Bahnsteig mit Dach am Gleis
+    // Weitere Industrie (Industriegebiete, wächst in 3 Stufen)
+    TankFarm,    // Silos und Tanks, ab Stufe 3 Kühlhaus
+    Sawmill,     // Sägewerk: Holzstapel, Sägehalle, Kran
+    Brickworks,  // Ziegelei: Ringofen, hoher Schornstein, Ziegelstapel
+    // Gewerbe (Gewerbegebiete, wächst in 3 Stufen)
+    ShopRow,     // Ladenzeile mit Markisen und Café
+    Supermarket, // Supermarkt mit Parkplatz, ab Stufe 2 Tankstelle
+    Office,      // Bürohaus mit Glasfront
+    Hotel,       // Hotel mit Vordach und Leuchtschrift
+    Mall,        // Autohaus (1), Autohaus + Läden (2), Einkaufszentrum (3)
     Count
 };
 constexpr int kCivicTypes = static_cast<int>(CivicType::Count) - 1; // ohne None
@@ -60,10 +70,14 @@ inline bool isPark(CivicType type) { return type >= CivicType::Park && type <= C
 inline bool isTransitDepot(CivicType type) { return type == CivicType::BusDepot || type == CivicType::TramDepot; }
 inline bool isTrainStation(CivicType type) { return type == CivicType::TrainStation; }
 // Industrie: entsteht nur in Industriegebieten (nicht im Werkzeug "Öffentlich")
-inline bool isIndustry(CivicType type) { return type == CivicType::Factory || type == CivicType::Warehouse; }
+inline bool isIndustry(CivicType type) {
+    return type == CivicType::Factory || type == CivicType::Warehouse || (type >= CivicType::TankFarm && type <= CivicType::Brickworks);
+}
+// Gewerbe: entsteht nur in Gewerbegebieten
+inline bool isCommerce(CivicType type) { return type >= CivicType::ShopRow && type <= CivicType::Mall; }
 // Füllt die ganze Fläche (kein Hof): Werke, Parks, Depots, Industrie, Friedhof
 inline bool fillsLot(CivicType type) {
-    return isPark(type) || isTransitDepot(type) || isIndustry(type) || type == CivicType::Cemetery || isTrainStation(type);
+    return isPark(type) || isTransitDepot(type) || isIndustry(type) || isCommerce(type) || type == CivicType::Cemetery || isTrainStation(type);
 }
 // Leistung eines Versorgungsgebäudes: Strom/Wasser = Haushalte (Bedarfseinheiten), Müll = Müllwagen.
 // layout = Aufteilung der Fläche (Windräder und Solarmodule richten sich nach der Fläche)

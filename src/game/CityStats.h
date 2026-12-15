@@ -323,6 +323,7 @@ private:
         bool factory = true;
     };
     std::vector<IndustryLot> m_industryLots;
+    std::vector<IndustryLot> m_commerceLots; // Gewerbebauten (factory = Büro/Hotel: ohne Waren)
     int m_industryJobs = 0;
     struct Delivery {
         uint32_t vehicle = 0;

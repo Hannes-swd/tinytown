@@ -61,6 +61,14 @@ glm::vec2 baseSize(CivicType type, int level) {
         {{24, 20}, {34, 28}, {44, 36}}, // Friedhof (füllt die Fläche)
         {{30, 24}, {40, 30}, {50, 36}}, // Straßenbahn-Betriebshof (füllt die Fläche)
         {{40, 16}, {50, 20}, {60, 24}}, // Bahnhof (füllt die Fläche)
+        {{30, 24}, {40, 30}, {50, 36}}, // Tanklager
+        {{30, 24}, {40, 30}, {50, 36}}, // Sägewerk
+        {{30, 24}, {40, 30}, {50, 36}}, // Ziegelei
+        {{20, 12}, {30, 16}, {40, 20}}, // Ladenzeile
+        {{24, 20}, {34, 26}, {44, 32}}, // Supermarkt
+        {{16, 14}, {22, 18}, {28, 22}}, // Bürohaus
+        {{18, 14}, {24, 18}, {30, 22}}, // Hotel
+        {{30, 24}, {40, 30}, {56, 40}}, // Autohaus / Einkaufszentrum
     };
     const int t = std::clamp(static_cast<int>(type) - 1, 0, kCivicTypes - 1);
     return kSizes[t][std::clamp(level, 1, kCivicMaxLevel) - 1];
@@ -1480,10 +1488,14 @@ void monument(Frame& f, int level, uint32_t seed) {
 
 } // namespace
 
+void yardFence(Frame& f, uint32_t seed);
+void glowSign(Frame& f, float x, float y, float z, float w, float h, glm::vec3 color);
+
 // --- Fabrik -------------------------------------------------------------------
 void factory(Frame& f, int level, int city, uint32_t seed) {
-    (void)city;
+
     f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, kYardGrey, Material::Asphalt);
+    yardFence(f, seed);
     const float W = f.hx * 2.0f, D = f.hz * 2.0f;
     const float hw = std::clamp(W * 0.72f, 8.0f, 44.0f);
     const float hd = std::clamp(D * 0.62f, 7.0f, 32.0f);
@@ -1523,6 +1535,12 @@ void factory(Frame& f, int level, int city, uint32_t seed) {
             f.dome(sx, 11.0f, sz, 2.0f, hex("#b5b9bc"), Material::Metal);
         }
     }
+    // Bürotrakt an der Halle (Stufe 2+)
+    if (level >= 2 && hx + hw * 0.5f + 7.0f < f.hx) {
+        Look o = lookOf(BuildingType::Commercial, city, seed + 3u, {RoofKind::Flat});
+        f.house(o.style, o.palette, hx + hw * 0.5f + 3.5f, hz - hd * 0.5f + 3.0f, 3.0f, 3.0f, level, seed + 3u, true);
+        glowSign(f, hx + hw * 0.5f + 3.5f, 3.0f * level + 0.4f, hz - hd * 0.5f - 0.1f, 4.0f, 0.7f, hex("#e8f2ff"));
+    }
     // Paletten und Kisten auf dem Hof
     for (int i = 0; i < 4 + 2 * level; ++i) {
         const float x = -f.hx + 2.0f + rand01(seed, static_cast<uint32_t>(i)) * (W - 4.0f);
@@ -1539,6 +1557,7 @@ void warehouse(Frame& f, int level, int city, uint32_t seed) {
     Look hall = lookOf(BuildingType::Commercial, city, seed, {RoofKind::Flat}, 6.5f + static_cast<float>(level));
     hall.style.plinthHeight = 0.3f;
     f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, kYardGrey, Material::Asphalt);
+    yardFence(f, seed);
     const float W = f.hx * 2.0f, D = f.hz * 2.0f;
     const float hw = std::clamp(W - 4.0f, 8.0f, 60.0f);
     const float hd = std::clamp(D * 0.55f, 7.0f, 34.0f);
@@ -1652,6 +1671,370 @@ void cemetery(Frame& f, int level, uint32_t seed) {
     f.lamp(-1.6f, -f.hz + 1.2f);
 }
 
+// --- Gemeinsame Teile für Industrie und Gewerbe ----------------------------------
+// Zaun ums Gelände mit Tor vorne (Mitte), Schranke und Pförtnerhaus
+void yardFence(Frame& f, uint32_t seed) {
+    const glm::vec3 post = hex("#5d6166");
+    const glm::vec3 mesh = hex("#9aa0a4");
+    const float gate = 7.0f;
+    const auto run = [&](float x0, float z0, float x1, float z1) {
+        const float len = glm::distance(glm::vec2(x0, z0), glm::vec2(x1, z1));
+        if (len < 0.5f) {
+            return;
+        }
+        const int posts = std::max(1, static_cast<int>(len / 3.0f));
+        for (int i = 0; i <= posts; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(posts);
+            f.box(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t, 0.06f, 0.06f, 0.0f, 2.0f, post, Material::Metal);
+        }
+        f.beam(glm::vec3(x0, 1.95f, z0), glm::vec3(x1, 1.95f, z1), 0.05f, 0.05f, post, Material::Metal);
+        f.beam(glm::vec3(x0, 1.0f, z0), glm::vec3(x1, 1.0f, z1), 0.03f, 1.8f, mesh, Material::Metal);
+    };
+    const float hx = f.hx - 0.2f, hz = f.hz - 0.2f;
+    run(-hx, hz, hx, hz);
+    run(-hx, -hz, -hx, hz);
+    run(hx, -hz, hx, hz);
+    run(-hx, -hz, -gate * 0.5f, -hz);
+    run(gate * 0.5f, -hz, hx, -hz);
+    // Schranke und Pförtnerhaus rechts vom Tor
+    f.box(gate * 0.5f + 1.6f, -hz + 1.4f, 1.3f, 1.1f, 0.0f, 2.6f, hex("#e4e0d6"), Material::Plaster);
+    f.box(gate * 0.5f + 1.6f, -hz + 1.4f, 1.45f, 1.25f, 2.6f, 2.8f, kDark, Material::Metal);
+    f.box(gate * 0.5f + 1.6f, -hz + 0.28f, 1.0f, 0.04f, 1.1f, 2.1f, hex("#f1dfa6"), Material::Emissive);
+    f.beam(glm::vec3(gate * 0.5f, 1.0f, -hz), glm::vec3(-gate * 0.5f + 0.5f, 1.0f, -hz), 0.08f, 0.08f, hex("#d8302a"), Material::Paint);
+    f.wallLight(gate * 0.5f + 1.6f, 2.5f, -hz + 0.2f, glm::vec3(1.0f, 0.88f, 0.65f), 6.0f);
+    (void)seed;
+}
+
+// Leuchtschild (nachts hell): farbige Tafel mit hellem Rand
+void glowSign(Frame& f, float x, float y, float z, float w, float h, glm::vec3 color) {
+    f.box(x, z, w * 0.5f + 0.08f, 0.05f, y - 0.08f, y + h + 0.08f, kDark, Material::Metal);
+    f.box(x, z - 0.06f, w * 0.5f, 0.03f, y, y + h, color, Material::Emissive);
+    f.light(f.world(x, y + h * 0.5f, z - 0.6f), color, 7.0f, 4.0f, 1.2f);
+}
+
+// Parkplatz mit Markierung und ein paar Autos
+void carPark(Frame& f, float x0, float x1, float z0, float z1, uint32_t seed, float fill) {
+    f.box((x0 + x1) * 0.5f, (z0 + z1) * 0.5f, (x1 - x0) * 0.5f, (z1 - z0) * 0.5f, -0.04f, 0.07f, hex("#55575b"), Material::Asphalt);
+    static const char* kCars[] = {"car_small", "car_compact", "car_sedan", "car_wagon", "car_suv", "car_pickup"};
+    uint32_t k = 0;
+    for (float z = z0 + 2.7f; z + 2.5f <= z1; z += 6.0f) {
+        for (float x = x0 + 1.4f; x + 1.2f <= x1; x += 2.8f) {
+            ++k;
+            f.box(x - 1.4f, z, 0.06f, 2.4f, 0.07f, 0.09f, hex("#e8e6df"), Material::Paint);
+            if (rand01(seed, k) < fill) {
+                f.piece(kCars[hashU(seed + k) % 6u], x, 0.07f, z, rand01(seed, k + 9u) < 0.5f ? 0.0f : kPi, 1.0f,
+                        static_cast<int>(hashU(seed * 3u + k) % 6u));
+            }
+        }
+    }
+    f.lamp(x0 + 0.6f, z0 + 0.6f);
+    f.lamp(x1 - 0.6f, z1 - 0.6f);
+}
+
+// Werkhalle als Kasten (Wände + flaches Dach + Fensterband), gibt die Dachhöhe zurück
+float hall(Frame& f, float x, float z, float hw, float hd, float h, glm::vec3 wall, Material m) {
+    f.box(x, z, hw, hd, 0.0f, h, wall, m);
+    f.box(x, z, hw + 0.15f, hd + 0.15f, h, h + 0.3f, kSteelGrey, Material::Metal);
+    f.box(x, z - hd - 0.03f, hw - 0.5f, 0.04f, h * 0.55f, h * 0.8f, hex("#ecdca8"), Material::Emissive);
+    return h + 0.3f;
+}
+
+// --- Tanklager: Silos (1), Tanks + Pumpenhaus (2), Kühlhaus (3) --------------------
+void tankFarm(Frame& f, int level, uint32_t seed) {
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, kYardGrey, Material::Asphalt);
+    yardFence(f, seed);
+    // Silos in einer Reihe hinten, Förderband schräg hinauf
+    const int silos = 2 + level;
+    const float sz = f.hz - 4.0f;
+    float sx0 = -f.hx + 4.0f;
+    for (int i = 0; i < silos && sx0 < f.hx - 3.0f; ++i, sx0 += 5.0f) {
+        f.cylinder(sx0, 0.0f, sz, 2.1f, 10.0f + 2.0f * level, hex("#d7d9da"), Material::Metal, 16);
+        f.dome(sx0, 10.0f + 2.0f * level, sz, 2.1f, hex("#c3c7ca"), Material::Metal);
+        f.box(sx0, sz - 2.1f, 0.05f, 0.05f, 0.0f, 10.0f + 2.0f * level, kDark, Material::Metal); // Leiter
+    }
+    f.beam(glm::vec3(-f.hx + 4.0f, 1.0f, sz - 8.0f), glm::vec3(-f.hx + 4.0f, 12.0f + 2.0f * level, sz - 1.5f), 1.0f, 0.5f,
+           kSteelGrey, Material::Metal);
+    // Liegende/stehende Tanks vorne rechts (ab Stufe 2) mit Pumpenhaus
+    if (level >= 2) {
+        for (int i = 0; i < level; ++i) {
+            const float tx = f.hx - 5.0f - 7.0f * static_cast<float>(i);
+            f.cylinder(tx, 0.0f, -f.hz + 7.0f, 3.0f, 6.0f, hex("#eef0ef"), Material::Metal, 20);
+            f.cylinder(tx, 6.0f, -f.hz + 7.0f, 3.05f, 0.4f, hex("#2f7d4f"), Material::Paint, 20);
+        }
+        f.box(0.0f, -f.hz + 6.0f, 2.0f, 1.8f, 0.0f, 3.0f, hex("#c8c1b4"), Material::Plaster);
+        f.light(f.world(0.0f, 3.5f, -f.hz + 4.0f), glm::vec3(1.0f, 0.85f, 0.6f), 7.0f, 5.0f, 1.0f);
+    }
+    // Kühlhaus (Stufe 3): weißer Kasten mit Kühlaggregaten auf dem Dach
+    if (level >= 3) {
+        const float cx = -f.hx * 0.35f, cz = -f.hz * 0.2f;
+        const float top = hall(f, cx, cz, std::min(8.0f, f.hx * 0.35f), 5.0f, 7.0f, hex("#f2f2ef"), Material::Metal);
+        for (int i = 0; i < 3; ++i) {
+            f.box(cx - 4.0f + 4.0f * static_cast<float>(i), cz, 1.2f, 1.2f, top, top + 1.2f, kSteelGrey, Material::Metal);
+            f.cylinder(cx - 4.0f + 4.0f * static_cast<float>(i), top + 1.2f, cz, 0.9f, 0.1f, kDark, Material::Metal, 12);
+        }
+        glowSign(f, cx, 4.5f, cz - 5.05f, 6.0f, 1.0f, hex("#5fb7ff"));
+    }
+    f.piece("truck_box", 3.0f, 0.03f, -f.hz + 13.0f, kPi * 0.5f, 0.9f, 1);
+}
+
+// --- Sägewerk: Schuppen (1), Halle + Kran (2), Trockenhalle (3) ------------------
+void sawmill(Frame& f, int level, uint32_t seed) {
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, hex("#7a6f62"), Material::Gravel);
+    yardFence(f, seed);
+    const glm::vec3 wood = hex("#7c5537");
+    // Sägehalle: Holz, offene Seite mit Dach
+    const float hw = std::min(f.hx * 0.55f, 6.0f + 3.0f * level);
+    const float hz = f.hz * 0.25f;
+    f.box(-f.hx + hw + 1.0f, hz, hw, 4.0f, 0.0f, 4.5f + level, wood, Material::Wood);
+    f.beam(glm::vec3(-f.hx + 1.0f, 4.5f + level, hz - 4.3f), glm::vec3(-f.hx + 1.0f + 2.0f * hw, 4.5f + level, hz - 4.3f), 2.0f,
+           0.25f, hex("#4b4f55"), Material::Metal);
+    f.box(-f.hx + hw + 1.0f, hz - 4.05f, hw - 0.6f, 0.04f, 1.0f, 3.2f, hex("#f0d39b"), Material::Emissive);
+    // Stämme und Bretterstapel auf dem Hof
+    uint32_t k = 0;
+    for (float x = -f.hx + 3.0f; x < f.hx - 3.0f; x += 4.0f) {
+        ++k;
+        const float z = -f.hz + 4.0f + rand01(seed, k) * 2.0f;
+        const int logs = 3 + static_cast<int>(hashU(seed + k) % 3u);
+        for (int i = 0; i < logs; ++i) {
+            for (int j = 0; j < logs - i; ++j) {
+                const float lx = x - 0.5f * static_cast<float>(logs - i - 1) * 0.55f + 0.55f * static_cast<float>(j);
+                f.beam(glm::vec3(lx, 0.3f + 0.48f * static_cast<float>(i), z - 2.5f), glm::vec3(lx, 0.3f + 0.48f * static_cast<float>(i), z + 2.5f),
+                       0.5f, 0.5f, hex("#6d4a2c"), Material::Bark);
+            }
+        }
+    }
+    for (int i = 0; i < 2 + 2 * level; ++i) {
+        const float x = f.hx - 3.0f - 3.5f * static_cast<float>(i % 3);
+        const float z = hz + 6.0f + 3.5f * static_cast<float>(i / 3);
+        if (z < f.hz - 1.5f) {
+            f.box(x, z, 1.2f, 1.6f, 0.0f, 1.0f + 0.4f * static_cast<float>(i % 2), hex("#c39a6a"), Material::Wood);
+        }
+    }
+    // Portalkran (Stufe 2)
+    if (level >= 2) {
+        const float cx = f.hx * 0.3f;
+        for (float s : {-1.0f, 1.0f}) {
+            f.box(cx + s * 5.0f, -f.hz + 5.0f, 0.25f, 0.25f, 0.0f, 7.0f, hex("#e2a51a"), Material::Paint);
+        }
+        f.box(cx, -f.hz + 5.0f, 5.3f, 0.35f, 7.0f, 7.6f, hex("#e2a51a"), Material::Paint);
+    }
+    // Trockenhalle mit Schornstein (Stufe 3)
+    if (level >= 3) {
+        hall(f, f.hx * 0.35f, f.hz - 5.0f, std::min(9.0f, f.hx * 0.5f), 3.5f, 5.5f, hex("#8e7a62"), Material::Wood);
+        stack(f, f.hx - 2.5f, f.hz - 3.0f, 14.0f, 0.7f);
+    }
+}
+
+// --- Ziegelei: Brennofen (1), Ringofen + hoher Schornstein (2), zwei Schornsteine (3)
+void brickworks(Frame& f, int level, uint32_t seed) {
+    f.box(0.0f, 0.0f, f.hx, f.hz, -0.05f, 0.06f, hex("#8a6a5a"), Material::Gravel);
+    yardFence(f, seed);
+    const float kx = -f.hx * 0.25f, kz = f.hz * 0.2f;
+    const float kw = std::min(f.hx * 0.6f, 6.0f + 3.0f * level);
+    // Ofenbau: Ziegel mit Rundbögen (dunkle Öffnungen, glühen nachts)
+    f.box(kx, kz, kw, 4.0f, 0.0f, 4.0f + level, kBrickRed, Material::Brick);
+    f.beam(glm::vec3(kx - kw, 4.0f + level, kz), glm::vec3(kx + kw, 4.0f + level, kz), 8.4f, 0.4f, hex("#5a5f66"), Material::Metal);
+    const int arches = std::max(2, static_cast<int>(kw / 2.5f));
+    for (int i = 0; i < arches; ++i) {
+        const float x = kx - kw + (static_cast<float>(i) + 0.5f) * 2.0f * kw / static_cast<float>(arches);
+        f.box(x, kz - 4.03f, 0.55f, 0.04f, 0.0f, 1.8f, hex("#ff8a3a"), Material::Emissive);
+    }
+    f.light(f.world(kx, 1.0f, kz - 5.0f), hex("#ff8a3a"), 9.0f, 6.0f, 1.5f);
+    stack(f, kx + kw + 2.0f, kz, level >= 2 ? 26.0f : 14.0f, level >= 2 ? 1.3f : 0.9f);
+    if (level >= 3) {
+        stack(f, kx - kw - 2.0f, kz, 22.0f, 1.1f);
+    }
+    // Ziegelstapel auf Paletten vorne
+    for (int i = 0; i < 4 + 3 * level; ++i) {
+        const float x = -f.hx + 2.5f + 2.6f * static_cast<float>(i % 8);
+        const float z = -f.hz + 3.0f + 3.0f * static_cast<float>(i / 8);
+        if (x < f.hx - 2.0f) {
+            f.box(x, z, 0.8f, 0.6f, 0.0f, 0.12f, hex("#a27c52"), Material::Wood);
+            f.box(x, z, 0.75f, 0.55f, 0.12f, 1.0f + 0.3f * static_cast<float>(i % 3), hex("#b5553a"), Material::Brick);
+        }
+    }
+    // Lehmhalde hinten
+    f.dome(f.hx - 5.0f, -1.5f, f.hz - 5.0f, 4.5f, hex("#9a6a48"), Material::Gravel);
+    f.piece("truck_box", f.hx - 4.0f, 0.03f, -f.hz + 9.0f, kPi, 0.9f, 2);
+}
+
+// --- Ladenzeile: kleine Läden mit Markisen, Café ----------------------------------
+void shopRow(Frame& f, int level, int city, uint32_t seed) {
+    Look l = lookOf(BuildingType::RowHouse, city, seed, {level >= 3 ? RoofKind::GableEaves : RoofKind::Flat});
+    const int shops = std::max(2, std::min(static_cast<int>(f.hx * 2.0f / 6.0f), 2 + level * 2));
+    const float sw = (f.hx * 2.0f - 1.0f) / static_cast<float>(shops);
+    const float depth = std::min(f.hz * 2.0f - 5.0f, 10.0f);
+    const float z = -f.hz + 4.0f + depth * 0.5f;
+    // Gehweg vorne
+    f.box(0.0f, -f.hz + 2.0f, f.hx, 2.0f, -0.04f, 0.1f, hex("#c9c3b8"), Material::Slabs);
+    static const glm::vec3 kAwning[] = {hex("#c0392b"), hex("#2e86c1"), hex("#27ae60"), hex("#d68910"), hex("#8e44ad")};
+    for (int i = 0; i < shops; ++i) {
+        const float x = -f.hx + 0.5f + sw * (static_cast<float>(i) + 0.5f);
+        f.house(l.style, (l.palette + i) % 8, x, z, sw * 0.5f - 0.05f, depth * 0.5f, level >= 3 ? 2 : 1, seed + static_cast<uint32_t>(i),
+                true, {i > 0, i < shops - 1, false, false});
+        const glm::vec3 c = kAwning[(hashU(seed + i) + i) % 5u];
+        // Schaufenster (nachts hell), Markise, Leuchtschild
+        f.box(x, z - depth * 0.5f - 0.04f, sw * 0.32f, 0.04f, 0.4f, 2.4f, hex("#ffe2a8"), Material::Emissive);
+        f.beam(glm::vec3(x - sw * 0.42f, 2.9f, z - depth * 0.5f), glm::vec3(x - sw * 0.42f, 2.3f, z - depth * 0.5f - 1.4f), 0.0f, 0.0f, c,
+               Material::Fabric);
+        f.box(x, z - depth * 0.5f - 0.7f, sw * 0.42f, 0.7f, 2.55f, 2.7f, c, Material::Fabric);
+        glowSign(f, x, 3.0f, z - depth * 0.5f - 0.05f, sw * 0.6f, 0.55f, c * 1.2f);
+    }
+    // Café (ab Stufe 2): Tische mit Schirmen vor dem ersten Laden
+    if (level >= 2) {
+        const float x = -f.hx + 0.5f + sw * 0.5f;
+        for (int i = 0; i < 3; ++i) {
+            const float tx = x - sw * 0.3f + sw * 0.3f * static_cast<float>(i);
+            f.cylinder(tx, 0.1f, -f.hz + 1.6f, 0.45f, 0.75f, hex("#3a3a3a"), Material::Metal, 10);
+            f.cylinder(tx, 0.1f, -f.hz + 1.6f, 0.04f, 2.2f, hex("#3a3a3a"), Material::Metal, 6);
+            f.spire(tx, 2.0f, -f.hz + 1.6f, 1.0f, 0.5f, hex("#efe7d4"), Material::Fabric, 8);
+        }
+        f.light(f.world(x, 2.4f, -f.hz + 1.6f), glm::vec3(1.0f, 0.8f, 0.5f), 6.0f, 4.0f, 1.0f);
+    }
+    f.lamp(-f.hx + 0.6f, -f.hz + 0.6f);
+    f.lamp(f.hx - 0.6f, -f.hz + 0.6f);
+}
+
+// Tankstelle: Dach auf Stützen, Zapfsäulen, Kasse, Preistafel
+void gasStation(Frame& f, float x, float z, uint32_t seed) {
+    const glm::vec3 brand = hashU(seed) % 2u ? hex("#d62f2f") : hex("#1f6fcf");
+    for (float sx : {-4.0f, 4.0f}) {
+        for (float sz : {-2.5f, 2.5f}) {
+            f.box(x + sx, z + sz, 0.2f, 0.2f, 0.0f, 4.5f, hex("#e8e8e8"), Material::Metal);
+        }
+    }
+    f.box(x, z, 5.5f, 3.8f, 4.5f, 5.2f, hex("#f2f2f2"), Material::Metal);
+    f.box(x, z - 3.82f, 5.5f, 0.04f, 4.55f, 5.15f, brand, Material::Emissive);
+    f.box(x, z, 5.0f, 3.4f, 4.45f, 4.5f, hex("#fff6dd"), Material::Emissive); // Licht unter dem Dach
+    f.light(f.world(x, 4.0f, z), glm::vec3(1.0f, 0.97f, 0.9f), 10.0f, 10.0f, 1.0f);
+    for (float sx : {-2.0f, 2.0f}) {
+        f.box(x + sx, z, 0.4f, 0.3f, 0.0f, 1.6f, brand, Material::Paint);
+        f.box(x + sx, z - 0.31f, 0.3f, 0.02f, 1.0f, 1.4f, hex("#bfe3ff"), Material::Emissive);
+    }
+    f.box(x + 7.5f, z + 1.0f, 1.2f, 0.1f, 0.0f, 4.0f, kDark, Material::Metal); // Preismast
+    glowSign(f, x + 7.5f, 2.5f, z + 0.9f, 2.0f, 1.4f, brand);
+}
+
+// --- Supermarkt: Markt + Parkplatz, ab Stufe 2 Tankstelle -------------------------
+void supermarket(Frame& f, int level, int city, uint32_t seed) {
+    Look hallLook = lookOf(BuildingType::Commercial, city, seed, {RoofKind::Flat}, 5.0f);
+    const float mw = std::min(f.hx - 1.0f, 8.0f + 4.0f * level);
+    const float md = std::min(f.hz * 0.55f, 6.0f + 2.0f * level);
+    const float mz = f.hz - md - 1.0f;
+    f.house(hallLook.style, hallLook.palette, 0.0f, mz, mw, md, 1, seed, true);
+    // Glasfront mit Eingang, Vordach, großes Leuchtschild
+    f.box(0.0f, mz - md - 0.05f, mw * 0.5f, 0.05f, 0.2f, 3.2f, hex("#d9f0ff"), Material::Emissive);
+    f.box(0.0f, mz - md - 1.2f, mw * 0.55f, 1.2f, 3.4f, 3.6f, hex("#f2f2f2"), Material::Metal);
+    const glm::vec3 brand = hashU(seed) % 2u ? hex("#2fae4f") : hex("#f0a21c");
+    glowSign(f, 0.0f, 5.8f, mz - md - 0.1f, std::min(mw, 10.0f), 1.4f, brand);
+    // Einkaufswagen-Häuschen
+    f.box(mw * 0.6f, mz - md - 2.0f, 1.4f, 0.8f, 0.0f, 2.0f, hex("#b9bec2"), Material::Glass);
+    // Parkplatz vorne
+    carPark(f, -f.hx + 0.5f, level >= 2 ? f.hx * 0.25f : f.hx - 0.5f, -f.hz + 0.5f, mz - md - 2.6f, seed, 0.3f + 0.15f * level);
+    if (level >= 2) {
+        gasStation(f, f.hx * 0.62f, -f.hz + 5.0f, seed);
+    }
+}
+
+// --- Bürohaus: Glasfront, 3 / 6 / 10 Geschosse ------------------------------------
+void office(Frame& f, int level, int city, uint32_t seed) {
+    Look l = lookOf(level >= 3 ? BuildingType::Tower : BuildingType::Commercial, city, seed, {RoofKind::Flat});
+    const int floors = level == 1 ? 3 : (level == 2 ? 6 : 10);
+    const float bw = std::min(f.hx - 1.5f, 7.0f + 2.0f * level);
+    const float bd = std::min(f.hz - 3.0f, 6.0f + 1.5f * level);
+    const float top = f.house(l.style, l.palette, 0.0f, 0.0f, bw, bd, floors, seed, true);
+    // Glasbänder über die Front (nachts teils hell)
+    for (int i = 1; i < floors; ++i) {
+        const float y = 3.4f * static_cast<float>(i) + 0.6f;
+        f.box(0.0f, -bd - 0.22f, bw - 0.4f, 0.03f, y, y + 1.6f,
+              rand01(seed, static_cast<uint32_t>(i)) < 0.5f ? hex("#ffe8b0") : hex("#9fc6dc"),
+              rand01(seed, static_cast<uint32_t>(i)) < 0.5f ? Material::Emissive : Material::Glass);
+    }
+    glowSign(f, 0.0f, top - 1.6f, -bd - 0.05f, std::min(bw, 8.0f), 1.0f, hex("#e8f2ff"));
+    // Vordach am Eingang und Fahnen
+    f.box(0.0f, -bd - 1.5f, 3.0f, 1.5f, 3.2f, 3.4f, hex("#c8ccd0"), Material::Metal);
+    for (float s : {-1.0f, 1.0f}) {
+        f.cylinder(s * (bw * 0.6f), 0.0f, -f.hz + 1.0f, 0.06f, 7.0f, hex("#d0d0d0"), Material::Metal, 8);
+        f.box(s * (bw * 0.6f) + 0.7f, -f.hz + 1.0f, 0.7f, 0.02f, 5.6f, 6.8f, hex("#2b5fa8"), Material::Fabric);
+    }
+    if (f.hz - bd > 6.0f) {
+        carPark(f, -f.hx + 0.5f, f.hx - 0.5f, bd + 1.0f, f.hz - 0.5f, seed, 0.6f);
+    }
+}
+
+// --- Hotel: Vordach mit Lichtern, Leuchtschrift, ab Stufe 3 Dachschild -------------
+void hotel(Frame& f, int level, int city, uint32_t seed) {
+    Look l = lookOf(BuildingType::Apartment, city, seed, {level >= 2 ? RoofKind::Flat : RoofKind::Hip});
+    const int floors = 2 + 2 * level;
+    const float bw = std::min(f.hx - 1.5f, 7.0f + 2.5f * level);
+    const float bd = std::min(f.hz - 3.0f, 5.5f + 1.5f * level);
+    const float top = f.house(l.style, l.palette, 0.0f, 0.0f, bw, bd, floors, seed, true);
+    // Vordach mit Lichterkante, roter Teppich
+    f.box(0.0f, -bd - 2.2f, 3.6f, 2.2f, 3.5f, 3.8f, hex("#3a2a2a"), Material::Metal);
+    f.box(0.0f, -bd - 4.38f, 3.6f, 0.04f, 3.5f, 3.8f, hex("#ffd27a"), Material::Emissive);
+    for (float s : {-1.0f, 1.0f}) {
+        f.cylinder(s * 3.3f, 0.0f, -bd - 4.1f, 0.1f, 3.5f, hex("#c9a54a"), Material::Metal, 8);
+    }
+    f.box(0.0f, -bd - 2.2f, 1.0f, 2.2f, 0.0f, 0.08f, hex("#8e1b25"), Material::Fabric);
+    f.light(f.world(0.0f, 3.2f, -bd - 2.2f), glm::vec3(1.0f, 0.82f, 0.5f), 8.0f, 8.0f, 1.2f);
+    // Senkrechte Leuchtschrift an der Ecke (ab Stufe 2)
+    if (level >= 2) {
+        f.box(bw + 0.5f, -bd + 0.3f, 0.12f, 0.5f, 4.0f, 4.0f + 2.6f * static_cast<float>(floors) * 0.6f, hex("#ff5fa2"), Material::Emissive);
+        f.light(f.world(bw + 1.0f, 8.0f, -bd), hex("#ff5fa2"), 9.0f, 5.0f, 1.2f);
+    }
+    if (level >= 3) {
+        glowSign(f, 0.0f, top + 0.2f, 0.0f, std::min(bw * 1.4f, 12.0f), 2.0f, hex("#ffd27a"));
+    } else {
+        glowSign(f, 0.0f, 4.4f, -bd - 0.05f, 5.0f, 0.8f, hex("#ffd27a"));
+    }
+    f.lamp(-f.hx + 0.8f, -f.hz + 0.8f);
+    f.lamp(f.hx - 0.8f, -f.hz + 0.8f);
+}
+
+// --- Autohaus (1), Autohaus + Läden (2), Einkaufszentrum (3) ----------------------
+void mall(Frame& f, int level, int city, uint32_t seed) {
+    if (level <= 2) {
+        // Glas-Ausstellungshalle mit Autos drin, Hof mit Autos davor
+        const float sw = std::min(f.hx * 0.6f, 9.0f), sd = std::min(f.hz * 0.4f, 6.0f);
+        const float sz = f.hz - sd - 1.0f;
+        const float sx = -f.hx + sw + 1.0f;
+        f.box(sx, sz, sw, sd, 0.0f, 0.15f, hex("#d8d8d4"), Material::Slabs);
+        f.box(sx, sz, sw, sd, 0.15f, 5.0f, hex("#cfe6f2"), Material::ClearGlass);
+        f.box(sx, sz, sw + 0.2f, sd + 0.2f, 5.0f, 5.5f, hex("#e9e9e9"), Material::Metal);
+        static const char* kShow[] = {"car_sports", "car_luxury", "car_suv", "car_classic"};
+        for (int i = 0; i < 3; ++i) {
+            f.piece(kShow[(hashU(seed) + i) % 4u], sx - sw * 0.6f + sw * 0.6f * static_cast<float>(i), 0.15f, sz, 0.6f, 1.0f, i);
+        }
+        f.light(f.world(sx, 4.5f, sz), glm::vec3(1.0f, 0.97f, 0.9f), 12.0f, 8.0f, 1.0f);
+        glowSign(f, sx, 5.6f, sz - sd - 0.1f, std::min(sw * 1.4f, 10.0f), 1.0f, hex("#2f6fd6"));
+        carPark(f, -f.hx + 0.5f, f.hx - 0.5f, -f.hz + 0.5f, sz - sd - 1.0f, seed + 3u, 0.7f);
+        // Wimpelketten
+        f.beam(glm::vec3(-f.hx + 1.0f, 4.0f, -f.hz + 1.0f), glm::vec3(f.hx - 1.0f, 4.0f, -f.hz + 1.0f), 0.03f, 0.03f, hex("#e74c3c"), Material::Fabric);
+        if (level == 2 && f.hx > 12.0f) {
+            Look l = lookOf(BuildingType::Commercial, city, seed, {RoofKind::Flat});
+            const float lw = f.hx - 2.0f * sw - 3.0f;
+            if (lw > 3.0f) {
+                f.house(l.style, l.palette, f.hx - lw * 0.5f - 0.5f, sz, lw * 0.5f, sd, 2, seed + 7u, true);
+                glowSign(f, f.hx - lw * 0.5f - 0.5f, 3.2f, sz - sd - 0.1f, lw * 0.6f, 0.6f, hex("#f0a21c"));
+            }
+        }
+        return;
+    }
+    // Einkaufszentrum: großer Kasten mit Glas-Eingangshalle, Leuchtschild, großer Parkplatz
+    Look l = lookOf(BuildingType::Commercial, city, seed, {RoofKind::Flat}, 5.5f);
+    const float mw = f.hx - 1.5f, md = std::min(f.hz * 0.5f, 16.0f);
+    const float mz = f.hz - md - 1.0f;
+    f.house(l.style, l.palette, 0.0f, mz, mw, md, 2, seed, false);
+    f.box(0.0f, mz - md - 1.5f, 6.0f, 1.5f, 0.0f, 9.0f, hex("#cfe6f2"), Material::ClearGlass);
+    f.box(0.0f, mz - md - 1.5f, 6.3f, 1.8f, 9.0f, 9.5f, hex("#e9e9e9"), Material::Metal);
+    f.light(f.world(0.0f, 6.0f, mz - md - 1.5f), glm::vec3(1.0f, 0.95f, 0.85f), 14.0f, 10.0f, 1.2f);
+    glowSign(f, 0.0f, 11.6f - 1.5f, mz - md - 0.1f, std::min(mw, 18.0f), 1.8f, hex("#ff7a30"));
+    for (float s : {-1.0f, 1.0f}) {
+        glowSign(f, s * mw * 0.65f, 4.0f, mz - md - 0.1f, 4.0f, 0.8f, s > 0 ? hex("#2fae4f") : hex("#2f6fd6"));
+    }
+    carPark(f, -f.hx + 0.5f, f.hx - 0.5f, -f.hz + 0.5f, mz - md - 3.2f, seed + 5u, 0.75f);
+}
+
 UtilityService utilityOf(CivicType type) {
     switch (type) {
     case CivicType::PowerCoal:
@@ -1738,6 +2121,14 @@ const CivicInfo& civicInfo(CivicType type) {
          {0.85f, 0.25f, 0.20f}},
         {"Bahnhof", {"Haltepunkt mit Wartehaus", "Bahnhof mit Empfangsgebäude", "Großer Bahnhof mit Uhrturm und Bahnsteigdach"},
          {0.55f, 0.35f, 0.25f}},
+        {"Tanklager", {"Silos mit Förderband", "Tanks und Silos, Pumpenhaus", "Tanklager mit Kühlhaus"}, {0.70f, 0.72f, 0.74f}},
+        {"Sägewerk", {"Sägeschuppen und Holzstapel", "Sägehalle mit Kran", "Großes Sägewerk mit Trockenhalle"}, {0.55f, 0.38f, 0.22f}},
+        {"Ziegelei", {"Brennofen und Ziegelstapel", "Ringofen mit hohem Schornstein", "Große Ziegelei mit zwei Schornsteinen"}, {0.70f, 0.32f, 0.22f}},
+        {"Ladenzeile", {"Zwei, drei kleine Läden", "Längere Zeile mit Café", "Zweigeschossig mit Wohnungen darüber"}, {0.85f, 0.55f, 0.30f}},
+        {"Supermarkt", {"Markt mit Parkplatz", "Größerer Markt mit Tankstelle", "Großmarkt mit Tankstelle"}, {0.30f, 0.60f, 0.35f}},
+        {"Bürohaus", {"Bürohaus, 3 Geschosse", "Glasbau, 6 Geschosse", "Büroturm, 10 Geschosse"}, {0.35f, 0.55f, 0.75f}},
+        {"Hotel", {"Kleines Hotel", "Hotel mit Vordach und Leuchtschrift", "Großes Hotel mit Dachschild"}, {0.65f, 0.35f, 0.55f}},
+        {"Autohaus / Einkaufszentrum", {"Autohaus mit Glas-Ausstellung", "Autohaus und Läden", "Einkaufszentrum mit Parkplatz"}, {0.80f, 0.70f, 0.30f}},
     };
     const int t = std::clamp(static_cast<int>(type) - 1, 0, kCivicTypes - 1);
     return kInfos[t];
@@ -1860,6 +2251,14 @@ void buildCivic(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit& 
     case CivicType::BusDepot: busDepot(f, level, cityStyle, seed); break;
     case CivicType::TramDepot: tramDepot(f, level, cityStyle, seed); break;
     case CivicType::TrainStation: trainStation(f, level, cityStyle, seed); break;
+    case CivicType::TankFarm: tankFarm(f, level, seed); break;
+    case CivicType::Sawmill: sawmill(f, level, seed); break;
+    case CivicType::Brickworks: brickworks(f, level, seed); break;
+    case CivicType::ShopRow: shopRow(f, level, cityStyle, seed); break;
+    case CivicType::Supermarket: supermarket(f, level, cityStyle, seed); break;
+    case CivicType::Office: office(f, level, cityStyle, seed); break;
+    case CivicType::Hotel: hotel(f, level, cityStyle, seed); break;
+    case CivicType::Mall: mall(f, level, cityStyle, seed); break;
     case CivicType::Factory: factory(f, level, cityStyle, seed); break;
     case CivicType::Warehouse: warehouse(f, level, cityStyle, seed); break;
     case CivicType::NursingHome: nursingHome(f, level, cityStyle, seed); break;

@@ -3669,7 +3669,7 @@ const char* zoneName(Zone z) {
 
 void LotCollection::setZone(uint32_t lotId, Zone zone, const RoadNetwork& roads) {
     const auto it = m_lots.find(lotId);
-    if (it == m_lots.end() || it->second.plaza || (it->second.civic != CivicType::None && !isIndustry(it->second.civic))) {
+    if (it == m_lots.end() || it->second.plaza || (it->second.civic != CivicType::None && !isIndustry(it->second.civic) && !isCommerce(it->second.civic))) {
         return;
     }
     Lot& lot = it->second;
@@ -3715,13 +3715,17 @@ bool LotCollection::developZone(uint32_t random, const std::array<float, 3>& dem
         if (lot.zone == Zone::None) {
             continue;
         }
-        const bool open = lot.zone == Zone::Industrial ? lot.civic == CivicType::None : !lot.unbuilt.empty();
+        // Industrie und Gewerbe: ein Gebäude auf der ganzen Fläche, das in 3 Stufen wächst
+        const bool whole = lot.zone == Zone::Industrial || lot.zone == Zone::Commercial;
+        const bool open = whole ? lot.civic == CivicType::None : !lot.unbuilt.empty();
+        const bool grow = whole && lot.civic != CivicType::None && lot.civicLevel < kCivicMaxLevel;
         const float d = demand[static_cast<size_t>(lot.zone) - 1];
-        if (!open || d <= 0.05f || (filter && !filter(id))) {
+        if ((!open && !grow) || d <= 0.05f || (filter && !filter(id))) {
             continue;
         }
-        candidates.emplace_back(id, d);
-        total += d;
+        const float w = open ? d : d * 0.35f; // Neubau vor Ausbau
+        candidates.emplace_back(id, w);
+        total += w;
     }
     if (candidates.empty()) {
         return false;
@@ -3735,11 +3739,38 @@ bool LotCollection::developZone(uint32_t random, const std::array<float, 3>& dem
         }
     }
     Lot& lot = m_lots.at(lotId);
-    if (lot.zone == Zone::Industrial) {
-        // Fabrik oder Lager auf der ganzen Fläche
-        lot.civic = (random >> 12) % 3u == 0 ? CivicType::Warehouse : CivicType::Factory;
+    if ((lot.zone == Zone::Industrial || lot.zone == Zone::Commercial) && lot.civic != CivicType::None) {
+        // Ausbau: nächste Stufe (größer, mehr Arbeitsplätze)
+        lot.civicLevel = std::min(kCivicMaxLevel, lot.civicLevel + 1);
+        updateLot(lotId, lot, roads);
+        m_fresh.push_back({lotId, kAllHouses});
+        rebuildMesh();
+        return true;
+    }
+    if (lot.zone == Zone::Industrial || lot.zone == Zone::Commercial) {
+        // Fläche des Grundstücks: kleine Flächen bekommen kleine Gebäude
+        float area = 0.0f;
+        for (size_t i = 0; i < lot.outline.size(); ++i) {
+            const glm::vec2 a = lot.outline[i];
+            const glm::vec2 b = lot.outline[(i + 1) % lot.outline.size()];
+            area += a.x * b.y - b.x * a.y;
+        }
+        area = std::abs(area) * 0.5f;
+        const uint32_t r = (random >> 12) % 100u;
+        if (lot.zone == Zone::Industrial) {
+            static const CivicType kInd[] = {CivicType::Factory, CivicType::Warehouse, CivicType::TankFarm, CivicType::Sawmill,
+                                             CivicType::Brickworks};
+            lot.civic = kInd[r % 5u];
+        } else if (area < 700.0f) {
+            lot.civic = r < 45u ? CivicType::ShopRow : (r < 75u ? CivicType::Office : CivicType::Hotel);
+        } else {
+            static const CivicType kCom[] = {CivicType::ShopRow, CivicType::Supermarket, CivicType::Office, CivicType::Hotel,
+                                             CivicType::Mall, CivicType::Supermarket};
+            lot.civic = kCom[r % 6u];
+        }
         lot.civicLevel = 1;
         lot.unbuilt.clear();
+        lot.upgrades.clear();
         updateLot(lotId, lot, roads);
         m_fresh.push_back({lotId, kAllHouses});
         rebuildMesh();

@@ -145,6 +145,8 @@ private:
     VkDescriptorPool m_pool = VK_NULL_HANDLE;
     Tab m_tab = Tab::Transport; // Kategorie der aufgeklappten Werkzeugreihe
     bool m_trayOpen = false;    // Werkzeugreihe über der Leiste sichtbar
+    Tab m_groupTab[4] = {Tab::Transport, Tab::Buildings, Tab::Nature, Tab::Districts}; // zuletzt offene Kategorie je Hauptgruppe
+    static int groupOf(Tab t);
     int m_lastTool = -1; // um bei Tastendruck (1/2/3) den passenden Tab zu zeigen
     // Geöffneter Garten-Bauplatz (Grundstück 0 = keiner) und wo sein Symbol steht
     uint32_t m_gardenLot = 0;

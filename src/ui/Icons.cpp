@@ -896,6 +896,40 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
         p.rect(-0.3f, -0.68f, 0.3f, -0.35f, 0.08f);
         p.line(-0.82f, 0.08f, 0.82f, 0.08f);
         break;
+    case Icon::GroupTransport:
+        // Auto von vorn: Dach, Karosserie, Scheinwerfer, Räder
+        p.poly({{-0.52f, -0.08f}, {-0.36f, -0.55f}, {0.36f, -0.55f}, {0.52f, -0.08f}}, false);
+        p.rect(-0.8f, -0.08f, 0.8f, 0.45f, 0.14f);
+        p.dot(-0.5f, 0.18f, p.w * 0.9f);
+        p.dot(0.5f, 0.18f, p.w * 0.9f);
+        p.line(-0.55f, 0.45f, -0.55f, 0.72f);
+        p.line(0.55f, 0.45f, 0.55f, 0.72f);
+        break;
+    case Icon::GroupBuild:
+        // Baukran: Mast, Ausleger mit Abspannung, Haken mit Last
+        p.line(-0.4f, 0.85f, -0.4f, -0.75f);
+        p.line(-0.8f, -0.55f, 0.82f, -0.55f);
+        p.line(-0.4f, -0.75f, 0.55f, -0.55f);
+        p.line(-0.4f, -0.75f, -0.8f, -0.55f);
+        p.line(0.5f, -0.55f, 0.5f, 0.05f);
+        p.rect(0.28f, 0.05f, 0.72f, 0.4f, 0.06f);
+        p.line(-0.72f, 0.85f, -0.08f, 0.85f);
+        break;
+    case Icon::GroupLand:
+        // Berg mit Baum davor
+        p.poly({{-0.85f, 0.7f}, {-0.3f, -0.45f}, {0.15f, 0.3f}}, false);
+        p.circle(0.48f, -0.08f, 0.3f);
+        p.line(0.48f, 0.22f, 0.48f, 0.7f);
+        p.line(-0.85f, 0.7f, 0.85f, 0.7f);
+        break;
+    case Icon::GroupPlan:
+        // Klemmbrett mit Planzeilen
+        p.rect(-0.62f, -0.65f, 0.62f, 0.85f, 0.14f);
+        p.fillRect(-0.26f, -0.85f, 0.26f, -0.55f, 0.08f);
+        p.line(-0.32f, -0.2f, 0.32f, -0.2f);
+        p.line(-0.32f, 0.15f, 0.32f, 0.15f);
+        p.line(-0.32f, 0.5f, 0.08f, 0.5f);
+        break;
     case Icon::Walk:
         // gehende Figur (Kopf, Körper, Arme und Beine im Schritt)
         p.fillCircle(0.08f, -0.72f, 0.17f);

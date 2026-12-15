@@ -46,6 +46,8 @@ enum class Icon {
     Walk,
     // Nahverkehr
     Bus, BusStop, BusLine, BusDepot, Tram, Rails, Train,
+    // Hauptgruppen der Leiste
+    GroupTransport, GroupBuild, GroupLand, GroupPlan,
 };
 
 // Symbol in ein Quadrat der Kantenlänge size um center zeichnen

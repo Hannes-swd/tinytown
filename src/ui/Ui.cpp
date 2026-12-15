@@ -1971,12 +1971,33 @@ void Ui::setCityStats(CityStats* stats) {
     g_budget = stats;
 }
 
+// Hauptgruppe der Leiste: 0 Transport, 1 Bauen, 2 Landschaft, 3 Planen, -1 keine
+int Ui::groupOf(Tab t) {
+    switch (t) {
+    case Tab::Transport:
+    case Tab::Transit: return 0;
+    case Tab::Buildings:
+    case Tab::Civic:
+    case Tab::Parks:
+    case Tab::Utility: return 1;
+    case Tab::Nature:
+    case Tab::Terrain:
+    case Tab::Water: return 2;
+    case Tab::Districts:
+    case Tab::Maps: return 3;
+    default: return -1;
+    }
+}
+
 void Ui::openCategory(int index) {
     if (index < 0 || index > static_cast<int>(Tab::Transit)) {
         return;
     }
     m_tab = static_cast<Tab>(index);
     m_trayOpen = true;
+    if (groupOf(m_tab) >= 0) {
+        m_groupTab[groupOf(m_tab)] = m_tab;
+    }
     m_lastTool = static_cast<int>(Tool::None); // beim Start ist kein Werkzeug aktiv: Reihe nicht gleich zuklappen
 }
 
@@ -1985,6 +2006,40 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
     buildSelectionPanel(tools, lots);
     buildTrafficPanel(tools);
     buildSavePanel();
+
+    // Leiste: wenige Hauptgruppen, jede klappt eine Reihe mit ihren Kategorien auf
+    struct Category {
+        Tab tab;
+        Icon icon;
+        const char* name;
+        const char* detail;
+    };
+    struct Group {
+        Icon icon;
+        const char* name;
+        const char* detail;
+    };
+    static const Category kCategories[] = {
+        {Tab::Transport, Icon::Road, "Straßen", "Gasse, Straße oder Hauptstraße ziehen  ·  Taste 1"},
+        {Tab::Transit, Icon::Bus, "Nahverkehr", "Busse, Straßenbahn und Zug: Haltestellen, Bahnhöfe, Linien"},
+        {Tab::Buildings, Icon::House, "Wohnhäuser", "Grundstücke zeichnen, Häuser wachsen lassen  ·  Taste 2"},
+        {Tab::Civic, Icon::Civic, "Öffentliche Gebäude", "Feuerwehr, Krankenhaus, Schule, Kirche und mehr"},
+        {Tab::Parks, Icon::Park, "Parks und Plätze", "Park, Stadtplatz, Brunnen, Denkmal: Fläche markieren wie ein Grundstück"},
+        {Tab::Utility, Icon::Utility, "Versorgung", "Strom, Wasser und Müll: Werke bauen, Leitungen auf Straßen legen"},
+        {Tab::Nature, Icon::Tree, "Natur", "Bäume, Büsche und Laternen setzen"},
+        {Tab::Terrain, Icon::Mountain, "Gelände", "Gelände heben und senken"},
+        {Tab::Water, Icon::Water, "Wasser", "Bäche und Flüsse zeichnen, Wasser auffüllen"},
+        {Tab::Districts, Icon::District, "Stadtteile", "Bereiche umranden und benennen, Regeln wie Tempo 30 oder Rauchverbot"},
+        {Tab::Maps, Icon::Map, "Karten", "Wo die Leute am glücklichsten sind, wo es sauber, sicher, ruhig ist ..."},
+    };
+    static const Group kGroups[] = {
+        {Icon::GroupTransport, "Transport", "Straßen und Nahverkehr"},
+        {Icon::GroupBuild, "Bauen", "Wohnhäuser, öffentliche Gebäude, Parks, Versorgung"},
+        {Icon::GroupLand, "Landschaft", "Natur, Gelände und Wasser"},
+        {Icon::GroupPlan, "Planen", "Stadtteile und Karten"},
+    };
+    constexpr int kGroupCount = 4;
+    const auto groupOfTab = [](Tab t) { return groupOf(t); };
 
     // Zu welcher Kategorie gehört das aktive Werkzeug?
     const auto categoryOf = [&](Tool t, Tab& out) {
@@ -2018,6 +2073,9 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         if (categoryOf(tools.tool(), t)) {
             m_tab = t;
             m_trayOpen = t != Tab::Demolish;
+            if (groupOfTab(t) >= 0) {
+                m_groupTab[groupOfTab(t)] = t;
+            }
         } else if (m_tab != Tab::View && m_tab != Tab::Maps) {
             m_trayOpen = false;
         }
@@ -2057,74 +2115,71 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         }
     }
     vSeparator(kCatSize);
-    struct Category {
-        Tab tab;
-        Icon icon;
-        const char* name;
-        const char* detail;
+
+    // Kategorie öffnen: Werkzeugreihe aufklappen und ihr erstes Werkzeug wählen (falls noch keins daraus aktiv)
+    const auto activate = [&](Tab t) {
+        const int g = groupOfTab(t);
+        if (g >= 0) {
+            m_groupTab[g] = t;
+        }
+        m_tab = t;
+        m_trayOpen = true;
+        if (hasCat && activeCat == t) {
+            return;
+        }
+        switch (t) {
+        case Tab::Transport: use(Tool::Road); break;
+        case Tab::Buildings: use(Tool::Lot); break;
+        case Tab::Civic:
+            tools.setCivic(CivicType::FireStation);
+            m_lastTool = static_cast<int>(tools.tool());
+            break;
+        case Tab::Parks:
+            tools.setCivic(CivicType::Park);
+            m_lastTool = static_cast<int>(tools.tool());
+            break;
+        case Tab::Districts: use(Tool::District); break;
+        case Tab::Transit:
+            tools.setTransitTool(BuildTools::TransitMode::Stop);
+            m_lastTool = static_cast<int>(tools.tool());
+            break;
+        case Tab::Utility:
+            tools.setUtilityTool(RoadNetwork::kUtilityPower, false);
+            m_lastTool = static_cast<int>(tools.tool());
+            break;
+        case Tab::Nature: use(Tool::Nature); break;
+        case Tab::Terrain: use(Tool::Terrain); break;
+        case Tab::Water: use(Tool::River); break;
+        default: break; // Karten: nur die Reihe
+        }
     };
-    const Category categories[] = {
-        {Tab::Transport, Icon::Road, "Straßen", "Gasse, Straße oder Hauptstraße ziehen  ·  Taste 1"},
-        {Tab::Buildings, Icon::House, "Wohnhäuser", "Grundstücke zeichnen, Häuser wachsen lassen  ·  Taste 2"},
-        {Tab::Civic, Icon::Civic, "Öffentliche Gebäude", "Feuerwehr, Krankenhaus, Schule, Kirche und mehr"},
-        {Tab::Parks, Icon::Park, "Parks und Plätze", "Park, Stadtplatz, Brunnen, Denkmal: Fläche markieren wie ein Grundstück"},
-        {Tab::Utility, Icon::Utility, "Versorgung", "Strom, Wasser und Müll: Werke bauen, Leitungen auf Straßen legen"},
-        {Tab::Transit, Icon::Bus, "Nahverkehr", "Busbahnhof, Haltestellen und Buslinien"},
-        {Tab::Nature, Icon::Tree, "Natur", "Bäume, Büsche und Laternen setzen"},
-        {Tab::Terrain, Icon::Mountain, "Gelände", "Gelände heben und senken"},
-        {Tab::Water, Icon::Water, "Wasser", "Bäche und Flüsse zeichnen, Wasser auffüllen"},
-        {Tab::Districts, Icon::District, "Stadtteile", "Bereiche umranden und benennen, Regeln wie Tempo 30 oder Rauchverbot"},
-        {Tab::Demolish, Icon::Demolish, "Abreißen", "Grundstück, Straßenstück oder Baum anklicken  ·  Taste 3"},
-    };
-    bool first = true;
-    for (const Category& c : categories) {
-        if (!first) {
+
+    // Hauptgruppen; ein Klick öffnet die zuletzt benutzte Kategorie der Gruppe
+    for (int g = 0; g < kGroupCount; ++g) {
+        if (g > 0) {
             ImGui::SameLine();
         }
-        first = false;
-        const bool on = hasCat && activeCat == c.tab;
-        const bool soft = !on && m_trayOpen && m_tab == c.tab;
-        ImGui::PushID(static_cast<int>(c.tab));
-        if (iconButton("##cat", c.icon, on, kCatSize, c.name, c.detail, soft)) {
-            if (c.tab == Tab::Demolish) {
-                use(on ? Tool::None : Tool::Demolish);
-                m_tab = Tab::Demolish;
-                m_trayOpen = false;
-            } else if (m_trayOpen && m_tab == c.tab) {
-                m_trayOpen = false; // zweiter Klick klappt die Reihe zu, das Werkzeug bleibt
+        const bool open = m_trayOpen && groupOfTab(m_tab) == g;
+        const bool on = hasCat && groupOfTab(activeCat) == g;
+        ImGui::PushID(100 + g);
+        if (iconButton("##grp", kGroups[g].icon, on, kCatSize, kGroups[g].name, kGroups[g].detail, !on && open)) {
+            if (open) {
+                m_trayOpen = false; // zweiter Klick klappt zu, das Werkzeug bleibt
             } else {
-                m_tab = c.tab;
-                m_trayOpen = true;
-                if (!on) {
-                    switch (c.tab) {
-                    case Tab::Transport: use(Tool::Road); break;
-                    case Tab::Buildings: use(Tool::Lot); break;
-                    case Tab::Civic:
-                        tools.setCivic(CivicType::FireStation);
-                        m_lastTool = static_cast<int>(tools.tool());
-                        break;
-                    case Tab::Parks:
-                        tools.setCivic(CivicType::Park);
-                        m_lastTool = static_cast<int>(tools.tool());
-                        break;
-                    case Tab::Districts: use(Tool::District); break;
-                    case Tab::Transit:
-                        tools.setTransitTool(BuildTools::TransitMode::Stop);
-                        m_lastTool = static_cast<int>(tools.tool());
-                        break;
-                    case Tab::Utility:
-                        tools.setUtilityTool(RoadNetwork::kUtilityPower, false);
-                        m_lastTool = static_cast<int>(tools.tool());
-                        break;
-                    case Tab::Nature: use(Tool::Nature); break;
-                    case Tab::Terrain: use(Tool::Terrain); break;
-                    case Tab::Water: use(Tool::River); break;
-                    default: break;
-                    }
-                }
+                activate(m_groupTab[g]);
             }
         }
         ImGui::PopID();
+    }
+    vSeparator(kCatSize);
+    {
+        const bool on = hasCat && activeCat == Tab::Demolish;
+        if (iconButton("##demolish", Icon::Demolish, on, kCatSize, "Abreißen",
+                       "Grundstück, Straßenstück oder Baum anklicken  ·  Taste 3")) {
+            use(on ? Tool::None : Tool::Demolish);
+            m_tab = Tab::Demolish;
+            m_trayOpen = false;
+        }
     }
     vSeparator(kCatSize);
     {
@@ -2132,16 +2187,6 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         if (iconButton("##view", Icon::View, on, kCatSize, "Ansicht", "Stil, Tageszeit, Schneefall, Steuerung")) {
             m_tab = Tab::View;
             m_trayOpen = !on;
-        }
-        ImGui::SameLine();
-        {
-            const bool mapsOn = m_trayOpen && m_tab == Tab::Maps;
-            if (iconButton("##maps", Icon::Map, mapsOn, kCatSize, "Karten",
-                           "Wo die Leute am glücklichsten sind, wo es sauber, sicher, ruhig ist ...",
-                           !mapsOn && m_statMap != StatMap::None)) {
-                m_tab = Tab::Maps;
-                m_trayOpen = !mapsOn;
-            }
         }
         ImGui::SameLine();
         if (iconButton("##walk", Icon::Walk, false, kCatSize, "Zu Fuß gehen",
@@ -2172,6 +2217,39 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         const ImVec2 wp = ImGui::GetWindowPos();
         const ImVec2 ws = ImGui::GetWindowSize();
         softShadow(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), kToolSize * 0.3f + 8.0f);
+    }
+    // Reiter: Kategorien der Gruppe (nur wenn sie mehrere hat), darunter eine feine Linie
+    if (groupOfTab(m_tab) >= 0) {
+        const int g = groupOfTab(m_tab);
+        int count = 0;
+        for (const Category& c : kCategories) {
+            count += groupOfTab(c.tab) == g ? 1 : 0;
+        }
+        if (count > 1) {
+            bool firstTab = true;
+            for (const Category& c : kCategories) {
+                if (groupOfTab(c.tab) != g) {
+                    continue;
+                }
+                if (!firstTab) {
+                    ImGui::SameLine(0.0f, 4.0f);
+                }
+                firstTab = false;
+                ImGui::PushID(200 + static_cast<int>(c.tab));
+                const bool sel = m_tab == c.tab;
+                const bool mapsSoft = c.tab == Tab::Maps && !sel && m_statMap != StatMap::None;
+                if (iconButton("##tab", c.icon, sel, 32.0f, c.name, c.detail, mapsSoft) && !sel) {
+                    activate(c.tab);
+                }
+                ImGui::PopID();
+            }
+            const ImVec2 wp = ImGui::GetWindowPos();
+            const float ww = ImGui::GetWindowWidth();
+            const float y = ImGui::GetCursorScreenPos().y + 1.0f;
+            ImGui::GetWindowDrawList()->AddLine(ImVec2(wp.x + 10.0f, y), ImVec2(wp.x + ww - 10.0f, y),
+                                                ImGui::GetColorU32(kHover), 1.0f);
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        }
     }
     const float rowY = ImGui::GetCursorPosY();
     bool firstTool = true;
@@ -2382,7 +2460,7 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                               Icon::TownHall, Icon::Church,   Icon::Library, Icon::Museum};
         for (int i = 1; i <= kCivicTypes; ++i) {
             const auto type = static_cast<CivicType>(i);
-            if (utilityOf(type) != UtilityService::None || isPark(type) || isIndustry(type) || isTransitDepot(type) || isTrainStation(type)) {
+            if (utilityOf(type) != UtilityService::None || isPark(type) || isIndustry(type) || isCommerce(type) || isTransitDepot(type) || isTrainStation(type)) {
                 continue; // Werke unter "Versorgung", Parks unter "Parks und Plätze", Industrie entsteht in Industriegebieten
             }
             ImGui::PushID(i);
@@ -3462,7 +3540,7 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
         }
         moneyAt = ImVec2((ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5f, ImGui::GetItemRectMax().y);
     }
-    {
+    if (s.population() > 0) { // Zufriedenheit erst, wenn jemand in der Stadt wohnt
         const float h = s.happiness();
         std::string detail;
         for (int i = 0; i < kFactors; ++i) {
@@ -3517,13 +3595,15 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
                 tooltip("Spieltempo", tips[i]);
             }
         }
-        // Statistik (Verläufe)
-        ImGui::SameLine(0.0f, 8.0f);
-        vSeparator(28.0f);
-        ImGui::SameLine(0.0f, 8.0f);
-        if (iconButton("##history", Icon::Chart, m_historyOpen, 28.0f, "Statistik",
-                        "Verläufe: Einwohner, Geld, Zufriedenheit, Arbeit, Einnahmen und Ausgaben")) {
-            m_historyOpen = !m_historyOpen;
+        // Statistik (Verläufe): erst, wenn es etwas zu zeigen gibt (Einwohner und ein paar Messpunkte)
+        if (s.population() > 0 && s.history().size() >= 3) {
+            ImGui::SameLine(0.0f, 8.0f);
+            vSeparator(28.0f);
+            ImGui::SameLine(0.0f, 8.0f);
+            if (iconButton("##history", Icon::Chart, m_historyOpen, 28.0f, "Statistik",
+                           "Verläufe: Einwohner, Geld, Zufriedenheit, Arbeit, Einnahmen und Ausgaben")) {
+                m_historyOpen = !m_historyOpen;
+            }
         }
     }
     ImGui::End();

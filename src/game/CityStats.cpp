@@ -240,6 +240,7 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
     m_civicJobs = 0;
     m_industryJobs = 0;
     m_industryLots.clear();
+    m_commerceLots.clear();
     m_ageInfo.schoolSeats = 0;
     m_ageInfo.careSeats = 0;
     m_ageInfo.graves = 0;
@@ -353,6 +354,16 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
                 m_noise.add({c, 80.0f, 0.4f});
                 m_dirt.add({c, 50.0f, 0.15f});
                 break;
+            case CivicType::TankFarm:
+            case CivicType::Sawmill:
+            case CivicType::Brickworks:
+                m_noise.add({c, 90.0f + 15.0f * lvl, 0.5f});
+                m_dirt.add({c, 90.0f + 15.0f * lvl, lot.civic == CivicType::Brickworks ? 0.55f : 0.35f});
+                break;
+            case CivicType::Supermarket:
+            case CivicType::Mall:
+                m_noise.add({c, 50.0f + 10.0f * lvl, 0.2f}); // Parkplatz, Lieferverkehr
+                break;
             case CivicType::NursingHome: slot = 2; radius = sr; break; // zählt zur Gesundheit
             case CivicType::Cemetery:
                 m_green.add({c, 50.0f, 0.8f});
@@ -381,6 +392,14 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
             case CivicType::WasteDepot: perLevel = 20; break;
             case CivicType::Factory: perLevel = 45; break;
             case CivicType::Warehouse: perLevel = 20; break;
+            case CivicType::TankFarm: perLevel = 18; break;
+            case CivicType::Sawmill: perLevel = 25; break;
+            case CivicType::Brickworks: perLevel = 30; break;
+            case CivicType::ShopRow: perLevel = 10; break;
+            case CivicType::Supermarket: perLevel = 18; break;
+            case CivicType::Office: perLevel = 35; break;
+            case CivicType::Hotel: perLevel = 20; break;
+            case CivicType::Mall: perLevel = 30; break;
             case CivicType::NursingHome: perLevel = 15; break;
             case CivicType::Cemetery: perLevel = 3; break;
             default: break;
@@ -396,7 +415,9 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
             }
             if (isIndustry(lot.civic)) {
                 m_industryJobs += perLevel * lvl;
-                m_industryLots.push_back({id, c, lvl, lot.civic == CivicType::Factory});
+                m_industryLots.push_back({id, c, lvl, lot.civic != CivicType::Warehouse});
+            } else if (isCommerce(lot.civic)) {
+                m_commerceLots.push_back({id, c, lvl, lot.civic == CivicType::Office || lot.civic == CivicType::Hotel});
             } else {
                 const double upkeep = civicPrice(lot.civic, lvl, 0.0f) * kCivicUpkeep;
                 (utilityOf(lot.civic) != UtilityService::None ? m_upkeepUtilities : m_upkeepServices) += upkeep;
@@ -994,15 +1015,25 @@ void CityStats::deliverGoods(float dt, Traffic& traffic) {
             shops.push_back(&h);
         }
     }
-    if (shops.empty()) {
+    // Ziele: Läden in Häusern und Gewerbebauten (ohne Büros/Hotels)
+    std::vector<glm::vec2> targets;
+    for (const HouseStats* h : shops) {
+        targets.push_back(h->front);
+    }
+    for (const IndustryLot& l : m_commerceLots) {
+        if (!l.factory) {
+            targets.push_back(l.center);
+        }
+    }
+    if (targets.empty()) {
         return;
     }
     m_deliverySeed = m_deliverySeed * 1664525u + 1013904223u;
     const IndustryLot& from = m_industryLots[(m_deliverySeed >> 8) % m_industryLots.size()];
-    const HouseStats& to = *shops[(m_deliverySeed >> 16) % shops.size()];
+    const glm::vec2 toPos = targets[(m_deliverySeed >> 16) % targets.size()];
     const int model = vehicleModelIndex(from.factory ? "truck_box" : "van_delivery");
     const int palette = std::max(0, vehiclePaletteIndex(from.factory ? "Lkw weiß" : "Lieferwagen weiß"));
-    if (const uint32_t id = traffic.dispatch(model, palette, from.center, to.front, false)) {
+    if (const uint32_t id = traffic.dispatch(model, palette, from.center, toPos, false)) {
         m_deliveries.push_back({id, 0, 0.0f});
     }
 }
@@ -1236,6 +1267,14 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
     m_ageInfo.seniors = seniorsTotal;
     m_ageInfo.adults = population - kidsTotal - seniorsTotal;
     m_capacity = capacity;
+    // Gewerbebauten: zahlen Gewerbesteuer und zählen als Läden (je Stufe zwei); Büros/Hotels brauchen keine Waren
+    for (const IndustryLot& l : m_commerceLots) {
+        const double goods = l.factory ? 1.0 : (0.5 + 0.5 * m_goods);
+        const double com = (5.0 * l.level / 60.0) * comTax * goods;
+        incomePerSec += com;
+        lines.commercial += com * 60.0;
+        shops += l.factory ? 0 : 2 * l.level;
+    }
     m_shops = shops;
     m_workers = static_cast<int>(std::lround(static_cast<float>(population) * kWorkShare));
     m_employment = m_workers > 0 ? std::min(1.0f, static_cast<float>(m_jobs) / static_cast<float>(m_workers)) : 1.0f;

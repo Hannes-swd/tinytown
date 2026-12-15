@@ -47,6 +47,14 @@ double civicBase(CivicType t) {
     case CivicType::Cemetery: return 3000.0;
     case CivicType::TramDepot: return 12000.0;
     case CivicType::TrainStation: return 15000.0;
+    case CivicType::TankFarm: return 8000.0;
+    case CivicType::Sawmill: return 7000.0;
+    case CivicType::Brickworks: return 8000.0;
+    case CivicType::ShopRow: return 4000.0;
+    case CivicType::Supermarket: return 7000.0;
+    case CivicType::Office: return 8000.0;
+    case CivicType::Hotel: return 9000.0;
+    case CivicType::Mall: return 12000.0;
     default: return 0.0;
     }
 }
