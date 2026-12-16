@@ -11,6 +11,7 @@
 struct SDL_Window;
 union SDL_Event;
 struct ImDrawData;
+struct ImFont;
 
 namespace tt {
 
@@ -27,6 +28,10 @@ class Railway;
 enum class StatMap : uint8_t;
 struct TimeOfDay;
 struct Camera;
+
+// Schriften der Oberfläche (halbfett für Überschriften, groß für den Titel im Hauptmenü)
+ImFont* uiBoldFont();
+ImFont* uiTitleFont();
 
 // Benutzeroberfläche mit Dear ImGui. Vorerst: provisorische Menüleiste unten
 // mit Tabs (Transport, Gebäude, Natur, Abreißen, Ansicht).
@@ -46,10 +51,12 @@ public:
     bool wantsMouse() const;
 
     void beginFrame();
+    // Größe der Oberfläche (Einstellungen), 0.75 .. 1.6; wirkt ab dem nächsten beginFrame
+    void setUiScale(float scale);
     // autoGrow: Häuser stocken mit der Zeit von selbst auf
-    // snowfall: Stärke des fallenden Schnees (0..1), Regler im Ansicht-Tab
+    // weatherMode: -1 = Wetter wechselt von selbst, 0..3 = feste Wetterlage (WeatherKind); weatherNow: aktuelle Lage
     void buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, TimeOfDay& time, bool& autoGrow,
-                   float& snowfall);
+                   int& weatherMode, int weatherNow);
     // Symbole auf freien Garten-Bauplätzen (nur beim Auswählen); Klick öffnet die Auswahl
     void buildGardenMarkers(BuildTools& tools, LotCollection& lots, const Camera& camera, float windowW, float windowH);
     // Beim Grundstückzeichnen: Symbole auf den Garten-Bauplätzen der Vorschau
@@ -86,6 +93,16 @@ public:
         m_gameSpeed = std::clamp(s, 0, 3);
     }
     void openPanels(bool budget, bool history) { m_budgetOpen = budget; m_historyOpen = history; } // Test
+    void openNotes(bool open) { m_notesOpen = open; } // Test
+    // Klick auf eine Bürger-Meldung: dorthin schauen (einmal abholen)
+    bool takeJump(glm::vec3& to) {
+        if (!m_hasJump) {
+            return false;
+        }
+        to = m_jump;
+        m_hasJump = false;
+        return true;
+    }
     void togglePause() { setGameSpeed(m_gameSpeed == 0 ? m_speedBeforePause : 0); }
     void setPlanCost(double cost, bool tooExpensive) {
         m_planCost = cost;
@@ -135,6 +152,9 @@ private:
     char m_districtName[64] = {};
 
     void applyStyle();
+    void loadFonts(float scale);
+    float m_uiScale = 1.0f;   // Größe der Oberfläche
+    float m_fontScale = 1.0f; // Schrift ist für diese Größe gebaut
     void buildSelectionPanel(BuildTools& tools, LotCollection& lots);
     int m_housePageRequest = -1; // Test: Seite des Hausfensters, die beim nächsten Bild vorne ist
     // Ausgewählte Kreuzung (Regel, Vorfahrt, Ampelphasen, Fahrwege) oder Straße (Spuren)
@@ -178,6 +198,10 @@ private:
     bool m_historyOpen = false; // Statistik-Fenster (Verläufe)
     void drawBudgetWindow();
     void drawHistoryWindow();
+    void drawNotesWindow();
+    bool m_notesOpen = false;   // Verlauf der Bürger-Meldungen
+    bool m_hasJump = false;     // Klick auf eine Meldung: Kamera dorthin
+    glm::vec3 m_jump{0.0f};
     StatMap m_statMap{};         // gezeigte Übersichtskarte (None = keine)
 };
 

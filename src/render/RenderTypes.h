@@ -82,6 +82,7 @@ struct FrameParams {
     glm::vec3 sunDirection{0.0f, 1.0f, 0.0f}; // zeigt zur Sonne
     glm::vec3 sunColor{1.0f};
     float shadowRadius = 30.0f; // Bereich um das Kameraziel, der Schatten bekommt
+    bool shadows = true;        // Einstellungen: Schatten aus = Schattenkarte bleibt leer
     float time = 0.0f;
     bool dreamStyle = true; // Stil-Shader an/aus
     glm::vec3 ambient{1.0f};  // Faktor fürs Umgebungslicht (nachts dunkel und bläulich)
@@ -91,6 +92,10 @@ struct FrameParams {
     float haze = 1.0f;     // Winterdunst in der Ferne (0 = klar)
     float viewRadius = 280.0f; // Sichtweite um das Kameraziel (Rand der Fern-Landschaft, dort Dunst)
     float hazeFocus = 0.0f;    // Bezugsentfernung für den Dunst (0 = Abstand Kamera-Ziel)
+    float wind = 0.1f;         // Wetter: Wind 0..1 (Schnee schräg, Bäume, Rauch)
+    float fogDensity = 0.0f;   // Wetter: Nebeldichte je Meter (0 = kein Nebel)
+    float cloud = 0.0f;        // Wetter: Bewölkung 0..1
+    float windDrift = 0.0f;    // Wetter: aufsummierter Windweg in Metern (Schneeflocken)
     std::span<const PointLight> lights;
     // Bauanimation: je Baustelle zwei vec4: (Mitte x/z, Achse x), (halbe Größe x/z, Baukante y, Boden y).
     // Im Grundriss wird oberhalb der Baukante nichts gezeichnet (Haus wächst von unten).

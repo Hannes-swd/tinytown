@@ -89,7 +89,7 @@ struct CivicInfo {
     glm::vec3 color;                    // Knopf/Markierung
 };
 const CivicInfo& civicInfo(CivicType type);
-inline uint32_t civicBit(CivicType type) { return static_cast<uint32_t>(1u << static_cast<unsigned>(type)); }
+inline uint64_t civicBit(CivicType type) { return 1ull << static_cast<unsigned>(type); }
 
 // Aufteilung einer Fläche: layout.houses[0] = Grundriss des Hauptgebäudes (Vorderseite zur Straße),
 // layout.gardenSlots = Hof-Bauplätze. base liefert die Ausrichtung (Straßenseite).

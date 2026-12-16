@@ -241,6 +241,7 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
     m_industryJobs = 0;
     m_industryLots.clear();
     m_commerceLots.clear();
+    m_hasCemetery = false;
     m_ageInfo.schoolSeats = 0;
     m_ageInfo.careSeats = 0;
     m_ageInfo.graves = 0;
@@ -366,6 +367,8 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
                 break;
             case CivicType::NursingHome: slot = 2; radius = sr; break; // zählt zur Gesundheit
             case CivicType::Cemetery:
+                m_cemeteryPos = c;
+                m_hasCemetery = true;
                 m_green.add({c, 50.0f, 0.8f});
                 m_civic[8].push_back({c, 80.0f + 30.0f * lvl, 0.4f});
                 break;
@@ -759,7 +762,7 @@ void CityStats::recompute(const LotCollection& lots, const Utilities& utilities)
         h.happiness = combine(h.factors);
         h.landValue = landValueOf(h.factors);
         // Steuern: über 9 % unzufriedener, darunter etwas zufriedener
-        h.happiness = std::clamp(h.happiness - (m_taxes[0] - kDefaultTax) * 0.012f, 0.0f, 1.0f);
+        h.happiness = std::clamp(h.happiness - (m_taxes[0] - kDefaultTax) * 0.012f + m_weatherMood, 0.0f, 1.0f);
 
         // Einwohner: gemerkt; alter Spielstand: aus der Belegung; Start ohne Daten: passend zur Laune; neu: leer
         if (const auto r = m_residents.find(k); r != m_residents.end()) {
@@ -846,6 +849,11 @@ void CityStats::applyMove(uint64_t k, int delta) {
     ageMove(h, real);
     if (real != 0) {
         m_events.push_back({glm::vec3(h.center.x, h.topY + 1.5f, h.center.y), real, 0.0f});
+        m_noteSeed = m_noteSeed * 1664525u + 1013904223u;
+        if (real >= 3 && (m_noteSeed >> 24) < 40u && (m_clock - m_topicLast[static_cast<size_t>(NoteTopic::MoveIn)]) > 40.0f) {
+            pushNote(glm::vec3(h.center.x, h.topY + 2.5f, h.center.y), NoteKind::Event, NoteTopic::MoveIn,
+                     (m_noteSeed >> 16) % 2u ? "Endlich eingezogen!" : "Sch\xc3\xb6ne neue Wohnung!");
+        }
         m_recent.emplace_back(m_clock, real);
     }
 }
@@ -893,7 +901,7 @@ void CityStats::ageMove(HouseStats& h, int delta) {
     if (delta > 0) {
         // Wer einzieht: kleine Haushalte eher Paare und Ältere, Familien mit Kindern, gemischt dazwischen
         static constexpr float kKids[3] = {0.05f, 0.42f, 0.22f};
-        static constexpr float kSeniors[3] = {0.30f, 0.05f, 0.18f};
+        static constexpr float kSeniors[3] = {0.18f, 0.04f, 0.12f};
         const size_t f = std::min<size_t>(h.family, 2);
         for (int i = 0; i < delta; ++i) {
             const float r = ageRandom();
@@ -917,9 +925,10 @@ void CityStats::ageMove(HouseStats& h, int delta) {
 }
 
 void CityStats::ageTick(float dt) {
-    // Ein "Jahr" alle 30 Spielsekunden: Kinder werden erwachsen, Erwachsene alt, Senioren sterben; Paare bekommen Kinder
+    // Ein "Jahr" alle 2 Spielminuten: Kinder werden erwachsen, Erwachsene alt, Senioren sterben; Paare bekommen Kinder.
+    // Gleichgewicht (ohne Zuzug): Senioren etwa 30 % der Erwachsenen, Geburten etwa so viele wie Tote
     m_ageTimer += dt;
-    if (m_ageTimer < 30.0f) {
+    if (m_ageTimer < 120.0f) {
         return;
     }
     m_ageTimer = 0.0f;
@@ -935,9 +944,9 @@ void CityStats::ageTick(float dt) {
             grownUp += ageRandom() < 0.06f ? 1 : 0;
         }
         for (int i = 0; i < adults; ++i) {
-            aged += ageRandom() < 0.02f ? 1 : 0;
+            aged += ageRandom() < 0.015f ? 1 : 0;
         }
-        const float deathChance = careShort ? 0.045f : 0.025f; // ohne Pflege sterben Senioren früher
+        const float deathChance = careShort ? 0.075f : 0.05f; // ohne Pflege sterben Senioren früher
         for (int i = 0; i < h.seniors; ++i) {
             died += ageRandom() < deathChance ? 1 : 0;
         }
@@ -950,6 +959,9 @@ void CityStats::ageTick(float dt) {
         h.residents += born - died;
         adults = h.residents - h.kids - h.seniors;
         ai.births += born;
+        if (born > 0 && (m_clock - m_topicLast[static_cast<size_t>(NoteTopic::Baby)]) > 90.0f) {
+            pushNote(glm::vec3(h.center.x, h.topY + 2.5f, h.center.y), NoteKind::Event, NoteTopic::Baby, "Ein Baby ist da!");
+        }
         ai.deaths += died;
         // Sterbefälle brauchen Gräber (voll: die Leute sind unzufrieden, siehe recompute)
         ai.gravesUsed = std::min(ai.graves, ai.gravesUsed + died);
@@ -1178,7 +1190,19 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
         default: f = Factor::Safety; break;
         }
         m_incidents.push_back({glm::vec2(m.position.x, m.position.z), static_cast<int>(f), 0.0f});
+        // Sprechblase der Nachbarn
+        const glm::vec3 np = m.position + glm::vec3(0.0f, 2.5f, 0.0f);
+        switch (m.kind) {
+        case EventKind::HouseFire: pushNote(np, NoteKind::Event, NoteTopic::Fire, "Feuer! Ruft die Feuerwehr!"); break;
+        case EventKind::ChimneyFire: pushNote(np, NoteKind::Event, NoteTopic::Fire, "Der Schornstein brennt!"); break;
+        case EventKind::Burglary: pushNote(np, NoteKind::Event, NoteTopic::Crime, "Bei uns wurde eingebrochen!"); break;
+        case EventKind::Shoplifting: pushNote(np, NoteKind::Event, NoteTopic::Crime, "Haltet den Dieb!"); break;
+        case EventKind::CarCrash: pushNote(np, NoteKind::Event, NoteTopic::Crime, "Unfall auf der Stra\xc3\x9f" "e!"); break;
+        case EventKind::IceFall: pushNote(np, NoteKind::Event, NoteTopic::Health, "Ausgerutscht auf dem Eis!"); break;
+        default: break;
+        }
     }
+    updateNotes(dt);
     for (Incident& in : m_incidents) {
         in.age += dt;
     }
@@ -1232,8 +1256,8 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
         seniorsTotal += h.seniors;
         capacity += h.capacity;
         const double mood = 0.5 + h.happiness;
-        // Steuern: je Einwohner 0,5 €/min, je Laden 4 €/min, zufriedene zahlen mehr (x0,5 .. x1,5)
-        const double res = (static_cast<double>(h.residents) * 0.5 / 60.0) * mood * resTax * (0.6 + 0.8 * h.landValue);
+        // Steuern: je Einwohner 1,2 €/min, je Laden 4 €/min, zufriedene zahlen mehr (x0,5 .. x1,5)
+        const double res = (static_cast<double>(h.residents) * 1.2 / 60.0) * mood * resTax * (0.6 + 0.8 * h.landValue);
         incomePerSec += res;
         lines.residential += res * 60.0;
         if (h.shop) {
@@ -1307,8 +1331,10 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
                               std::max(3.0f, static_cast<float>(population) / 40.0f);
         // Wohnen: Leerstand über 15 % bremst; mehr Arbeitsplätze als Arbeiter ziehen Leute an
         const float r = 0.35f + m_appeal * 0.8f - std::max(0.0f, freeShare - 0.15f) * 2.5f - jobGap * 0.8f;
-        const float cm = jobGap * 1.2f + shopGap * 0.6f;
-        const float in = jobGap * 1.2f + (1.0f - m_goods) * 0.7f - 0.15f;
+        // Gewerbe/Industrie: Arbeitsplatz-Überschuss (z. B. viele öffentliche Gebäude) bremst nur mäßig
+        const float jobPull = std::clamp(jobGap, -0.3f, 1.0f);
+        const float cm = 0.1f + jobPull * 1.0f + shopGap * 0.8f;
+        const float in = jobPull * 1.0f + (1.0f - m_goods) * 0.7f - 0.1f;
         m_demand = {std::clamp(r, -1.0f, 1.0f), std::clamp(cm, -1.0f, 1.0f), std::clamp(in, -1.0f, 1.0f)};
     }
     // Ausgaben: Unterhalt und Kreditraten
@@ -1373,6 +1399,10 @@ void CityStats::clear() {
     m_lightLevels.clear();
     m_moves.clear(); // Fahrzeuge räumt der Verkehr beim Stadtwechsel selbst ab
     m_events.clear();
+    m_notes.clear();
+    m_noteLog.clear();
+    m_topicLast = {};
+    m_recordPop = -1;
     m_recent.clear();
     m_incidents.clear();
     m_seenEvents.clear();
@@ -1546,7 +1576,10 @@ float CityStats::mapValueAt(StatMap map, glm::vec2 p) const {
         return -1.0f;
     }
     const HouseStats* near = nearestHouse(p, 40.0f);
-    if (map == StatMap::Jam) { // Straßen nach Stau einfärben (nur nahe Straßenpunkte)
+    if (map == StatMap::Jam) { // Stau: zeichnet main.cpp als Bänder auf den Spuren (scharf); hier nur Ausnahme-Raster
+        return -1.0f;
+    }
+    if (false) {
         const int cx = static_cast<int>(std::floor(p.x / 6.0f));
         const int cz = static_cast<int>(std::floor(p.y / 6.0f));
         float jam = -1.0f;
@@ -1628,4 +1661,152 @@ float CityStats::transitShare() const {
     // Wert Nahverkehr 0.2 (keine Haltestelle) .. 1 (überall): bis zu 35 % fahren dann mit Bus und Bahn
     return std::clamp((m_average[static_cast<size_t>(Factor::Transit)] - 0.2f) / 0.8f, 0.0f, 1.0f) * 0.35f;
 }
+} // namespace tt
+
+// ===========================================================================
+// Bürger-Meldungen (Sprechblasen über Häusern)
+// ===========================================================================
+namespace tt {
+
+void CityStats::pushNote(glm::vec3 pos, NoteKind kind, NoteTopic topic, std::string text) {
+    CitizenNote n;
+    n.pos = pos;
+    n.text = std::move(text);
+    n.kind = kind;
+    n.topic = topic;
+    n.stamp = m_clock;
+    m_topicLast[static_cast<size_t>(topic)] = m_clock;
+    // höchstens 6 Blasen gleichzeitig: die älteste macht Platz
+    if (m_notes.size() >= 6) {
+        m_notes.erase(m_notes.begin());
+    }
+    m_notes.push_back(n);
+    m_noteLog.insert(m_noteLog.begin(), n);
+    if (m_noteLog.size() > 40) {
+        m_noteLog.pop_back();
+    }
+}
+
+void CityStats::pushNoteNear(glm::vec2 p, NoteKind kind, NoteTopic topic, std::string text) {
+    const HouseStats* best = nullptr;
+    float bestD = 1e30f;
+    for (const HouseStats& h : m_houses) {
+        const float d = glm::distance(h.center, p);
+        if (d < bestD) {
+            bestD = d;
+            best = &h;
+        }
+    }
+    const glm::vec3 pos = best != nullptr && bestD < 60.0f ? glm::vec3(best->center.x, best->topY + 2.5f, best->center.y)
+                                                          : glm::vec3(p.x, (best != nullptr ? best->topY : 8.0f) + 2.5f, p.y);
+    pushNote(pos, kind, topic, std::move(text));
+}
+
+void CityStats::updateNotes(float dt) {
+    for (CitizenNote& n : m_notes) {
+        n.age += dt;
+    }
+    std::erase_if(m_notes, [](const CitizenNote& n) { return n.age > kNoteLife; });
+    if (m_houses.empty()) {
+        return;
+    }
+    const auto rnd = [this]() {
+        m_noteSeed = m_noteSeed * 1664525u + 1013904223u;
+        return static_cast<float>((m_noteSeed >> 8) & 0xffffu) / 65536.0f;
+    };
+    const auto ready = [this](NoteTopic t, float gap) {
+        const float last = m_topicLast[static_cast<size_t>(t)];
+        return last <= 0.0f || m_clock - last >= gap;
+    };
+    const auto above = [](const HouseStats& h) { return glm::vec3(h.center.x, h.topY + 2.5f, h.center.y); };
+
+    // --- Einwohner-Rekord (je 100) ---
+    if (m_recordPop < 0) {
+        m_recordPop = m_population > 0 ? m_population / 100 * 100 : -1;
+    } else if (m_population >= std::max(100, m_recordPop + 100)) {
+        m_recordPop = m_population / 100 * 100;
+        const HouseStats& h = m_houses[static_cast<size_t>(rnd() * static_cast<float>(m_houses.size())) % m_houses.size()];
+        pushNote(above(h), NoteKind::Event, NoteTopic::Record, "Wir sind jetzt " + std::to_string(m_recordPop) + " Einwohner!");
+    }
+
+    // --- Beschwerden: ein unzufriedenes Haus meldet sich ---
+    m_noteTimer -= dt;
+    if (m_noteTimer <= 0.0f) {
+        m_noteTimer = 14.0f + rnd() * 10.0f;
+        struct Pick {
+            const HouseStats* house = nullptr;
+            NoteTopic topic = NoteTopic::Noise;
+            const char* text = "";
+            float score = 1.0f; // je kleiner, desto dringender
+        } pick;
+        const auto consider = [&](const HouseStats& h, NoteTopic t, float value, float limit, const char* a, const char* b) {
+            if (value >= limit || !ready(t, 50.0f) || value >= pick.score) {
+                return;
+            }
+            pick = {&h, t, rnd() < 0.5f ? a : b, value};
+        };
+        const double taxOver = m_taxes[0] - kDefaultTax;
+        for (int i = 0; i < 14; ++i) {
+            const HouseStats& h = m_houses[static_cast<size_t>(rnd() * static_cast<float>(m_houses.size())) % m_houses.size()];
+            if (h.residents <= 0) {
+                continue;
+            }
+            const auto f = [&](Factor x) { return h.factors[static_cast<size_t>(x)]; };
+            if (!h.supplied) {
+                consider(h, rnd() < 0.5f ? NoteTopic::Power : NoteTopic::Water, 0.05f, 0.5f, "Kein Strom seit Stunden!",
+                         "Aus der Leitung kommt kein Wasser!");
+            }
+            consider(h, NoteTopic::Noise, f(Factor::Quiet), 0.3f, "Zu laut hier!", "Der L\xc3\xa4rm macht mich verr\xc3\xbc" "ckt!");
+            consider(h, NoteTopic::Garbage, f(Factor::Clean), 0.3f, "Der M\xc3\xbcll stinkt!", "Hier riecht's nach Fabrik.");
+            consider(h, NoteTopic::Jobs, f(Factor::Jobs), 0.3f, "Ich finde keine Arbeit.", "Gibt's hier keine Jobs?");
+            if (h.kids > 0) {
+                consider(h, NoteTopic::School, f(Factor::Education), 0.25f, "Keine Schule f\xc3\xbcr unsere Kinder!",
+                         "Der Schulweg ist viel zu weit.");
+            }
+            consider(h, NoteTopic::Safety, f(Factor::Safety), 0.22f, "Ich f\xc3\xbchle mich hier nicht sicher.", "Wo bleibt die Polizei?");
+            consider(h, NoteTopic::Health, f(Factor::Health), 0.22f, "Kein Arzt weit und breit.", "Wir brauchen ein Krankenhaus!");
+            consider(h, NoteTopic::Nature, f(Factor::Nature), 0.15f, "Hier gibt's gar kein Gr\xc3\xbcn.", "Ein Park w\xc3\xa4re sch\xc3\xb6n.");
+            if (taxOver > 2.5) {
+                consider(h, NoteTopic::Taxes, 0.3f - static_cast<float>(taxOver) * 0.02f, 0.3f, "Die Steuern sind zu hoch!",
+                         "So viel Steuern? Ich zieh weg!");
+            }
+        }
+        if (pick.house != nullptr) {
+            pushNote(above(*pick.house), NoteKind::Complaint, pick.topic, pick.text);
+        }
+    }
+
+    // --- Warnungen der Stadt ---
+    m_warnTimer -= dt;
+    if (m_warnTimer <= 0.0f) {
+        m_warnTimer = 30.0f;
+        const HouseStats& any = m_houses[static_cast<size_t>(rnd() * static_cast<float>(m_houses.size())) % m_houses.size()];
+        const AgeInfo& ai = m_ageInfo;
+        if (!m_sandbox && m_money < 2000.0 && m_incomePerMin < m_expensePerMin && ready(NoteTopic::Money, 120.0f)) {
+            pushNote(above(any), NoteKind::Warning, NoteTopic::Money, "Die Stadtkasse ist fast leer!");
+        } else if (ai.deaths > 0 && ai.graves == 0 && ready(NoteTopic::Graves, 150.0f)) {
+            pushNote(above(any), NoteKind::Warning, NoteTopic::Graves, "Wir brauchen einen Friedhof!");
+        } else if (ai.graves > 0 && ai.gravesUsed >= ai.graves && ready(NoteTopic::Graves, 150.0f)) {
+            if (m_hasCemetery) {
+                pushNoteNear(m_cemeteryPos, NoteKind::Warning, NoteTopic::Graves, "Der Friedhof ist voll!");
+            } else {
+                pushNote(above(any), NoteKind::Warning, NoteTopic::Graves, "Der Friedhof ist voll!");
+            }
+        } else if (m_shops > 0 && m_goods < 0.4f && ready(NoteTopic::Goods, 150.0f)) {
+            const HouseStats* shop = nullptr;
+            for (const HouseStats& h : m_houses) {
+                if (h.shop) {
+                    shop = &h;
+                    break;
+                }
+            }
+            pushNote(above(shop != nullptr ? *shop : any), NoteKind::Warning, NoteTopic::Goods, "Den L\xc3\xa4" "den gehen die Waren aus!");
+        } else if (ai.kids > 10 && ai.kids > ai.schoolSeats && ready(NoteTopic::Seats, 150.0f)) {
+            pushNote(above(any), NoteKind::Warning, NoteTopic::Seats, "Es fehlen Schulpl\xc3\xa4tze!");
+        } else if (ai.seniors > 10 && ai.seniors > ai.careSeats * 3 && ready(NoteTopic::Care, 150.0f)) {
+            pushNote(above(any), NoteKind::Warning, NoteTopic::Care, "Es fehlen Pflegepl\xc3\xa4tze f\xc3\xbcr die Alten!");
+        }
+    }
+}
+
 } // namespace tt

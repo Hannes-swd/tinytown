@@ -537,6 +537,8 @@ def make_pickup(name):
         p.box("Metall", s * (hw - 0.05), wf + r + 0.12, zb - 0.06, s * (hw + 0.06), wr - r - 0.12, zb - 0.02)
     _axle(p, hw, wf, r, 0.27, "steel", inset=0.0)
     _axle(p, hw, wr, r, 0.27, "steel", inset=0.0)
+    _CAR_DOORS.append(dict(name=name, hw_fn=hw_fn, gwf=gwf, y0=y_a + 0.08, y1=-0.28, zb=zb, belt=belt, roof=roof,
+                           y_a=y_a, y_a2=y_a2, y_c=y_c, y_c2=y_c2))
     _VEHICLE_INFO.append((name, length, width, light_z))
     return p.build(bevel=0.012)
 
@@ -622,6 +624,8 @@ def make_classic(name):
     p.box("Reifen", -(hw - 0.15), wf, 0.16, hw - 0.15, wr, zb + 0.04)
     _axle(p, hw, wf, r, 0.2, "classic", inset=0.06)
     _axle(p, hw, wr, r, 0.2, "classic", inset=0.06)
+    _CAR_DOORS.append(dict(name=name, hw_fn=hw_fn, gwf=gwf, y0=-0.55, y1=0.30, zb=zb, belt=belt, roof=roof,
+                           y_a=y_a, y_a2=y_a2, y_c=y_c, y_c2=y_c2))
     _VEHICLE_INFO.append((name, length, width, light_z))
     return p.build(bevel=0.012)
 
@@ -715,6 +719,11 @@ def make_van(name, ambulance=False):
     p.box("Reifen", -(hw - 0.12), wf + r, 0.18, hw - 0.12, wr - r, zb + 0.02)
     _axle(p, hw, wf, r, 0.24, "steel")
     _axle(p, hw, wr, r, 0.24, "steel")
+    _dy0 = -2.05 if not ambulance else -2.3
+    _gx = hw_fn(-1.3, 1.6)
+    _wy0 = -1.92 if not ambulance else -2.10   # Vorderkante Seitenfenster
+    _CAR_DOORS.append(dict(name=name, hw_fn=hw_fn, gwf=lambda z, _gx=_gx: _gx, y0=_dy0, y1=cab_end, zb=zb, belt=1.26,
+                           roof=1.975, y_a=_wy0 - 0.05, y_a2=_wy0 - 0.05, y_c=cab_end + 1.0, y_c2=cab_end + 1.0))
     _VEHICLE_INFO.append((name, length, width, light_z))
     return p.build(bevel=0.015)
 
@@ -774,6 +783,9 @@ def _truck_cab(p, yf, hw, zb, cab_len, top, light_z, crew=False, beacon=None):
     if beacon:
         for s in (-1, 1):
             _beacon(p, s * (hw - 0.3), yf + 0.45, top + 0.03, beacon)
+    _CAR_DOORS.append(dict(name=p.name, hw_fn=cab_hw, gwf=lambda z, _hw=hw: _hw, y0=yf + 0.20, y1=door_end, zb=zb,
+                           belt=zw0 + 0.02, roof=zw1 - 0.025, y_a=yf + 0.12, y_a2=yf + 0.12, y_c=door_end + 1.0,
+                           y_c2=door_end + 1.0))
     return y1
 
 

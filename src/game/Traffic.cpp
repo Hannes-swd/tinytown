@@ -1993,7 +1993,7 @@ void Traffic::park(const Vehicle& v) {
     }
     m_parked.push_back(q);
     // Pkw am Bordstein: jemand steigt aus (die Leute entscheiden, ob sie das zeigen)
-    if (!q.mission && !q.inLane && (q.kind == VehicleKind::Car || q.kind == VehicleKind::Van)) {
+    if (!q.mission && !q.inLane && q.kind != VehicleKind::Bus) {
         DoorEvent e;
         e.car = q.id;
         e.arrive = true;
@@ -2568,7 +2568,7 @@ bool Traffic::tryDepart(bool boardedOnly) {
         Parked& w = m_parked[k];
         // Im Blickfeld: erst kommt der Fahrer aus dem Haus und steigt ein (höchstens 90 s warten)
         if (w.driver == 0 && !w.mission && !w.inLane && w.unseen <= 0.0f &&
-            (w.kind == VehicleKind::Car || w.kind == VehicleKind::Van)) {
+            w.kind != VehicleKind::Bus) {
             DoorEvent e;
             e.car = w.id;
             e.arrive = false;
@@ -3307,7 +3307,7 @@ void Traffic::step(float dt) {
         }
 
         // Hindernis voraus: Fahrzeug, Haltelinie oder Ziel
-        float vLimit = cur.limit * v.speedFactor;
+        float vLimit = cur.limit * v.speedFactor * m_weatherSpeed;
         if (v.yielding || v.pull > 0.3f) {
             vLimit = std::min(vLimit, 6.0f * (1.0f - v.pull) + 0.05f); // Rettungsgasse: am Rand anhalten
         }
@@ -3320,7 +3320,7 @@ void Traffic::step(float dt) {
             const int si = v.route[k];
             const Seg& S = m_segs[static_cast<size_t>(si)];
             if (k > v.ri) {
-                vLimit = std::min(vLimit, std::sqrt(S.limit * S.limit * v.speedFactor * v.speedFactor +
+                vLimit = std::min(vLimit, std::sqrt(S.limit * S.limit * v.speedFactor * v.speedFactor * m_weatherSpeed * m_weatherSpeed +
                                                     2.0f * kComfortBrake * std::max(ahead, 0.0f)));
                 if (S.connector && !isGranted(v, si)) {
                     const float g = ahead - 0.3f;
@@ -4717,6 +4717,27 @@ std::vector<std::pair<glm::vec2, float>> Traffic::jamSamples() const {
         for (size_t k = 0; k < s.pts.size(); ++k) {
             out.emplace_back(s.pts[k], m_jam[i]);
         }
+    }
+    return out;
+}
+} // namespace tt
+
+namespace tt {
+std::vector<Traffic::JamLane> Traffic::jamLanes() const {
+    std::vector<JamLane> out;
+    for (size_t i = 0; i < m_segs.size() && i < m_jam.size(); ++i) {
+        const Seg& s = m_segs[i];
+        if (s.pts.size() < 2 || s.heights.empty()) {
+            continue;
+        }
+        JamLane l;
+        l.jam = s.connector ? (s.from >= 0 && static_cast<size_t>(s.from) < m_jam.size() ? m_jam[static_cast<size_t>(s.from)] : 0.0f)
+                            : m_jam[i];
+        for (size_t k = 0; k < s.pts.size(); ++k) {
+            const size_t hk = s.heights.size() == s.pts.size() ? k : k * (s.heights.size() - 1) / (s.pts.size() - 1);
+            l.pts.emplace_back(s.pts[k].x, s.heights[hk], s.pts[k].y);
+        }
+        out.push_back(std::move(l));
     }
     return out;
 }

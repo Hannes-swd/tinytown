@@ -17,6 +17,7 @@
 #include "render/VkCheck.h"
 #include "render/VulkanContext.h"
 #include "ui/Icons.h"
+#include "audio/Audio.h"
 
 #include <SDL3/SDL.h>
 #include <glm/gtc/constants.hpp>
@@ -44,6 +45,7 @@ constexpr float kBarHeight = 150.0f;
 constexpr float kCatSize = 48.0f;  // Kategorie-Knopf in der Leiste
 constexpr float kToolSize = 44.0f; // Werkzeug-Knopf in der aufgeklappten Reihe
 ImFont* g_fontBold = nullptr;
+ImFont* g_fontTitle = nullptr;
 
 // Die Swapchain ist sRGB: die Grafikkarte wandelt beim Schreiben linear -> sRGB um.
 // Deshalb hier gewohnte sRGB-Farbwerte vorher in lineare Werte umrechnen.
@@ -140,6 +142,9 @@ bool iconButton(const char* id, Icon icon, bool on, float size, const char* tip,
     drawIcon(d, icon, ImVec2(p.x + size * 0.5f, p.y + size * 0.5f), size * 0.5f, fg);
     if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)) {
         tooltip(tip, detail);
+    }
+    if (pressed) {
+        playSfx(Sfx::Click);
     }
     return pressed;
 }
@@ -269,19 +274,7 @@ Ui::Ui(SDL_Window* window, VulkanContext& ctx, VkFormat depthFormat) : m_ctx(ctx
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr; // keine imgui.ini anlegen
 
-    // Schrift: Segoe UI (Windows) normal + halbfett für Überschriften, sonst eingebaute Schrift
-    const char* fontPath = "C:/Windows/Fonts/segoeui.ttf";
-    const char* boldPath = "C:/Windows/Fonts/seguisb.ttf";
-    // Latein-1 (Umlaute) + Gedankenstrich/Anführungszeichen + Euro-Zeichen
-    static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x2013, 0x201E, 0x2022, 0x2022, 0x20AC, 0x20AC, 0x2212, 0x2212, 0x221E, 0x221E, 0};
-    if (std::filesystem::exists(fontPath)) {
-        io.Fonts->AddFontFromFileTTF(fontPath, 18.0f, nullptr, kRanges);
-    } else {
-        io.Fonts->AddFontDefault();
-    }
-    if (std::filesystem::exists(boldPath)) {
-        g_fontBold = io.Fonts->AddFontFromFileTTF(boldPath, 19.0f, nullptr, kRanges);
-    }
+    loadFonts(1.0f);
     applyStyle();
 
     // Eigener kleiner Descriptor-Pool für ImGui (Schrift-Textur)
@@ -375,8 +368,50 @@ void Ui::applyStyle() {
     style.PopupBorderSize = 1.0f;
 }
 
+// Schriften in der Pixelgröße der eingestellten UI-Größe bauen (scharf), angezeigt in logischer Größe
+void Ui::loadFonts(float scale) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->Clear();
+    // Schrift: Segoe UI (Windows) normal + halbfett für Überschriften, sonst eingebaute Schrift
+    const char* fontPath = "C:/Windows/Fonts/segoeui.ttf";
+    const char* boldPath = "C:/Windows/Fonts/seguisb.ttf";
+    // Latein-1 (Umlaute) + Gedankenstrich/Anführungszeichen + Euro-Zeichen + Multiplikation/Unendlich
+    static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x2013, 0x201E, 0x2022, 0x2022, 0x20AC, 0x20AC, 0x2212, 0x2212, 0x221E, 0x221E, 0};
+    if (std::filesystem::exists(fontPath)) {
+        io.Fonts->AddFontFromFileTTF(fontPath, 18.0f * scale, nullptr, kRanges);
+    } else {
+        io.Fonts->AddFontDefault();
+    }
+    g_fontBold = nullptr;
+    g_fontTitle = nullptr;
+    if (std::filesystem::exists(boldPath)) {
+        g_fontBold = io.Fonts->AddFontFromFileTTF(boldPath, 19.0f * scale, nullptr, kRanges);
+        g_fontTitle = io.Fonts->AddFontFromFileTTF(boldPath, 76.0f * scale, nullptr, kRanges); // Titel im Hauptmenü
+    }
+    io.FontGlobalScale = 1.0f / scale;
+    m_fontScale = scale;
+}
+
+void Ui::setUiScale(float scale) { m_uiScale = std::clamp(scale, 0.75f, 1.6f); }
+
 bool Ui::processEvent(const SDL_Event& event) {
-    ImGui_ImplSDL3_ProcessEvent(&event);
+    if (m_uiScale != 1.0f) { // Oberfläche vergrößert: Mauskoordinaten in logische Punkte umrechnen
+        SDL_Event e = event;
+        const float k = 1.0f / m_uiScale;
+        if (e.type == SDL_EVENT_MOUSE_MOTION) {
+            e.motion.x *= k;
+            e.motion.y *= k;
+        } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+            e.button.x *= k;
+            e.button.y *= k;
+        } else if (e.type == SDL_EVENT_MOUSE_WHEEL) {
+            e.wheel.mouse_x *= k;
+            e.wheel.mouse_y *= k;
+        }
+        ImGui_ImplSDL3_ProcessEvent(&e);
+    } else {
+        ImGui_ImplSDL3_ProcessEvent(&event);
+    }
     const ImGuiIO& io = ImGui::GetIO();
     switch (event.type) {
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -393,10 +428,31 @@ bool Ui::processEvent(const SDL_Event& event) {
 bool Ui::wantsMouse() const { return ImGui::GetIO().WantCaptureMouse; }
 
 void Ui::beginFrame() {
+    if (m_uiScale != m_fontScale) { // UI-Größe geändert: Schrift neu bauen
+        vkDeviceWaitIdle(m_ctx.device());
+        loadFonts(m_uiScale);
+        ImGui_ImplVulkan_DestroyFontsTexture();
+        ImGui_ImplVulkan_CreateFontsTexture();
+    }
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
+    if (m_uiScale != 1.0f) { // logische Fläche kleiner, Grafikkarte zeichnet sie auf das ganze Fenster
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize.x /= m_uiScale;
+        io.DisplaySize.y /= m_uiScale;
+        io.DisplayFramebufferScale.x *= m_uiScale;
+        io.DisplayFramebufferScale.y *= m_uiScale;
+        float mx = 0.0f, my = 0.0f;
+        if (SDL_GetMouseFocus()) {
+            SDL_GetMouseState(&mx, &my);
+            io.AddMousePosEvent(mx / m_uiScale, my / m_uiScale);
+        }
+    }
     ImGui::NewFrame();
 }
+
+ImFont* uiBoldFont() { return g_fontBold; }
+ImFont* uiTitleFont() { return g_fontTitle; }
 
 namespace {
 
@@ -480,6 +536,9 @@ bool cardButton(const char* id, ImVec4 dot, const char* text) {
     d->AddCircleFilled(ImVec2(p.x + 20.0f, p.y + h * 0.5f), 7.0f, ImGui::GetColorU32(dot), 16);
     d->AddText(ImVec2(p.x + 36.0f, p.y + (h - ImGui::GetTextLineHeight()) * 0.5f), ImGui::GetColorU32(kInk), text);
     drawIcon(d, Icon::Up, ImVec2(p.x + w - 20.0f, p.y + h * 0.5f), 14.0f, ImGui::GetColorU32(hov ? kAccent : kMuted));
+    if (pressed) {
+        playSfx(Sfx::Click);
+    }
     return pressed;
 }
 
@@ -1429,6 +1488,9 @@ bool pillButton(const char* id, const char* text, bool on, float w, float h, con
     if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
         tooltip(tip);
     }
+    if (pressed) {
+        playSfx(Sfx::Click);
+    }
     return pressed;
 }
 
@@ -2002,7 +2064,7 @@ void Ui::openCategory(int index) {
 }
 
 void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, TimeOfDay& time, bool& autoGrow,
-                   float& snowfall) {
+                   int& weatherMode, int weatherNow) {
     buildSelectionPanel(tools, lots);
     buildTrafficPanel(tools);
     buildSavePanel();
@@ -2709,21 +2771,29 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
         next();
         vSeparator(kToolSize);
         firstTool = true;
-        centered(26.0f, [&] {
-            const ImVec2 p = ImGui::GetCursorScreenPos();
-            ImGui::Dummy(ImVec2(26.0f, 26.0f));
-            drawIcon(ImGui::GetWindowDrawList(), Icon::Snow, ImVec2(p.x + 13.0f, p.y + 13.0f), 22.0f,
-                     ImGui::GetColorU32(snowfall <= 0.01f ? kMuted : kInk));
-        });
-        centered(sliderH, [&] {
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f));
-            ImGui::SetNextItemWidth(120.0f);
-            ImGui::SliderFloat("##snow", &snowfall, 0.0f, 1.0f, "");
-            ImGui::PopStyleVar();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
-                tooltip("Schneefall", snowfall <= 0.01f ? "aus" : nullptr);
+        // Wetter: automatisch wechseln oder eine Wetterlage fest einstellen
+        {
+            static const char* kNames[4] = {"Klar", "Bewölkt, leichter Schnee", "Nebel", "Schneesturm"};
+            const int now = std::clamp(weatherNow, 0, 3);
+            char autoDetail[96];
+            std::snprintf(autoDetail, sizeof(autoDetail), "Wetter wechselt von selbst  ·  jetzt: %s", kNames[now]);
+            if (tool("##wauto", Icon::Auto, weatherMode < 0, "Wetter automatisch", autoDetail)) {
+                weatherMode = -1;
             }
-        });
+            static const Icon kIcons[4] = {Icon::Sun, Icon::WeatherCloud, Icon::WeatherFog, Icon::WeatherStorm};
+            static const char* kDetails[4] = {
+                "Sonne, keine Flocken  ·  Leute zufriedener, Solarstrom voll",
+                "Grauer Himmel, sanfter Schneefall  ·  Autos etwas langsamer",
+                "Dichter Nebel  ·  Autos langsam, mehr Unfälle, wenig Solar- und Windstrom",
+                "Viel Schnee im Wind  ·  kaum Leute draußen, Autos langsam, viele Unfälle, Windstrom stark"};
+            for (int i = 0; i < 4; ++i) {
+                char id[16];
+                std::snprintf(id, sizeof(id), "##w%d", i);
+                if (tool(id, kIcons[i], weatherMode == i, kNames[i], kDetails[i])) {
+                    weatherMode = weatherMode == i ? -1 : i; // nochmal = wieder automatisch
+                }
+            }
+        }
         next();
         vSeparator(kToolSize);
         firstTool = true;
@@ -2764,6 +2834,8 @@ ImDrawData* Ui::endFrame() {
 // Grundstück zeichnen: Symbol "Garten-Bauplatz" auf den gestrichelten Flächen der Vorschau
 // ---------------------------------------------------------------------------
 void Ui::drawPreviewSlots(const BuildTools& tools, const Camera& camera, float windowW, float windowH) {
+    windowW /= m_uiScale; // vergrößerte Oberfläche: in logischen Punkten rechnen
+    windowH /= m_uiScale;
     const glm::mat4 viewProj = cameraProjection(camera, windowW / windowH) * cameraView(camera);
     ImDrawList* draw = ImGui::GetBackgroundDrawList(); // über der Szene, unter Menü und Fenstern
     const ImU32 black = ImGui::GetColorU32(kBlack);
@@ -2810,6 +2882,8 @@ void Ui::drawPreviewSlots(const BuildTools& tools, const Camera& camera, float w
 // ---------------------------------------------------------------------------
 void Ui::buildGardenMarkers(BuildTools& tools, LotCollection& lots, const Camera& camera, float windowW,
                             float windowH) {
+    windowW /= m_uiScale; // vergrößerte Oberfläche: in logischen Punkten rechnen
+    windowH /= m_uiScale;
     if (tools.tool() == Tool::Lot && windowW > 0.0f && windowH > 0.0f) {
         m_gardenLot = 0;
         drawPreviewSlots(tools, camera, windowW, windowH);
@@ -3105,6 +3179,8 @@ void Ui::buildGardenMarkers(BuildTools& tools, LotCollection& lots, const Camera
 // ---------------------------------------------------------------------------
 void Ui::drawEmergencies(const BuildTools& tools, const LotCollection& lots, const Camera& camera, float windowW,
                          float windowH) {
+    windowW /= m_uiScale; // vergrößerte Oberfläche: in logischen Punkten rechnen
+    windowH /= m_uiScale;
     if (!m_emergency || windowW <= 0.0f || windowH <= 0.0f) {
         return;
     }
@@ -3217,6 +3293,8 @@ void Ui::drawEmergencies(const BuildTools& tools, const LotCollection& lots, con
 // ---------------------------------------------------------------------------
 void Ui::drawUtilities(const BuildTools& tools, const RoadNetwork& roads, const Camera& camera, float windowW,
                        float windowH) {
+    windowW /= m_uiScale; // vergrößerte Oberfläche: in logischen Punkten rechnen
+    windowH /= m_uiScale;
     if (!m_utilities || windowW <= 0.0f || windowH <= 0.0f) {
         return;
     }
@@ -3402,6 +3480,8 @@ void Ui::drawUtilities(const BuildTools& tools, const RoadNetwork& roads, const 
 // Stadtwerte: Anzeige oben, Legende der Karte, Gesichter über Häusern
 // ---------------------------------------------------------------------------
 void Ui::drawWalkHud(bool lampOn, bool running, float windowW, float windowH) {
+    windowW /= m_uiScale; // vergrößerte Oberfläche: in logischen Punkten rechnen
+    windowH /= m_uiScale;
     ImDrawList* draw = ImGui::GetForegroundDrawList();
     // Fadenkreuz: kleiner Punkt mit Ring
     const ImVec2 c(windowW * 0.5f, windowH * 0.5f);
@@ -3446,6 +3526,8 @@ void Ui::drawWalkHud(bool lampOn, bool running, float windowW, float windowH) {
 }
 
 void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
+    windowW /= m_uiScale; // vergrößerte Oberfläche: in logischen Punkten rechnen
+    windowH /= m_uiScale;
     if (!m_stats || windowW <= 0.0f || windowH <= 0.0f) {
         return;
     }
@@ -3605,12 +3687,21 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
                 m_historyOpen = !m_historyOpen;
             }
         }
+        // Bürger-Meldungen (Verlauf): sobald jemand etwas gesagt hat
+        if (!s.noteLog().empty()) {
+            ImGui::SameLine(0.0f, 4.0f);
+            if (iconButton("##notes", Icon::Speech, m_notesOpen, 28.0f, "Meldungen",
+                           "Was die Leute sagen: Beschwerden, Ereignisse und Warnungen.\nKlick auf eine Meldung zeigt das Haus.")) {
+                m_notesOpen = !m_notesOpen;
+            }
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(3);
 
     drawBudgetWindow();
     drawHistoryWindow();
+    drawNotesWindow();
 
     // ---- Buchungen unter der Stadtkasse ("−1.240 €" rot, "+300 €" grün), "Nicht genug Geld" ----
     {
@@ -3794,6 +3885,102 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
         draw->AddRectFilled(p0, p1, ImGui::GetColorU32(rgb(0.98f, 0.97f, 0.95f, alpha)), 10.0f);
         drawIcon(draw, Icon::People, ImVec2(p0.x + 7.0f + iconW * 0.5f, c.y), iconW, ImGui::GetColorU32(col));
         draw->AddText(bold, fs, ImVec2(p0.x + 7.0f + iconW + 4.0f, c.y - ts.y * 0.5f), ImGui::GetColorU32(col), text);
+    }
+    // ---- Bürger-Meldungen: Sprechblasen über Häusern (Klick: Kamera dorthin) ----
+    {
+        ImFont* font = ImGui::GetFont();
+        int idx = 0;
+        for (const CitizenNote& n : s.notes()) {
+            ++idx;
+            const float rise = std::min(n.age / 0.4f, 1.0f);
+            const glm::vec3 pos = n.pos + glm::vec3(0.0f, 1.5f * rise, 0.0f);
+            const float dist = glm::distance(pos, camera.eye);
+            if (dist > 700.0f) {
+                continue;
+            }
+            const glm::vec4 clip = viewProj * glm::vec4(pos, 1.0f);
+            if (clip.w <= 0.1f) {
+                continue;
+            }
+            const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+            if (std::abs(ndc.x) > 1.1f || std::abs(ndc.y) > 1.1f) {
+                continue;
+            }
+            const ImVec2 tip((ndc.x * 0.5f + 0.5f) * windowW, (ndc.y * 0.5f + 0.5f) * windowH);
+            const float alpha = std::clamp(std::min(n.age / 0.4f, (kNoteLife - n.age) / 1.5f), 0.0f, 1.0f);
+            const float fs = font->FontSize * std::clamp(160.0f / dist, 0.8f, 1.1f);
+            const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, n.text.c_str());
+            const float iconW = fs * 1.25f;
+            const float padX = 9.0f, padY = 6.0f, tail = 9.0f;
+            const float w = padX + iconW + 6.0f + ts.x + padX;
+            const float hgt = std::max(ts.y, iconW) + padY * 2.0f;
+            const ImVec2 p0(tip.x - w * 0.5f, tip.y - tail - hgt);
+            const ImVec2 p1(tip.x + w * 0.5f, tip.y - tail);
+            Icon icon = Icon::Speech;
+            switch (n.topic) {
+            case NoteTopic::Noise: icon = Icon::Noise; break;
+            case NoteTopic::Dirt:
+            case NoteTopic::Garbage: icon = Icon::Clean; break;
+            case NoteTopic::Power: icon = Icon::Bolt; break;
+            case NoteTopic::Water: icon = Icon::Drop; break;
+            case NoteTopic::Jobs: icon = Icon::Work; break;
+            case NoteTopic::School:
+            case NoteTopic::Seats: icon = Icon::School; break;
+            case NoteTopic::Taxes:
+            case NoteTopic::Money: icon = Icon::Coin; break;
+            case NoteTopic::Safety:
+            case NoteTopic::Crime: icon = Icon::Police; break;
+            case NoteTopic::Health:
+            case NoteTopic::Care: icon = Icon::Hospital; break;
+            case NoteTopic::Transit: icon = Icon::BusStop; break;
+            case NoteTopic::Nature: icon = Icon::TreeRound; break;
+            case NoteTopic::Fire: icon = Icon::Fire; break;
+            case NoteTopic::Baby:
+            case NoteTopic::MoveIn:
+            case NoteTopic::Record: icon = Icon::People; break;
+            case NoteTopic::Level:
+            case NoteTopic::NewBuilding: icon = Icon::Upgrade; break;
+            case NoteTopic::Graves: icon = Icon::Church; break;
+            case NoteTopic::Goods: icon = Icon::Van; break;
+            }
+            const ImVec4 accent = n.kind == NoteKind::Complaint ? rgb(0.82f, 0.30f, 0.22f, alpha)
+                                  : n.kind == NoteKind::Warning ? rgb(0.88f, 0.56f, 0.10f, alpha)
+                                                                : rgb(0.22f, 0.52f, 0.80f, alpha);
+            // unsichtbares Fenster über der Blase: fängt die Maus (Klick springt zum Haus)
+            char wid[32];
+            std::snprintf(wid, sizeof(wid), "##note%d", idx);
+            ImGui::SetNextWindowPos(p0);
+            ImGui::SetNextWindowSize(ImVec2(w, hgt + tail));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+            bool hovered = false;
+            if (ImGui::Begin(wid, nullptr,
+                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
+                                 ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus)) {
+                if (ImGui::InvisibleButton("##hit", ImVec2(w, hgt))) {
+                    m_jump = n.pos;
+                    m_hasJump = true;
+                }
+                hovered = ImGui::IsItemHovered();
+                if (hovered) {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                }
+            }
+            ImGui::End();
+            ImGui::PopStyleVar();
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+            const ImU32 paper = ImGui::GetColorU32(rgb(0.99f, 0.98f, 0.96f, alpha));
+            dl->AddRectFilled(ImVec2(p0.x + 1.0f, p0.y + 2.0f), ImVec2(p1.x + 1.0f, p1.y + 2.0f),
+                              IM_COL32(0, 0, 0, static_cast<int>(45 * alpha)), 11.0f);
+            dl->AddTriangleFilled(ImVec2(tip.x - 7.0f, p1.y - 1.0f), ImVec2(tip.x + 7.0f, p1.y - 1.0f), tip, paper);
+            dl->AddRectFilled(p0, p1, paper, 11.0f);
+            if (hovered) {
+                dl->AddRect(p0, p1, ImGui::GetColorU32(accent), 11.0f, 0, 1.5f);
+            }
+            dl->AddRectFilled(ImVec2(p0.x, p0.y + 5.0f), ImVec2(p0.x + 3.0f, p1.y - 5.0f), ImGui::GetColorU32(accent), 1.5f);
+            drawIcon(dl, icon, ImVec2(p0.x + padX + iconW * 0.5f, (p0.y + p1.y) * 0.5f), iconW, ImGui::GetColorU32(accent));
+            dl->AddText(font, fs, ImVec2(p0.x + padX + iconW + 6.0f, (p0.y + p1.y) * 0.5f - ts.y * 0.5f),
+                        ImGui::GetColorU32(rgb(0.20f, 0.20f, 0.22f, alpha)), n.text.c_str());
+        }
     }
 }
 
@@ -4005,6 +4192,8 @@ void Ui::drawHistoryWindow() {
 // ---------------------------------------------------------------------------
 void Ui::drawDistricts(BuildTools& tools, Districts& districts, const Camera& camera, float windowW, float windowH,
                        float viewDistance, const std::function<float(glm::vec2)>& ground) {
+    windowW /= m_uiScale; // vergrößerte Oberfläche: in logischen Punkten rechnen
+    windowH /= m_uiScale;
     const uint32_t sel = districts.get(tools.selectedDistrict()) ? tools.selectedDistrict() : 0;
     if (sel == 0 && tools.selectedDistrict() != 0) {
         tools.selectDistrict(0);
@@ -4025,7 +4214,15 @@ void Ui::drawDistricts(BuildTools& tools, Districts& districts, const Camera& ca
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
     ImFont* bold = g_fontBold ? g_fontBold : ImGui::GetFont();
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    for (const auto& [id, d] : districts.all()) {
+    // Kleinere Stadtteile zuerst: ihr Schild bleibt an seinem Platz, größere weichen aus
+    std::vector<uint32_t> order;
+    for (const auto& entry : districts.all()) {
+        order.push_back(entry.first);
+    }
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return districts.area(a) < districts.area(b); });
+    std::vector<std::pair<ImVec2, ImVec2>> placed; // schon gezeichnete Schilder
+    for (const uint32_t id : order) {
+        const District& d = *districts.get(id);
         const float alpha = (toolOn || id == sel) ? 1.0f : fade;
         if (alpha <= 0.01f) {
             continue;
@@ -4072,7 +4269,6 @@ void Ui::drawDistricts(BuildTools& tools, Districts& districts, const Camera& ca
         }
         const float size = std::clamp(30.0f * std::sqrt(std::max(districts.area(id), 1.0f)) / std::max(viewDistance, 40.0f), 26.0f, 56.0f);
         const ImVec2 ts = bold->CalcTextSizeA(size, FLT_MAX, 0.0f, d.name.c_str());
-        const ImVec2 tp(at.x - ts.x * 0.5f, at.y - ts.y * 0.5f);
         int ruleCount = 0;
         for (int b = 0; b < kDistrictRules; ++b) {
             ruleCount += (d.rules >> b) & 1;
@@ -4080,8 +4276,28 @@ void Ui::drawDistricts(BuildTools& tools, Districts& districts, const Camera& ca
         const float iconS = size * 0.8f;
         const float boxW = std::max(ts.x, static_cast<float>(ruleCount) * (iconS + 4.0f)) + 20.0f;
         const float boxH = ts.y + (ruleCount > 0 ? iconS + 6.0f : 0.0f) + 8.0f;
+        // Ausweichen: abwechselnd nach unten/oben versetzen, bis kein schon gezeichnetes Schild überdeckt wird
+        {
+            const float baseY = at.y;
+            for (int k = 0; k < 24; ++k) {
+                const float step = static_cast<float>((k + 1) / 2) * (boxH + 6.0f);
+                const float off = k == 0 ? 0.0f : (k % 2 == 1 ? step : -step);
+                const float y0 = baseY + off - ts.y * 0.5f - 4.0f;
+                bool hit = false;
+                for (const auto& [p0, p1] : placed) {
+                    hit = hit || (at.x - boxW * 0.5f < p1.x + 4.0f && at.x + boxW * 0.5f > p0.x - 4.0f &&
+                                  y0 < p1.y + 4.0f && y0 + boxH > p0.y - 4.0f);
+                }
+                if (!hit) {
+                    at.y = baseY + off;
+                    break;
+                }
+            }
+        }
+        const ImVec2 tp(at.x - ts.x * 0.5f, at.y - ts.y * 0.5f);
         const ImVec2 b0(at.x - boxW * 0.5f, tp.y - 4.0f);
         const ImVec2 b1(at.x + boxW * 0.5f, b0.y + boxH);
+        placed.emplace_back(b0, b1);
         draw->AddRectFilled(b0, b1, ImGui::GetColorU32(rgb(0.985f, 0.98f, 0.975f, 0.80f * alpha)), 8.0f);
         draw->AddRect(b0, b1, col, 8.0f, 0, id == sel ? 3.0f : 1.5f);
         draw->AddText(bold, size, tp, ImGui::GetColorU32(rgb(0.20f, 0.21f, 0.25f, alpha)), d.name.c_str());
@@ -4337,6 +4553,35 @@ void Ui::transitTray(BuildTools& tools, bool& firstTool) {
     if (remove != 0) {
         m_transit->removeLine(remove);
     }
+}
+
+// Verlauf der Bürger-Meldungen (Klick: Kamera zum Haus)
+void Ui::drawNotesWindow() {
+    if (!m_notesOpen || !m_stats) {
+        return;
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f + 230.0f, vp->WorkPos.y + 70.0f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(360.0f, 0.0f), ImGuiCond_Always);
+    ImGui::Begin("Meldungen", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    title("Meldungen");
+    const float now = m_stats->clock();
+    int i = 0;
+    for (const CitizenNote& n : m_stats->noteLog()) {
+        if (++i > 15) {
+            break;
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%s  (vor %.0f min)##n%d", n.text.c_str(), std::max(0.0f, (now - n.stamp) / 60.0f), i);
+        if (ImGui::Selectable(buf)) {
+            m_jump = n.pos;
+            m_hasJump = true;
+        }
+    }
+    ImGui::End();
 }
 
 } // namespace tt

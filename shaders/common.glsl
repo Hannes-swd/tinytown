@@ -13,6 +13,7 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 weather;     // xyz: Kameraziel (Mitte des Schneefalls), w: Schneefall-Stärke 0..1
     vec4 skyColor;    // rgb: Himmel/Dunst (linear), w: Dunst-Stärke
     vec4 view;        // x: Sichtweite um das Kameraziel (dort Übergang in den Dunst), y: Dunst-Bezugsentfernung, z: Schattenradius
+    vec4 climate;     // Wetter: x Wind 0..1, y Nebeldichte je Meter, z Bewölkung 0..1
     vec4 build[48];   // Bauanimation: je Baustelle (Mitte x/z, Achse x), (halbe Größe, Baukante y, Boden y); Anzahl in screen.w
 } scene;
 
@@ -42,6 +43,8 @@ vec3 applyWind(vec3 worldPos, vec3 base, float wind) {
     vec2 phase = base.xz * vec2(0.37, 0.29);
     vec2 sway = vec2(sin(t * 1.3 + phase.x) + 0.4 * sin(t * 2.9 + phase.y),
                      cos(t * 1.1 + phase.y) + 0.4 * cos(t * 3.3 + phase.x));
+    float storm = scene.climate.x;
+    sway = sway * (1.0 + storm * 1.5) + vec2(0.85, 0.35) * storm * 1.6; // Sturm: stärker und zur Windrichtung gebeugt
     worldPos.xz += sway * wind * h * h * 0.006;
     return worldPos;
 }

@@ -180,6 +180,16 @@ add_executable(TinyTown
     src/ui/Ui.cpp
     src/ui/Icons.h
     src/ui/Icons.cpp
+    src/ui/MainMenu.h
+    src/ui/MainMenu.cpp
+    src/game/Settings.h
+    src/game/Settings.cpp
+    src/audio/Audio.h
+    src/audio/Audio.cpp
+    src/audio/SoundSynth.cpp
+    src/audio/Soundscape.h
+    src/audio/Soundscape.cpp
+    src/audio/MiniaudioImpl.c
     src/render/VkCheck.h
     src/render/VmaImpl.cpp
     src/render/GpuResources.h
@@ -192,6 +202,11 @@ add_executable(TinyTown
 
 target_include_directories(TinyTown PRIVATE src)
 target_include_directories(TinyTown SYSTEM PRIVATE ${cgltf_SOURCE_DIR})
+# miniaudio (nur Dekoder für die Musik, public domain / MIT-0, liegt in external/)
+target_include_directories(TinyTown SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/external/miniaudio)
+if(MSVC)
+    set_source_files_properties(src/audio/MiniaudioImpl.c PROPERTIES COMPILE_OPTIONS "/W0")
+endif()
 target_link_libraries(TinyTown PRIVATE
     SDL3::SDL3-static
     vk-bootstrap::vk-bootstrap

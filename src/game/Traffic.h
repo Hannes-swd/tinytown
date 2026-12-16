@@ -165,6 +165,8 @@ public:
     void setBarrierClosed(std::vector<uint8_t> closed) { m_barrierClosed = std::move(closed); }
     // Spieler zu Fuß (Ego-Modus): Autos halten vor ihm an, wenn er auf ihrer Spur steht (nullopt = keiner)
     void setWalker(std::optional<glm::vec2> p);
+    // Wetter: Faktor aufs Tempo (Schnee, Nebel, Sturm = langsamer)
+    void setWeatherSpeed(float f) { m_weatherSpeed = f < 0.3f ? 0.3f : (f > 1.0f ? 1.0f : f); }
     // Ein-/Aussteigen (für People): ein abgestelltes Auto lässt jemanden aussteigen (arrive), ein Auto,
     // das losfahren will und gesehen wird, wartet auf seinen Fahrer (arrive = false) bis driverBoarded().
     // door = Tür auf der Bordsteinseite (Boden), forward = Fahrtrichtung.
@@ -187,6 +189,12 @@ public:
     void setTransitShare(float share) { m_transitShare = share < 0.0f ? 0.0f : (share > 0.9f ? 0.9f : share); }
     // Stau je Straßenstück (Mittel der letzten Minuten): Punkte auf den Spuren, 0 fließt .. 1 steht
     std::vector<std::pair<glm::vec2, float>> jamSamples() const;
+    // dasselbe als Spuren (mit Höhe) für die Stau-Karte; Kreuzungsbögen mit dem Stau der ankommenden Spur
+    struct JamLane {
+        std::vector<glm::vec3> pts;
+        float jam = 0.0f;
+    };
+    std::vector<JamLane> jamLanes() const;
     // Stadtteil-Regeln (Tempo 30, Durchfahrt verboten, Nachtruhe); nullptr = keine
     void setDistricts(const Districts* districts) { m_districts = districts; m_districtsFor = ~0u; }
     // Test: Fahrzeuge sofort verteilen (ohne langsames Einsetzen)
@@ -541,6 +549,7 @@ private:
     size_t m_barrierSegsFor = ~size_t(0);
     void buildBarrierStops();
     std::optional<glm::vec2> m_walker;
+    float m_weatherSpeed = 1.0f;
     std::vector<std::pair<int, float>> m_walkerOn; // Spuren, auf denen der Spieler steht (Segment, Lage entlang)
     void buildZebraStops(const RoadNetwork& roads);
     std::vector<std::vector<int>> m_groups;           // Gruppe -> Spuren (nach laneIndex)

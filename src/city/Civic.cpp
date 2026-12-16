@@ -1621,6 +1621,70 @@ void nursingHome(Frame& f, int level, int city, uint32_t seed) {
 }
 
 // --- Friedhof -----------------------------------------------------------------
+// Ein Grab: Einfassung aus schmalen Steinkanten, Beet, Grabzeichen (Stein, Kreuz, Obelisk, Platte), manchmal Licht und Buchs
+void grave(Frame& f, float x, float z, uint32_t seed, uint32_t k) {
+    const float r = rand01(seed, k);
+    const float v = rand01(seed, k + 77u);
+    const glm::vec3 kerb = hex("#a39d92");
+    const float hw = 0.36f, hl = 0.82f, zc = z + 0.45f;
+    // Einfassung (vier Kanten) und dunkles Beet
+    f.box(x - hw, zc, 0.04f, hl, 0.0f, 0.14f, kerb, Material::Stone);
+    f.box(x + hw, zc, 0.04f, hl, 0.0f, 0.14f, kerb, Material::Stone);
+    f.box(x, zc - hl, hw, 0.04f, 0.0f, 0.14f, kerb, Material::Stone);
+    f.box(x, zc + hl, hw, 0.04f, 0.0f, 0.14f, kerb, Material::Stone);
+    f.box(x, zc, hw - 0.04f, hl - 0.04f, 0.0f, 0.08f, hex("#4a4236"), Material::Gravel);
+    const glm::vec3 stone = v < 0.4f ? hex("#8e8a84") : (v < 0.7f ? hex("#4f4d4b") : hex("#cfc9bd"));
+    const float zs = z - 0.45f; // Kopfende
+    const int kind = static_cast<int>(r * 100.0f) % 5;
+    if (kind == 0 || kind == 1) {
+        // Stein mit runder Oberkante auf kleinem Sockel
+        const float h = 0.55f + v * 0.35f;
+        f.box(x, zs, 0.32f, 0.1f, 0.0f, 0.1f, kerb, Material::Stone);
+        f.box(x, zs, 0.26f, 0.06f, 0.1f, h, stone, Material::Stone);
+        f.beam(glm::vec3(x - 0.24f, h, zs), glm::vec3(x + 0.24f, h, zs), 0.12f, 0.12f, stone, Material::Stone);
+        f.box(x, zs - 0.065f, 0.14f, 0.01f, h * 0.45f, h * 0.75f, hex("#b8a46a"), Material::Metal); // Inschrift
+    } else if (kind == 2) {
+        // Kreuz (Holz oder Stein)
+        const bool wood = v < 0.5f;
+        const glm::vec3 c = wood ? hex("#5e4330") : stone;
+        const Material m = wood ? Material::Wood : Material::Stone;
+        f.box(x, zs, 0.05f, 0.05f, 0.0f, 1.05f, c, m);
+        f.box(x, zs, 0.24f, 0.05f, 0.68f, 0.78f, c, m);
+    } else if (kind == 3) {
+        // Kleiner Obelisk
+        f.box(x, zs, 0.16f, 0.16f, 0.0f, 0.12f, kerb, Material::Stone);
+        f.spire(x, 0.12f, zs, 0.11f, 1.1f + v * 0.4f, stone, Material::Stone, 4);
+    } else {
+        // Liegende Platte, schräg
+        f.box(x, zs + 0.15f, 0.28f, 0.22f, 0.08f, 0.2f, stone, Material::Stone);
+    }
+    // Grablicht (nachts rot) oder Buchs
+    if (rand01(seed, k + 13u) < 0.35f) {
+        f.box(x + 0.18f, zc - 0.25f, 0.05f, 0.05f, 0.08f, 0.22f, hex("#d8382c"), Material::Emissive);
+        if (rand01(seed, k + 19u) < 0.3f) {
+            f.light(f.world(x + 0.18f, 0.4f, zc - 0.25f), hex("#ff6a3a"), 1.6f, 1.0f, 1.0f);
+        }
+    } else if (rand01(seed, k + 17u) < 0.5f) {
+        f.dome(x - 0.15f, 0.06f, zc + 0.2f, 0.17f, hex("#2f4a2c"), Material::Needle);
+    }
+}
+
+// Gruft: Sockel, zwei Säulen, Giebeldach, dunkle Tür, Kreuz
+void graveCrypt(Frame& f, float x, float z, uint32_t seed) {
+    const glm::vec3 c = rand01(seed, 3u) < 0.5f ? hex("#bdb6a9") : hex("#8f8a82");
+    f.box(x, z, 0.75f, 0.95f, 0.0f, 0.18f, hex("#a39d92"), Material::Stone);
+    f.box(x, z + 0.15f, 0.62f, 0.75f, 0.18f, 1.75f, c, Material::Stone);
+    for (float s : {-1.0f, 1.0f}) {
+        f.cylinder(x + s * 0.5f, 0.18f, z - 0.66f, 0.08f, 1.57f, c * 1.05f, Material::Stone, 8);
+    }
+    f.box(x, z - 0.62f, 0.62f, 0.1f, 1.75f, 1.87f, c, Material::Stone);
+    f.beam(glm::vec3(x - 0.7f, 1.87f, z + 0.1f), glm::vec3(x, 2.25f, z + 0.1f), 1.85f, 0.08f, hex("#6d6f72"), Material::Copper);
+    f.beam(glm::vec3(x + 0.7f, 1.87f, z + 0.1f), glm::vec3(x, 2.25f, z + 0.1f), 1.85f, 0.08f, hex("#6d6f72"), Material::Copper);
+    f.box(x, z - 0.61f, 0.26f, 0.02f, 0.18f, 1.25f, hex("#2a2622"), Material::Metal);
+    f.box(x, z - 0.8f, 0.03f, 0.03f, 2.2f, 2.65f, c, Material::Stone);
+    f.box(x, z - 0.8f, 0.13f, 0.03f, 2.46f, 2.53f, c, Material::Stone);
+}
+
 void cemetery(Frame& f, int level, uint32_t seed) {
     const glm::vec3 wall = hex("#a8a196");
     // Mauer rundum mit Tor vorne
@@ -1658,12 +1722,11 @@ void cemetery(Frame& f, int level, uint32_t seed) {
                     parkTree(f, gx, z, seed, k, 0.8f);
                     continue;
                 }
-                const glm::vec3 stone = r < 0.5f ? hex("#8e8a84") : (r < 0.8f ? hex("#5c5a58") : hex("#c8c2b6"));
-                f.box(gx, z + 0.5f, 0.45f, 0.9f, -0.02f, 0.18f, hex("#6d6a60"), Material::Stone); // Grab
-                f.box(gx, z - 0.4f, 0.4f, 0.1f, 0.0f, 0.75f + r * 0.5f, stone, Material::Stone);  // Stein
-                if (r > 0.9f && level >= 3) {
-                    f.box(gx, z + 0.4f, 0.65f, 1.0f, 0.0f, 2.0f, hex("#9a948a"), Material::Stone); // Gruft
+                if (r > 0.93f && level >= 3) {
+                    graveCrypt(f, gx, z + 0.3f, seed + k);
+                    continue;
                 }
+                grave(f, gx, z, seed, k);
             }
         }
     }

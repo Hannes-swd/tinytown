@@ -5,6 +5,8 @@
 
 #include <glm/glm.hpp>
 
+#include <cmath>
+
 #include <cstdint>
 #include <map>
 #include <set>
@@ -99,6 +101,16 @@ public:
 
     // Test: Müll füllt sich f-mal so schnell
     void setGarbageRate(float f) { m_garbageRate = f; }
+    // Wetter: Faktoren auf Solar- und Windstrom (auf 0,1 gerundet; ändert sich das, wird neu verteilt)
+    void setWeather(float solar, float wind) {
+        const float s = std::round(solar * 10.0f) / 10.0f;
+        const float w = std::round(wind * 10.0f) / 10.0f;
+        if (s != m_solarFactor || w != m_windFactor) {
+            m_solarFactor = s;
+            m_windFactor = w;
+            m_weatherDirty = true;
+        }
+    }
     // Test: alle Tonnen auf diesen Stand
     void fillAll(float garbage);
     std::string report() const;
@@ -133,6 +145,9 @@ private:
     uint32_t m_meshVersion = 1;
     std::vector<uint8_t> m_pileLevels;          // grobe Müllberg-Stufe je Haus (Mesh neu bei Änderung)
     float m_garbageRate = 1.0f;
+    float m_solarFactor = 1.0f;
+    float m_windFactor = 1.0f;
+    bool m_weatherDirty = false;
     float m_dispatchTimer = 0.0f;
     float m_pileTimer = 0.0f;
     uint32_t m_random = 0x9E3779B9u;

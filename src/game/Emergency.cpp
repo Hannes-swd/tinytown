@@ -586,11 +586,18 @@ void Emergency::update(float dt, float now, LotCollection& lots, Traffic& traffi
     }
 
     // Neue Ereignisse: jedes Haus mit derselben kleinen Wahrscheinlichkeit
-    const float rate = static_cast<float>(m_houses) * kPerHouseRate * m_rateFactor;
+    // Wetter: Glatteis und schlechte Sicht machen Stürze und Unfälle häufiger (Anteil 0,28 der Ereignisse)
+    const float rate = static_cast<float>(m_houses) * kPerHouseRate * m_rateFactor * (0.72f + 0.28f * m_weatherRisk);
     const int maxEvents = 2 + m_houses / 50;
     if (rate > 0.0f && static_cast<int>(m_events.size()) < maxEvents && rndf() < rate * dt) {
-        static const float weights[] = {0.15f, 0.15f, 0.2f, 0.14f, 0.12f, 0.1f, 0.14f};
-        float r = rndf();
+        float weights[] = {0.15f, 0.15f, 0.2f, 0.14f, 0.12f, 0.1f, 0.14f};
+        weights[static_cast<int>(EventKind::IceFall)] *= m_weatherRisk;
+        weights[static_cast<int>(EventKind::CarCrash)] *= m_weatherRisk;
+        float sum = 0.0f;
+        for (float w : weights) {
+            sum += w;
+        }
+        float r = rndf() * sum;
         int k = 0;
         for (; k < static_cast<int>(EventKind::Count) - 1; ++k) {
             r -= weights[k];

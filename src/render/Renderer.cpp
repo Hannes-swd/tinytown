@@ -32,6 +32,7 @@ struct SceneUniforms {
     glm::vec4 weather;   // xyz = Kameraziel, w = Schneefall-Stärke
     glm::vec4 skyColor;  // rgb = Himmel/Dunst, w = Dunst-Stärke
     glm::vec4 view;      // x = Sichtweite um das Kameraziel, y = Dunst-Bezugsentfernung
+    glm::vec4 climate;   // Wetter: x Wind, y Nebeldichte je Meter, z Bewölkung
     glm::vec4 build[kMaxBuildSites * 2]; // Bauanimation (Anzahl in screen.w), siehe FrameParams::buildSites
 };
 
@@ -754,6 +755,7 @@ void Renderer::updateSceneUniforms(FrameData& frame, const FrameParams& params) 
     u.view = glm::vec4(params.viewRadius,
                        params.hazeFocus > 0.0f ? params.hazeFocus : glm::length(params.camera.target - params.camera.eye),
                        params.shadowRadius, 0.0f);
+    u.climate = glm::vec4(params.wind, params.fogDensity, params.cloud, params.windDrift);
     const size_t sites = std::min(params.buildSites.size() / 2, static_cast<size_t>(kMaxBuildSites));
     for (size_t i = 0; i < sites * 2; ++i) {
         u.build[i] = params.buildSites[i];
@@ -957,7 +959,9 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
     vkCmdBeginRendering(cmd, &shadowPass);
     setViewportAndScissor(cmd, m_shadowMap.extent);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_shadowPipeline);
-    drawObjects(cmd, objects, DrawPass::Solid);
+    if (params.shadows) {
+        drawObjects(cmd, objects, DrawPass::Solid);
+    }
     vkCmdEndRendering(cmd);
 
     transitionImage(cmd, m_shadowMap.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,

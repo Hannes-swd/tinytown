@@ -700,7 +700,7 @@ MeshData Railway::buildMesh(const RoadNetwork& roads) const {
             const bool road = onRoad(m);
             const float yTop = road ? roadY(m) : g + kRailY - 0.06f;
             if (!road) {
-                addOriented(mesh, m, dir, {d + 0.1f, yTop - g + 0.05f, 3.2f}, g - 0.05f, ballast, Material::Asphalt);
+                addOriented(mesh, m, dir, {d + 0.1f, yTop - g + 0.05f, 3.2f}, g - 0.05f, ballast, Material::CarPaint); // Schotter: ohne Schnee, sonst unsichtbar
                 for (float k = 0.3f; k < d; k += 0.65f) { // Schwellen
                     addOriented(mesh, a + dir * k, dir, {0.25f, 0.08f, 2.5f}, yTop - 0.02f, sleeper, Material::CarPaint);
                 }

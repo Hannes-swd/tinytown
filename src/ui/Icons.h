@@ -48,6 +48,13 @@ enum class Icon {
     Bus, BusStop, BusLine, BusDepot, Tram, Rails, Train,
     // Hauptgruppen der Leiste
     GroupTransport, GroupBuild, GroupLand, GroupPlan,
+    // Wetter
+    WeatherCloud, WeatherFog, WeatherStorm,
+    // Hauptmenü und Einstellungen
+    Gear, Power, Home, Music, Speaker, Ambience, Shadow, Eye, Monitor, Fullscreen, VSync, TextSize, Keyboard, Back,
+    SkipSong,
+    // Bürger-Meldungen (Sprechblase) und Warnung (Dreieck)
+    Speech, Warning,
 };
 
 // Symbol in ein Quadrat der Kantenlänge size um center zeichnen

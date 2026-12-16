@@ -27,7 +27,16 @@ public:
     void rebuild(glm::vec2 center, float radius, const Terrain& terrain, const LotCollection& lots,
                  std::span<const MeshData* const> meshes, const Kit& kit,
                  const std::vector<std::vector<InstanceData>>& perPiece);
-    bool valid() const { return m_terrain != nullptr; }
+    // Dasselbe verteilt auf mehrere Bilder: begin() richtet ein, step() arbeitet höchstens budgetMs
+    // und liefert true, wenn fertig. Die Daten (Meshes, perPiece) müssen bis dahin leben; ändern sie
+    // sich, neu mit begin() anfangen.
+    void begin(glm::vec2 center, float radius, const Terrain& terrain, const LotCollection& lots,
+               std::span<const MeshData* const> meshes, const Kit& kit,
+               const std::vector<std::vector<InstanceData>>& perPiece);
+    bool step(double budgetMs);
+    bool building() const { return m_building; }
+    void cancel() { m_building = false; m_jobMeshes.clear(); }
+    bool valid() const { return m_terrain != nullptr && !m_building; }
     glm::vec2 center() const { return m_center; }
     float radius() const { return m_radius; }
 
@@ -70,6 +79,12 @@ private:
     std::vector<float> m_groundEst; // grobe Bodenhöhe je Zelle (zum Aussortieren hoher Dreiecke)
     double m_buildMs = 0.0;
     double m_meshMs = 0.0;
+    // laufender Aufbau
+    bool m_building = false;
+    std::vector<const MeshData*> m_jobMeshes;
+    const Kit* m_jobKit = nullptr;
+    const std::vector<std::vector<InstanceData>>* m_jobPieces = nullptr;
+    size_t m_mi = 0, m_ti = 0, m_pi = 0, m_ii = 0;
 };
 
 // Spieler zu Fuß: Maus schaut, WASD geht, Shift rennt, Leertaste springt, L schaltet die Taschenlampe.

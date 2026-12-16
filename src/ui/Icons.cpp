@@ -1111,11 +1111,159 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
         p.arc(0.1f, -0.1f, 0.45f, 80.0f, 280.0f);
         p.poly({{0.4f, -0.8f}, {0.75f, -0.8f}, {0.4f, -0.45f}, {0.75f, -0.45f}}, false);
         break;
+    case Icon::WeatherCloud:
+        // Wolke mit Flocken
+        p.arc(-0.35f, -0.1f, 0.32f, 90.0f, 270.0f);
+        p.arc(0.05f, -0.3f, 0.42f, 190.0f, 350.0f);
+        p.arc(0.45f, -0.05f, 0.3f, 270.0f, 450.0f);
+        p.line(-0.35f, 0.22f, 0.45f, 0.25f);
+        p.fillCircle(-0.35f, 0.55f, 0.08f);
+        p.fillCircle(0.05f, 0.75f, 0.08f);
+        p.fillCircle(0.45f, 0.55f, 0.08f);
+        break;
+    case Icon::WeatherFog:
+        // Nebelschwaden
+        p.line(-0.8f, -0.5f, 0.5f, -0.5f);
+        p.line(-0.5f, -0.15f, 0.8f, -0.15f);
+        p.line(-0.8f, 0.2f, 0.6f, 0.2f);
+        p.line(-0.6f, 0.55f, 0.8f, 0.55f);
+        break;
+    case Icon::WeatherStorm:
+        // Wind-Schnörkel mit schrägen Flocken
+        p.line(-0.85f, -0.35f, 0.3f, -0.35f);
+        p.arc(0.3f, -0.6f, 0.25f, 90.0f, 360.0f);
+        p.line(-0.85f, 0.05f, 0.55f, 0.05f);
+        p.arc(0.55f, 0.3f, 0.25f, -90.0f, 180.0f);
+        p.line(-0.6f, 0.45f, -0.35f, 0.75f);
+        p.line(-0.15f, 0.45f, 0.1f, 0.75f);
+        break;
     case Icon::Claim:
         // zwei überlappende Flächen, Pfeil in die eine
         p.rect(-0.85f, -0.6f, 0.25f, 0.5f, 0.08f);
         p.rect(-0.25f, -0.2f, 0.85f, 0.85f, 0.08f);
         p.fillRect(-0.25f, -0.2f, 0.25f, 0.5f);
+        break;
+    case Icon::Gear:
+        // Zahnrad: Ring mit acht Zähnen
+        p.circle(0.0f, 0.0f, 0.52f);
+        p.circle(0.0f, 0.0f, 0.2f);
+        for (int i = 0; i < 8; ++i) { // Zähne als kleine Rechtecke
+            const float a = static_cast<float>(i) * kPi / 4.0f;
+            const float c = std::cos(a), s = std::sin(a);
+            const float t = 0.13f; // halbe Zahnbreite
+            p.fillPoly({{c * 0.5f - s * t, s * 0.5f + c * t}, {c * 0.84f - s * t, s * 0.84f + c * t},
+                        {c * 0.84f + s * t, s * 0.84f - c * t}, {c * 0.5f + s * t, s * 0.5f - c * t}});
+        }
+        break;
+    case Icon::Power:
+        // Ein/Aus: offener Ring mit Strich
+        p.arc(0.0f, 0.08f, 0.7f, -50.0f, 230.0f);
+        p.line(0.0f, -0.85f, 0.0f, -0.05f);
+        break;
+    case Icon::Home:
+        // Haus mit Tür (zurück zum Hauptmenü)
+        p.poly({{-0.8f, -0.05f}, {0.0f, -0.8f}, {0.8f, -0.05f}}, false);
+        p.poly({{-0.6f, -0.2f}, {-0.6f, 0.8f}, {0.6f, 0.8f}, {0.6f, -0.2f}}, false);
+        p.rect(-0.18f, 0.3f, 0.18f, 0.8f, 0.04f);
+        break;
+    case Icon::Music:
+        // zwei Achtelnoten mit Balken
+        p.fillCircle(-0.45f, 0.55f, 0.2f);
+        p.fillCircle(0.45f, 0.4f, 0.2f);
+        p.line(-0.28f, 0.55f, -0.28f, -0.6f);
+        p.line(0.62f, 0.4f, 0.62f, -0.75f);
+        p.d->AddQuadFilled(p.P(-0.32f, -0.6f), p.P(0.66f, -0.75f), p.P(0.66f, -0.5f), p.P(-0.32f, -0.35f), p.col);
+        break;
+    case Icon::Speaker:
+        // Lautsprecher mit Schallbögen (Geräusche)
+        p.fillPoly({{-0.85f, -0.25f}, {-0.45f, -0.25f}, {-0.45f, 0.25f}, {-0.85f, 0.25f}});
+        p.fillPoly({{-0.45f, -0.25f}, {0.05f, -0.7f}, {0.05f, 0.7f}, {-0.45f, 0.25f}});
+        p.arc(0.05f, 0.0f, 0.38f, -45.0f, 45.0f);
+        p.arc(0.05f, 0.0f, 0.7f, -45.0f, 45.0f);
+        break;
+    case Icon::Ambience:
+        // Umgebung: Baum mit Windlinien
+        p.circle(-0.35f, -0.25f, 0.4f);
+        p.line(-0.35f, 0.15f, -0.35f, 0.85f);
+        p.line(0.2f, -0.35f, 0.85f, -0.35f);
+        p.arc(0.85f, -0.55f, 0.2f, 90.0f, 300.0f);
+        p.line(0.3f, 0.1f, 0.75f, 0.1f);
+        p.line(0.15f, 0.5f, 0.85f, 0.5f);
+        break;
+    case Icon::Shadow:
+        // Kugel mit Schatten am Boden
+        p.circle(-0.1f, -0.25f, 0.42f);
+        p.d->AddEllipseFilled(p.P(0.25f, 0.62f), ImVec2(0.6f * p.h, 0.18f * p.h), p.col);
+        break;
+    case Icon::Eye:
+        // Auge (Sichtweite)
+        p.arc(0.0f, 0.55f, 0.95f, 215.0f, 325.0f);
+        p.arc(0.0f, -0.55f, 0.95f, 35.0f, 145.0f);
+        p.fillCircle(0.0f, 0.0f, 0.24f);
+        break;
+    case Icon::Monitor:
+        // Bildschirm auf Fuß (Auflösung)
+        p.rect(-0.85f, -0.7f, 0.85f, 0.4f, 0.1f);
+        p.line(0.0f, 0.4f, 0.0f, 0.7f);
+        p.line(-0.4f, 0.75f, 0.4f, 0.75f);
+        break;
+    case Icon::Fullscreen:
+        // vier Ecken nach außen
+        p.poly({{-0.8f, -0.35f}, {-0.8f, -0.8f}, {-0.35f, -0.8f}}, false);
+        p.poly({{0.35f, -0.8f}, {0.8f, -0.8f}, {0.8f, -0.35f}}, false);
+        p.poly({{0.8f, 0.35f}, {0.8f, 0.8f}, {0.35f, 0.8f}}, false);
+        p.poly({{-0.35f, 0.8f}, {-0.8f, 0.8f}, {-0.8f, 0.35f}}, false);
+        break;
+    case Icon::VSync:
+        // Bildschirm mit Taktwelle
+        p.rect(-0.85f, -0.7f, 0.85f, 0.55f, 0.1f);
+        p.poly({{-0.6f, 0.1f}, {-0.35f, 0.1f}, {-0.35f, -0.35f}, {0.0f, -0.35f}, {0.0f, 0.1f}, {0.35f, 0.1f},
+                {0.35f, -0.35f}, {0.6f, -0.35f}},
+               false);
+        break;
+    case Icon::TextSize:
+        // großes und kleines A
+        p.poly({{-0.85f, 0.7f}, {-0.4f, -0.7f}, {0.05f, 0.7f}}, false);
+        p.line(-0.65f, 0.15f, -0.15f, 0.15f);
+        p.poly({{0.25f, 0.7f}, {0.53f, -0.1f}, {0.81f, 0.7f}}, false);
+        p.line(0.37f, 0.4f, 0.69f, 0.4f);
+        break;
+    case Icon::Keyboard:
+        // Tastatur
+        p.rect(-0.9f, -0.5f, 0.9f, 0.55f, 0.12f);
+        for (int r = 0; r < 2; ++r) {
+            for (int k = 0; k < 5; ++k) {
+                p.dot(-0.6f + 0.3f * static_cast<float>(k), -0.22f + 0.28f * static_cast<float>(r), p.w * 0.75f);
+            }
+        }
+        p.line(-0.4f, 0.32f, 0.4f, 0.32f);
+        break;
+    case Icon::Back:
+        // Pfeil nach links
+        p.line(-0.7f, 0.0f, 0.75f, 0.0f);
+        p.poly({{-0.2f, -0.5f}, {-0.7f, 0.0f}, {-0.2f, 0.5f}}, false);
+        break;
+    case Icon::SkipSong:
+        // Note mit Pfeil nach rechts (nächstes Stück)
+        p.fillCircle(-0.55f, 0.5f, 0.2f);
+        p.line(-0.38f, 0.5f, -0.38f, -0.7f);
+        p.line(-0.38f, -0.7f, -0.05f, -0.5f);
+        p.fillPoly({{0.2f, -0.35f}, {0.65f, 0.0f}, {0.2f, 0.35f}});
+        p.line(0.7f, -0.35f, 0.7f, 0.35f);
+        break;
+    case Icon::Speech:
+        // Sprechblase mit Spitze unten links und drei Punkten
+        p.rect(-0.85f, -0.7f, 0.85f, 0.45f, 0.3f);
+        p.poly({{-0.45f, 0.45f}, {-0.55f, 0.85f}, {-0.1f, 0.45f}}, false);
+        p.fillCircle(-0.4f, -0.12f, 0.1f);
+        p.fillCircle(0.0f, -0.12f, 0.1f);
+        p.fillCircle(0.4f, -0.12f, 0.1f);
+        break;
+    case Icon::Warning:
+        // Warndreieck mit Ausrufezeichen
+        p.poly({{0.0f, -0.82f}, {0.88f, 0.72f}, {-0.88f, 0.72f}}, true);
+        p.line(0.0f, -0.3f, 0.0f, 0.2f);
+        p.fillCircle(0.0f, 0.45f, 0.08f);
         break;
     }
 }

@@ -213,6 +213,12 @@ void Utilities::recompute(const RoadNetwork& roads, const LotCollection& lots) {
         }
         p.baseY = lots.surfaceAt(p.position).value_or(LotCollection::kLotHeight);
         p.capacity = civicCapacity(lot.civic, lot.civicLevel, lot.layout);
+        // Wetter: Solar bei Wolken/Nacht schwach, Wind bei Sturm stark (Speicher puffert etwas)
+        if (lot.civic == CivicType::PowerSolar) {
+            p.capacity = std::max(1, static_cast<int>(std::lround(static_cast<float>(p.capacity) * m_solarFactor)));
+        } else if (lot.civic == CivicType::PowerWind) {
+            p.capacity = std::max(1, static_cast<int>(std::lround(static_cast<float>(p.capacity) * m_windFactor)));
+        }
         if (s == UtilityService::Waste) {
             const int bonus = static_cast<int>(std::abs(signedArea(lot.outline)) / 900.0f);
             p.capacity = std::clamp(lot.civicLevel + bonus, 1, 6);
@@ -653,7 +659,8 @@ void Utilities::updateWaste(float dt, Traffic& traffic) {
 }
 
 void Utilities::update(float dt, const RoadNetwork& roads, LotCollection& lots, Traffic& traffic) {
-    if (roads.utilityVersion() != m_roadVersion || lots.version() != m_lotVersion) {
+    if (roads.utilityVersion() != m_roadVersion || lots.version() != m_lotVersion || m_weatherDirty) {
+        m_weatherDirty = false;
         m_roadVersion = roads.utilityVersion();
         m_lotVersion = lots.version();
         recompute(roads, lots);

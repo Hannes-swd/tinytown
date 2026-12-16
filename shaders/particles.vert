@@ -41,11 +41,15 @@ void main() {
         // weit rausgezoomt fällt der Schnee vor der Kamera (nicht als Fleck über der Stadt)
         vec3 boxCenter = cam + (target - cam) * (min(camDist * 0.55, 90.0) / max(camDist, 1e-3));
 
+        float windK = scene.climate.x;                      // Wetter: 0 Flaute .. 1 Schneesturm
         float fall = 1.3 + 1.1 * s.w;                       // Meter pro Sekunde
         vec3 p = s.xyz * box;
         p.y -= fall * t;
-        p.x += t * 0.45 + sin(t * 0.9 + s.w * 31.0) * 0.5;  // Wind und Taumeln
-        p.z += t * 0.15 + sin(t * 0.7 + s.x * 17.0) * 0.5;
+        // Wind: climate.w = aufsummierter Windweg (vom Spiel, damit Wetterwechsel nichts springen lassen)
+        float drift = scene.climate.w;
+        float gust = sin(t * 0.8 + s.y * 5.0) * windK * 2.5; // Böen
+        p.x += t * 0.45 + drift + gust + sin(t * 0.9 + s.w * 31.0) * 0.5 * (1.0 - windK * 0.6); // Wind und Taumeln
+        p.z += t * 0.15 + drift * 0.33 + gust * 0.4 + sin(t * 0.7 + s.x * 17.0) * 0.5 * (1.0 - windK * 0.6);
         vec3 lo = boxCenter - box * 0.5;
         p = lo + mod(p - lo, box);
         center = p;
@@ -71,7 +75,7 @@ void main() {
         float rnd = iColor.g;
         float life = 10.0;
         float age = fract(t / life + phase);
-        vec3 wind = vec3(0.85, 0.0, 0.35);
+        vec3 wind = vec3(0.85, 0.0, 0.35) * (0.6 + scene.climate.x * 4.0); // Sturm treibt den Rauch flach weg
         center = base + vec3(0.0, age * 4.8, 0.0) + wind * (age * age * 4.0) +
                  vec3(sin(age * 7.0 + rnd * 9.0), 0.0, cos(age * 5.0 + rnd * 7.0)) * 0.3 * age;
         size = 0.22 + age * 1.6;

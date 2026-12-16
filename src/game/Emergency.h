@@ -79,6 +79,8 @@ public:
     bool trigger(EventKind kind, glm::vec2 p, LotCollection& lots, Traffic& traffic);
     // Test: Häufigkeit vervielfachen (1 = normal, 0 = nie)
     void setRateFactor(float f) { m_rateFactor = f; }
+    // Wetter: Faktor auf Verkehrsunfälle und Stürze auf Eis
+    void setWeatherRisk(float f) { m_weatherRisk = f; }
 
     std::vector<EventMarker> markers() const;
     const std::vector<StationInfo>& stations() const { return m_stations; }
@@ -143,6 +145,7 @@ private:
     uint32_t m_random = 0x51ED270Bu;
     uint32_t m_lotsVersion = 0xFFFFFFFFu;
     float m_rateFactor = 1.0f;
+    float m_weatherRisk = 1.0f;
     int m_houses = 0;
 
     uint32_t rnd();

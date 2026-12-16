@@ -110,6 +110,13 @@ void WalkWorld::addTriangle(const glm::vec3& a, const glm::vec3& b, const glm::v
 void WalkWorld::rebuild(glm::vec2 center, float radius, const Terrain& terrain, const LotCollection& lots,
                         std::span<const MeshData* const> meshes, const Kit& kit,
                         const std::vector<std::vector<InstanceData>>& perPiece) {
+    begin(center, radius, terrain, lots, meshes, kit, perPiece);
+    step(1e9);
+}
+
+void WalkWorld::begin(glm::vec2 center, float radius, const Terrain& terrain, const LotCollection& lots,
+                      std::span<const MeshData* const> meshes, const Kit& kit,
+                      const std::vector<std::vector<InstanceData>>& perPiece) {
     const auto t0 = std::chrono::steady_clock::now();
     m_terrain = &terrain;
     m_center = center;
@@ -128,17 +135,48 @@ void WalkWorld::rebuild(glm::vec2 center, float radius, const Terrain& terrain, 
                 std::max(terrain.heightAt(p), lots.surfaceAt(p).value_or(-1e9f));
         }
     }
+    m_jobMeshes.assign(meshes.begin(), meshes.end());
+    m_jobKit = &kit;
+    m_jobPieces = &perPiece;
+    m_mi = m_ti = m_pi = m_ii = 0;
+    m_building = true;
+    m_meshMs = 0.0;
+    m_buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+bool WalkWorld::step(double budgetMs) {
+    if (!m_building) {
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    auto finish = [&](bool done) {
+        const double ms = elapsed();
+        m_buildMs += ms;
+        if (done) {
+            m_building = false;
+            m_jobMeshes.clear();
+        }
+        return done;
+    };
     const glm::vec2 rlo = m_origin;
     const glm::vec2 rhi = m_origin + glm::vec2(static_cast<float>(m_side) * kBin);
-    for (const MeshData* mesh : meshes) {
-        if (mesh == nullptr) {
+    // feste Meshes, in Stücken zu 4096 Dreiecken
+    while (m_mi < m_jobMeshes.size()) {
+        const MeshData* mesh = m_jobMeshes[m_mi];
+        if (mesh == nullptr || m_ti + 2 >= mesh->indices.size()) {
+            ++m_mi;
+            m_ti = 0;
             continue;
         }
         const auto& v = mesh->vertices;
         const auto& idx = mesh->indices;
-        for (size_t i = 0; i + 2 < idx.size(); i += 3) {
+        const size_t end = std::min(idx.size(), m_ti + 3 * 4096);
+        for (size_t i = m_ti; i + 2 < end; i += 3) {
+            if (idx[i] >= v.size() || idx[i + 1] >= v.size() || idx[i + 2] >= v.size()) {
+                continue;
+            }
             const glm::vec3& a = v[idx[i]].position;
-            // schnelle Vorprüfung am ersten Eckpunkt (große Dreiecke prüft addTriangle genau)
             const glm::vec3& b = v[idx[i + 1]].position;
             const glm::vec3& c = v[idx[i + 2]].position;
             if (std::max(a.y, std::max(b.y, c.y)) < -50.0f) {
@@ -153,19 +191,34 @@ void WalkWorld::rebuild(glm::vec2 center, float radius, const Terrain& terrain, 
             }
             addTriangle(a, b, c);
         }
+        m_ti = end;
+        if (elapsed() > budgetMs) {
+            return finish(false);
+        }
     }
-    m_meshMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (m_meshMs == 0.0) {
+        m_meshMs = m_buildMs + elapsed();
+    }
     // Bauteile (Instanzen): nur in der Nähe und nicht hoch oben
-    const auto& pieces = kit.pieces();
-    for (size_t pi = 0; pi < perPiece.size() && pi < pieces.size(); ++pi) {
-        const KitPiece& kp = pieces[pi];
-        if (perPiece[pi].empty() || kp.parts.empty()) {
+    const auto& pieces = m_jobKit->pieces();
+    const auto& perPiece = *m_jobPieces;
+    int sinceCheck = 0;
+    for (; m_pi < perPiece.size() && m_pi < pieces.size(); ++m_pi, m_ii = 0) {
+        const KitPiece& kp = pieces[m_pi];
+        if (perPiece[m_pi].empty() || kp.parts.empty()) {
             continue;
         }
         const float reach = std::max(glm::length(glm::vec2(kp.boundsMin.x, kp.boundsMin.z)),
                                      glm::length(glm::vec2(kp.boundsMax.x, kp.boundsMax.z)));
-        for (const InstanceData& inst : perPiece[pi]) {
-            glm::mat4 m = inst.model;
+        const auto& list = perPiece[m_pi];
+        for (; m_ii < list.size(); ++m_ii) {
+            if (++sinceCheck >= 32) {
+                sinceCheck = 0;
+                if (elapsed() > budgetMs) {
+                    return finish(false);
+                }
+            }
+            glm::mat4 m = list[m_ii].model;
             m[0][3] = 0.0f; // Zusatzwerte (Raum, Skin) in der 4. Zeile entfernen
             m[1][3] = 0.0f;
             m[2][3] = 0.0f;
@@ -181,6 +234,7 @@ void WalkWorld::rebuild(glm::vec2 center, float radius, const Terrain& terrain, 
             if (m[3].y + kp.boundsMin.y * scale > est + 3.0f) {
                 continue; // ganz oben am Haus
             }
+            sinceCheck += 4; // Instanzen mit Dreiecken sind teurer
             for (const KitPiece::Part& part : kp.parts) {
                 for (size_t i = 0; i + 2 < part.indices.size(); i += 3) {
                     const glm::vec3 a = glm::vec3(m * glm::vec4(part.positions[part.indices[i]], 1.0f));
@@ -191,7 +245,7 @@ void WalkWorld::rebuild(glm::vec2 center, float radius, const Terrain& terrain, 
             }
         }
     }
-    m_buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return finish(true);
 }
 
 namespace {

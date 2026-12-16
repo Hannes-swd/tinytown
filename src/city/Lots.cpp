@@ -3694,6 +3694,21 @@ void LotCollection::setZone(uint32_t lotId, Zone zone, const RoadNetwork& roads)
     rebuildMesh();
 }
 
+void LotCollection::setCivicType(uint32_t lotId, CivicType type, int level, const RoadNetwork& roads) {
+    const auto it = m_lots.find(lotId);
+    if (it == m_lots.end() || it->second.plaza) {
+        return;
+    }
+    Lot& lot = it->second;
+    lot.zone = Zone::None;
+    lot.unbuilt.clear();
+    lot.upgrades.clear();
+    lot.civic = type;
+    lot.civicLevel = std::clamp(level, 1, kCivicMaxLevel);
+    updateLot(lotId, lot, roads);
+    rebuildMesh();
+}
+
 std::array<int, 3> LotCollection::unbuiltByZone() const {
     std::array<int, 3> n{};
     for (const auto& [id, lot] : m_lots) {
@@ -3705,6 +3720,16 @@ std::array<int, 3> LotCollection::unbuiltByZone() const {
     }
     return n;
 }
+
+namespace {
+glm::vec2 cornerMid(const std::vector<glm::vec2>& c) {
+    glm::vec2 m(0.0f);
+    for (const glm::vec2 p : c) {
+        m += p / static_cast<float>(std::max<size_t>(1, c.size()));
+    }
+    return m;
+}
+} // namespace
 
 bool LotCollection::developZone(uint32_t random, const std::array<float, 3>& demand, const RoadNetwork& roads,
                                 const std::function<bool(uint32_t lot)>& filter) {
@@ -3741,7 +3766,11 @@ bool LotCollection::developZone(uint32_t random, const std::array<float, 3>& dem
     Lot& lot = m_lots.at(lotId);
     if ((lot.zone == Zone::Industrial || lot.zone == Zone::Commercial) && lot.civic != CivicType::None) {
         // Ausbau: nächste Stufe (größer, mehr Arbeitsplätze)
+        if ((random >> 20) % 100u >= 8u) { // Ausbau dauert: im Schnitt einige Spielminuten je Stufe
+            return false;
+        }
         lot.civicLevel = std::min(kCivicMaxLevel, lot.civicLevel + 1);
+        m_zoneChange = {lotId, lot.civic, lot.civicLevel, cornerMid(lot.corners)};
         updateLot(lotId, lot, roads);
         m_fresh.push_back({lotId, kAllHouses});
         rebuildMesh();
@@ -3771,6 +3800,7 @@ bool LotCollection::developZone(uint32_t random, const std::array<float, 3>& dem
         lot.civicLevel = 1;
         lot.unbuilt.clear();
         lot.upgrades.clear();
+        m_zoneChange = {lotId, lot.civic, 1, cornerMid(lot.corners)};
         updateLot(lotId, lot, roads);
         m_fresh.push_back({lotId, kAllHouses});
         rebuildMesh();

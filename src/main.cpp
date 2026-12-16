@@ -25,6 +25,11 @@
 #include "game/SaveGame.h"
 #include "game/CameraController.h"
 #include "game/FirstPerson.h"
+#include "game/Weather.h"
+#include "game/Settings.h"
+#include "audio/Audio.h"
+#include "audio/Soundscape.h"
+#include "ui/MainMenu.h"
 #include "game/DayNight.h"
 #include "game/Picking.h"
 #include "game/Traffic.h"
@@ -199,6 +204,8 @@ double g_startMoney = 0.0;  // --money m: Test, so viel Geld gutschreiben
 float g_moveRate = 1.0f;     // --moverate f: Test, Zuzug/Wegzug f-mal so schnell
 bool g_sandbox = false;      // --sandbox: Test, unbegrenztes Geld
 bool g_zoneTest = false;     // --zonetest: drei Grundstücke werden Zonen (W/G/I), Häuser entstehen von selbst
+bool g_longTest = false;     // --longtest: Langzeit-Wirtschaft im Zeitraffer (Versorgung + Zonen automatisch, Log je Spielminute)
+bool g_longTestGrow = false; // --longtest grow: Gewerbe/Industrie bekommen zusätzlich Nachfrage (Stufen-Test)
 bool g_costTest = false;     // --costtest: Test, baut nach ein paar Bildern einen Platz und reißt ihn wieder ab
 uint32_t g_costLot = 0;
 bool g_panels = false;  // --panels: Haushalt + Statistik beim Start offen (Screenshots)
@@ -208,6 +215,7 @@ bool g_fpsLog = false; // --fpslog: Bildrate alle 2 s nach stderr (Test; mit --n
 bool g_noFar = false;  // --nofar: wie vor dem weiten Zoom (keine Fern-Landschaft, Dunst-Rand 280 m), zum Vergleichen
 bool g_fpView = false;        // --fpview x z drehungGrad neigungGrad: im Ego-Modus starten (Screenshots)
 float g_fpViewArgs[4] = {};
+int g_weather = -2;           // --weather k: Wetter fest (0 klar, 1 Schnee, 2 Nebel, 3 Sturm), -1 = automatisch
 std::atomic<unsigned> g_watchBeat{0}; // zählt Bilder; der Test-Wachhund prüft, ob es weitergeht
 
 // Test-Wachhund: hängt das Spiel 10 s lang, meldet er, wo, und beendet es (statt ewig zu warten)
@@ -284,9 +292,17 @@ glm::vec2 g_roadSel{0.0f}; bool g_hasRoadSel = false; // --roadsel x z: Straße 
 glm::ivec3 g_jDebug{-1}; bool g_hasJDebug = false; // --jdebug pfeil von nach: Pfeil hervorheben / Ziehen zeigen (Screenshots)
 std::string g_saveAs;   // --saveas Name: nach 60 Bildern so speichern (Test)
 std::string g_loadSave; // --loadsave Name: beim Start diesen Spielstand laden (Test)
+bool g_menu = false;      // Hauptmenü beim Start (normaler Start ohne Argumente, oder --menu)
+int g_menuPage = -1;      // --menupage n: Seite des Menüs vorwählen (Test)
+bool g_menuPause = false; // --menupause: Pause-Menü zeigen (Test)
+bool g_mute = false;      // --mute: kein Ton
+bool g_sound = false;     // --sound: Ton auch bei Test-Starts
+bool g_audioTest = false; // --audiotest: Ton-Ausgabe mit Lautstärke 0 starten, Musik prüfen (stumm)
 bool g_openSaves = false; // --saves: Spielstände-Fenster offen (Screenshots)
 bool g_dumpRoads = false; // --dumproads: Kreuzungen mit Höhen ausgeben (Test)
 int g_saveTestFrame = 0;
+std::string g_transitSaveTest; // --transitsavetest Name: Nahverkehr speichern, laden und vergleichen (Test)
+std::string g_transitSigBefore;
 int g_gardenKind = -1;      // --gardenkind K STUFE: Anbau K überall bauen, wo er hinpasst (Test), Kamera auf den größten
 int g_gardenLevel = 3;
 
@@ -378,6 +394,23 @@ glm::vec2 onRoadCorner(const tt::RoadNetwork& roads, glm::vec2 p) {
 }
 
 // Kleine Beispielstadt mit allen Straßen- und Gebäudetypen.
+// Kleines Wäldchen der Teststadt (von Hand gesetzte Natur)
+void plantTestForest(tt::NatureCollection& nature) {
+    const char* forest[] = {"tree_conifer", "tree_fir", "tree_round", "tree_poplar",
+                            "bush",         "tree_conifer", "tree_round_b", "bush_berry"};
+    for (uint32_t i = 0; i < 40; ++i) {
+        const float a = static_cast<float>(i) * 2.39996f;
+        const float r = 2.2f * std::sqrt(static_cast<float>(i));
+        tt::NatureItem item;
+        item.piece = forest[(i * 7u + i / 3u) % 8u];
+        item.position = glm::vec2(-62.0f, 58.0f) + glm::vec2(std::cos(a), std::sin(a)) * r;
+        item.yaw = a * 3.0f;
+        item.scale = 0.8f + 0.4f * static_cast<float>((i * 37u) % 10u) / 10.0f;
+        item.palette = tt::pickNaturePalette(i * 13u);
+        nature.add(item);
+    }
+}
+
 void buildTestScene(tt::RoadNetwork& roads, tt::LotCollection& lots) {
     using tt::RoadType;
     roads.addRoad({{-130, 0}, {80, 0}}, RoadType::Street);
@@ -679,20 +712,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             if (g_upgradeTest) {
                 applyUpgradeTest(lots);
             }
-            // Kleines Wäldchen (von Hand gesetzte Natur)
-            const char* forest[] = {"tree_conifer", "tree_fir", "tree_round", "tree_poplar",
-                                    "bush",         "tree_conifer", "tree_round_b", "bush_berry"};
-            for (uint32_t i = 0; i < 40; ++i) {
-                const float a = static_cast<float>(i) * 2.39996f;
-                const float r = 2.2f * std::sqrt(static_cast<float>(i));
-                tt::NatureItem item;
-                item.piece = forest[(i * 7u + i / 3u) % 8u];
-                item.position = glm::vec2(-62.0f, 58.0f) + glm::vec2(std::cos(a), std::sin(a)) * r;
-                item.yaw = a * 3.0f;
-                item.scale = 0.8f + 0.4f * static_cast<float>((i * 37u) % 10u) / 10.0f;
-                item.palette = tt::pickNaturePalette(i * 13u);
-                nature.add(item);
-            }
+            plantTestForest(nature);
             cameraController.setView(glm::vec3(-20.0f, 0.0f, -10.0f), 1.2f, glm::radians(55.0f), 190.0f);
         }
         if (g_roadTest) {
@@ -1392,6 +1412,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
         tt::Utilities utilities;
         // Stadtwerte: Einwohner, Geld, Zufriedenheit (Karten, Wachsen, dunkle leere Häuser, Leute an Türen)
         tt::CityStats cityStats;
+        tt::Weather weather;          // Winterwetter (klar, Schnee, Nebel, Sturm)
+        float weatherOutside = 1.0f;  // wie viele Leute bei diesem Wetter draußen sind
         // Stadtteile: Umriss, Name, Regeln (wirken auf die Stadtwerte; Verkehr fragt rulesAt)
         tt::Districts districts;
         cityStats.setDistricts(&districts);
@@ -1411,6 +1433,15 @@ int run(bool testScene, bool noInput, bool styleTest) {
             scene.push_back(obj);
         }
         uint32_t railMeshFor = 0;
+        const tt::MeshHandle jamMesh = renderer.createMesh({}); // Stau-Karte: Spuren eingefärbt
+        {
+            tt::SceneObject obj;
+            obj.mesh = jamMesh;
+            obj.color = glm::vec3(1.0f);
+            scene.push_back(obj);
+        }
+        float jamMeshTimer = 0.0f;
+        bool jamMeshShown = false;
         const tt::MeshHandle transitMesh = renderer.createMesh({});
         {
             tt::SceneObject obj;
@@ -1727,7 +1758,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 people.setSceneTest(g_peopleScene);
                 people.rebuild(roads, lots, kit);
                 people.setGround(&terrain, [&roads, &lots](glm::vec2 q, float margin) { return tt::nearBuilt(q, roads, lots, margin); });
-                people.setDoorWeight([&cityStats](glm::vec2 q) { return cityStats.activityAt(q); });
+                people.setDoorWeight([&cityStats, &weatherOutside](glm::vec2 q) { return cityStats.activityAt(q) * weatherOutside; });
                 if (g_testPeople >= 0) {
                     people.setFixedCount(g_testPeople);
                 }
@@ -1982,7 +2013,13 @@ int run(bool testScene, bool noInput, bool styleTest) {
 
         bool dream = true;
         bool autoGrow = true;     // Häuser stocken mit der Zeit von selbst auf
-        float snowfall = 0.6f;    // Winter: wie stark es schneit (Regler im Ansicht-Tab)
+        float windDrift = 0.0f;   // Wetter: aufsummierter Windweg für die Schneeflocken
+        if (g_weather >= -1) {
+            weather.mode = g_weather;
+            if (g_weather >= 0) {
+                weather.setNow(static_cast<tt::WeatherKind>(g_weather));
+            }
+        }
         float growHours = 0.0f;   // Spielzeit seit dem letzten Wachsen
         uint32_t growRandom = 12345u;
         bool roomsReported = false; // Meldung, wenn der Zimmer-Shader im Hintergrund fertig ist
@@ -1997,7 +2034,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
         tt::FirstPerson walker;
         walker.setInput(!noInput);
         tt::WalkWorld walkWorld;
+        tt::WalkWorld walkNext; // wird über mehrere Bilder aufgebaut, dann getauscht
         uint32_t walkWorldFor = 0;
+        uint32_t walkNextFor = 0;
         float walkNight = 0.0f;
         bool walkKey = false;
         auto walkStamp = [&] {
@@ -2014,12 +2053,36 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 std::fprintf(stderr, "[Ego]   davon Meshes %.1f ms\n", walkWorld.meshMs());
             }
         };
+        // Neubau im Hintergrund: höchstens budgetMs je Bild, fertig -> tauschen
+        auto startWalkNext = [&](glm::vec2 c) {
+            const tt::MeshData* meshes[] = {&lots.mesh(), &roads.mesh(), &bridgeMeshData, &utilityMeshData};
+            walkNext.begin(c, 22.0f, terrain, lots, meshes, kit, walkPieces);
+            walkNextFor = walkStamp();
+        };
+        auto stepWalkNext = [&](double budgetMs) {
+            if (!walkNext.building()) {
+                return;
+            }
+            if (walkStamp() != walkNextFor) { // Stadt hat sich geändert: Daten neu, von vorn
+                startWalkNext(walkNext.center());
+            }
+            if (walkNext.step(budgetMs)) {
+                std::swap(walkWorld, walkNext);
+                walkWorldFor = walkNextFor;
+                if (g_fpsLog || g_fpView) {
+                    std::fprintf(stderr, "[Ego] Kollisionswelt verteilt um (%.0f, %.0f): %zu Böden, %zu Wände, %.1f ms gesamt\n",
+                                 walkWorld.center().x, walkWorld.center().y, walkWorld.floorCount(),
+                                 walkWorld.wallCount(), walkWorld.buildMs());
+                }
+            }
+        };
         auto enterWalk = [&] {
             glm::vec3 t;
             float yaw = 0.0f;
             float pitch = 0.0f;
             float dist = 0.0f;
             cameraController.view(t, yaw, pitch, dist);
+            walkNext.cancel();
             rebuildWalkWorld(glm::vec2(t.x, t.z));
             walker.enter(glm::vec2(t.x, t.z), yaw, walkWorld);
             if (!noInput) {
@@ -2031,6 +2094,68 @@ int run(bool testScene, bool noInput, bool styleTest) {
             walker.exit();
             SDL_SetWindowRelativeMouseMode(window, false);
             cameraController.setView(f, walker.yaw(), glm::radians(33.0f), 30.0f);
+        };
+
+        // ---- Einstellungen, Ton, Hauptmenü ----
+        tt::Settings settings = tt::loadSettings();
+        const bool soundOn = g_audioTest || (!g_mute && (g_menu || g_sound));
+        std::unique_ptr<tt::Audio> audio;
+        if (soundOn) {
+            audio = std::make_unique<tt::Audio>();
+            if (audio->start()) {
+                audio->loadPlaylist(std::string(TT_ASSET_DIR) + "/music");
+                tt::setAudio(audio.get());
+            } else {
+                audio.reset();
+            }
+        }
+        tt::Soundscape soundscape;
+        tt::MainMenu menu;
+        bool skipSong = false;
+        int speedBeforeMenu = 1;
+        float buildSoundWait = 0.0f;
+        glm::vec3 lastFeet = walker.feet();
+        // Einstellungen anwenden; window = auch Fenstergröße/Vollbild (nur beim normalen Spielen, Tests bleiben 1280x720)
+        auto applySettings = [&](bool windowToo) {
+            if (audio) {
+                audio->setVolumes(settings.master, settings.music, settings.sfx, settings.ambience);
+            }
+            ui.setUiScale(settings.uiScale);
+            if (tt::g_presentImmediate == settings.vsync && g_menu) {
+                tt::g_presentImmediate = !settings.vsync;
+                renderer.notifyResized(); // Swapchain neu mit anderem Bild-Takt
+            }
+            if (windowToo && g_menu) {
+                if (settings.fullscreen) {
+                    SDL_DisplayMode mode{};
+                    if (SDL_GetClosestFullscreenDisplayMode(SDL_GetDisplayForWindow(window), settings.width, settings.height,
+                                                            0.0f, true, &mode)) {
+                        SDL_SetWindowFullscreenMode(window, &mode);
+                    }
+                    SDL_SetWindowFullscreen(window, true);
+                } else {
+                    SDL_SetWindowFullscreen(window, false);
+                    SDL_SetWindowSize(window, settings.width, settings.height);
+                    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                }
+            }
+        };
+        applySettings(true);
+        if (audio && g_audioTest) {
+            audio->setVolumes(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        if (g_menu) {
+            menu.open(g_menuPause ? tt::MainMenu::Mode::Pause : tt::MainMenu::Mode::Main);
+            if (g_menuPage >= 0) {
+                menu.showPage(g_menuPage);
+            }
+        }
+        tt::MainMenu::Action menuAction;
+        bool menuRebuildTestCity = false; // "Hauptmenü": Teststadt als Kulisse neu aufbauen
+        // Esc ohne offene Auswahl/Werkzeug: Pause-Menü
+        auto toolsIdle = [&]() {
+            return tools.tool() == tt::Tool::None && !tools.selected() && tools.selectedDistrict() == 0 &&
+                   tools.selectedJunction() == 0 && tools.selectedRoad() == 0 && !tools.drawingNow();
         };
 
         while (running) {
@@ -2059,6 +2184,19 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 if (noInput) {
                     continue;
                 }
+                // Hauptmenü / Pause-Menü offen: Eingaben nur an die Oberfläche, Esc im Pause-Menü = weiter
+                if (menu.active()) {
+                    if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE && !event.key.repeat &&
+                        menu.mode() == tt::MainMenu::Mode::Pause) {
+                        menuAction.kind = tt::MainMenu::Action::Kind::Resume;
+                    } else {
+                        ui.processEvent(event);
+                    }
+                    if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+                        renderer.notifyResized();
+                    }
+                    continue;
+                }
                 // Ego-Modus: Maus und Tasten gehören nur dem Spieler (kein Bauen)
                 if (walker.active()) {
                     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
@@ -2079,6 +2217,12 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
                 // Klicks und Mausrad über dem Menü gehören dem Menü, nicht der Spielwelt
                 if (ui.processEvent(event)) {
+                    continue;
+                }
+                if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE && !event.key.repeat && toolsIdle()) {
+                    speedBeforeMenu = static_cast<int>(ui.gameSpeed());
+                    ui.setGameSpeed(0); // Pause-Menü hält das Spiel an
+                    menu.open(tt::MainMenu::Mode::Pause);
                     continue;
                 }
                 cameraController.handleEvent(event);
@@ -2148,8 +2292,17 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
 
-            if (!noInput && !walker.active()) {
+            if (!noInput && !walker.active() && !menu.active()) {
                 cameraController.update(std::min(dt, 0.1f));
+            }
+            if (menu.mode() == tt::MainMenu::Mode::Main && !walker.active()) {
+                // Startbildschirm: langsame Kamerafahrt in einer Schleife über die Teststadt
+                static float fly = 0.0f;
+                fly += std::min(dt, 0.1f);
+                const float a = fly * 0.035f; // Teststadt: x -130..80, z -100..72
+                const glm::vec3 target(-25.0f + 45.0f * std::cos(a), 0.0f, -14.0f + 35.0f * std::sin(a));
+                cameraController.setView(target, 0.9f + fly * 0.05f, glm::radians(38.0f + 5.0f * std::sin(a * 1.3f)),
+                                         135.0f + 20.0f * std::sin(a * 0.7f));
             }
             params.camera = cameraController.camera();
             if (g_noFar) {
@@ -2182,10 +2335,15 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 // neu bei 10 m Weg; nach Änderungen in der Stadt (z. B. Wachsen) höchstens alle 3 s
                 static float walkRebuildWait = 0.0f;
                 walkRebuildWait -= dt;
-                if (glm::distance(wp, walkWorld.center()) > 7.0f || (walkStamp() != walkWorldFor && walkRebuildWait <= 0.0f)) {
+                // Aufbau verteilt auf mehrere Bilder (je 1,5 ms), solange läuft man in der alten Welt
+                const float walkOff = glm::distance(wp, walkWorld.center());
+                if (!walkNext.building() &&
+                    (walkOff > 7.0f || (walkStamp() != walkWorldFor && walkRebuildWait <= 0.0f))) {
                     walkRebuildWait = 3.0f;
-                    rebuildWalkWorld(wp);
+                    startWalkNext(wp);
                 }
+                // nur im Notfall (schon fast am Rand der alten Welt) in einem Rutsch fertig bauen
+                stepWalkNext(walkOff > 17.0f ? 1e9 : 1.5);
                 // bewegliche Hindernisse: Leute (Kreise) und Fahrzeuge (Kästen) in der Nähe
                 std::vector<tt::FirstPerson::Circle> circles;
                 std::vector<tt::FirstPerson::Box> boxes;
@@ -2214,6 +2372,13 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 params.hazeFocus = 45.0f;
             }
 
+            // Einstellungen: Schatten (aus / weich = weiter Bereich / normal / scharf = kleiner Bereich), Sichtweite
+            {
+                static const float kShadowRange[4] = {1.0f, 1.6f, 1.0f, 0.6f};
+                params.shadows = settings.shadows != 0;
+                params.shadowRadius *= kShadowRange[std::clamp(settings.shadows, 0, 3)];
+                params.viewRadius *= settings.viewDistance;
+            }
             tt::g_watchStage = 6;
             // Maus -> Boden, Werkzeuge aktualisieren
             float mx = 0.0f;
@@ -2330,10 +2495,29 @@ int run(bool testScene, bool noInput, bool styleTest) {
             // Menü aufbauen (kann Werkzeug und Stil ändern)
             ui.setViewForward(params.camera.target.x - params.camera.eye.x, params.camera.target.z - params.camera.eye.z);
             ui.beginFrame();
-            if (walker.active()) { // Ego-Modus: kein Baumenü, nur Fadenkreuz und Tastenhinweise
+            if (menu.active()) { // Hauptmenü / Pause-Menü statt Baumenü
+                bool settingsChanged = false;
+                const tt::MainMenu::Action a =
+                    menu.draw(window, settings, settingsChanged, audio ? audio->nowPlaying() : std::string(), skipSong);
+                if (a.kind != tt::MainMenu::Action::Kind::None) {
+                    menuAction = a;
+                }
+                if (settingsChanged) {
+                    static tt::Settings appliedWindow = settings;
+                    const bool windowChanged = appliedWindow.fullscreen != settings.fullscreen ||
+                                               appliedWindow.width != settings.width || appliedWindow.height != settings.height;
+                    appliedWindow = settings;
+                    applySettings(windowChanged);
+                    tt::saveSettings(settings);
+                }
+                if (skipSong && audio) {
+                    audio->skipSong();
+                }
+                skipSong = false;
+            } else if (walker.active()) { // Ego-Modus: kein Baumenü, nur Fadenkreuz und Tastenhinweise
                 ui.drawWalkHud(walker.lampOn(walkNight), walker.running(), windowSize.x, windowSize.y);
             } else {
-                ui.buildMenu(tools, lots, dream, timeOfDay, autoGrow, snowfall);
+                ui.buildMenu(tools, lots, dream, timeOfDay, autoGrow, weather.mode, static_cast<int>(weather.current()));
                 ui.buildGardenMarkers(tools, lots, params.camera, windowSize.x, windowSize.y);
                 ui.drawEmergencies(tools, lots, params.camera, windowSize.x, windowSize.y);
                 ui.drawUtilities(tools, roads, params.camera, windowSize.x, windowSize.y);
@@ -2379,6 +2563,11 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     const double c = ledger.settle(partValues, refund); // Abriss: nur die Hälfte vom Bezahlten zurück
                     if (std::abs(c) > 0.5) {
                         cost += c;
+                        if (buildSoundWait <= 0.0f) { // Bau-/Abriss-Geräusch (höchstens alle 0,2 s, z. B. beim Pinseln)
+                            buildSoundWait = 0.2f;
+                            tt::playSfx(c < 0.0 ? tt::Sfx::Demolish
+                                                : (tools.tool() == tt::Tool::Road ? tt::Sfx::Road : tt::Sfx::Build));
+                        }
                     }
                     builtSig = citySig();
                 }
@@ -2406,11 +2595,99 @@ int run(bool testScene, bool noInput, bool styleTest) {
             tt::g_watchStage = 12;
             // Spielstände: Anfrage aus dem Fenster ausführen
             tt::Ui::SaveRequest saveReq = ui.takeSaveRequest();
+            bool menuRequest = false; // Anfrage kommt aus dem Hauptmenü: danach Menü schließen
+            if (menuAction.kind != tt::MainMenu::Action::Kind::None) {
+                using MK = tt::MainMenu::Action::Kind;
+                switch (menuAction.kind) {
+                case MK::Continue:
+                case MK::Load:
+                    saveReq = {tt::Ui::SaveRequest::Kind::Load, menuAction.name};
+                    menuRequest = true;
+                    break;
+                case MK::NewCity:
+                    saveReq = {tt::Ui::SaveRequest::Kind::NewCity, {}, menuAction.sandbox};
+                    menuRequest = true;
+                    break;
+                case MK::Resume:
+                    menu.close();
+                    ui.setGameSpeed(std::max(1, speedBeforeMenu));
+                    break;
+                case MK::OpenSaves:
+                    menu.close();
+                    ui.setGameSpeed(std::max(1, speedBeforeMenu));
+                    ui.openSaves();
+                    break;
+                case MK::ToMainMenu: // leere Landschaft, dann Teststadt als Kulisse (unten)
+                    saveReq = {tt::Ui::SaveRequest::Kind::NewCity, {}, true};
+                    menuRebuildTestCity = true;
+                    break;
+                case MK::Quit:
+                    running = false;
+                    break;
+                default: break;
+                }
+                menuAction = {};
+            }
             ++g_saveTestFrame; // Test: --saveas / --loadsave nach ein paar Bildern wie aus dem Fenster
             if (g_saveTestFrame == 3 && !g_loadSave.empty()) {
                 saveReq = {tt::Ui::SaveRequest::Kind::Load, g_loadSave};
             } else if (g_saveTestFrame == 60 && !g_saveAs.empty()) {
                 saveReq = {tt::Ui::SaveRequest::Kind::Save, g_saveAs};
+            }
+            if (!g_transitSaveTest.empty() && g_saveTestFrame >= 150 && g_saveTestFrame <= 170) {
+                // Test: Nahverkehr speichern (150), Stand merken + laden (155), nach dem Laden vergleichen (170)
+                const auto signature = [&]() {
+                    std::string s;
+                    char b[160];
+                    for (const auto& [id, st] : transit.stops()) {
+                        std::snprintf(b, sizeof(b), "Halt %u %.2f %.2f %.2f %.2f\n", id, st.pos.x, st.pos.y, st.dir.x, st.dir.y);
+                        s += b;
+                    }
+                    for (const auto& [id, l] : transit.lines()) {
+                        std::snprintf(b, sizeof(b), "Linie %u Depot %u Farbe %d:", id, l.depot, l.color);
+                        s += b;
+                        for (uint32_t x : l.stops) s += " " + std::to_string(x);
+                        s += "\n";
+                    }
+                    for (const auto& [id, t] : railway.tracks()) {
+                        std::snprintf(b, sizeof(b), "Gleis %u %zu Punkte %.2f %.2f .. %.2f %.2f\n", id, t.path.size(), t.path.front().x,
+                                      t.path.front().y, t.path.back().x, t.path.back().y);
+                        s += b;
+                    }
+                    for (const auto& [id, l] : railway.lines()) {
+                        std::snprintf(b, sizeof(b), "Zuglinie %u Farbe %d:", id, l.color);
+                        s += b;
+                        for (uint32_t x : l.stations) s += " " + std::to_string(x);
+                        s += "\n";
+                    }
+                    for (const auto& [id, e] : roads.edges()) {
+                        if (e.utilities & tt::RoadNetwork::kUtilityTram) {
+                            std::snprintf(b, sizeof(b), "Tramgleis Strasse %u (%.1f %.1f)\n", id, e.path.front().x, e.path.front().y);
+                            s += b;
+                        }
+                    }
+                    for (const auto& [id, lot] : lots.lots()) {
+                        if (tt::isTransitDepot(lot.civic) || tt::isTrainStation(lot.civic)) {
+                            std::snprintf(b, sizeof(b), "Grundstueck %u Typ %d Stufe %d\n", id, static_cast<int>(lot.civic), lot.civicLevel);
+                            s += b;
+                        }
+                    }
+                    return s;
+                };
+                if (g_saveTestFrame == 150) {
+                    saveReq = {tt::Ui::SaveRequest::Kind::Save, g_transitSaveTest};
+                } else if (g_saveTestFrame == 155) {
+                    g_transitSigBefore = signature();
+                    std::fprintf(stderr, "[Speichertest] vorher:\n%s", g_transitSigBefore.c_str());
+                    saveReq = {tt::Ui::SaveRequest::Kind::Load, g_transitSaveTest};
+                } else if (g_saveTestFrame == 170) {
+                    const std::string after = signature();
+                    if (after == g_transitSigBefore) {
+                        std::fprintf(stderr, "[Speichertest] OK: Nahverkehr nach dem Laden gleich (%zu Zeichen)\n", after.size());
+                    } else {
+                        std::fprintf(stderr, "[Speichertest] FEHLER: nach dem Laden anders:\n%s", after.c_str());
+                    }
+                }
             }
             if (g_dumpRoads && g_saveTestFrame == 120) {
                 for (const auto& [nid, nd] : roads.nodes()) {
@@ -2553,6 +2830,42 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
 
+            // Hauptmenü: nach Laden / Neuer Stadt ins Spiel; "Hauptmenü" baut die Teststadt als Kulisse neu auf
+            if (menuRequest) {
+                menu.close();
+                ui.setGameSpeed(1);
+            }
+            if (menuRebuildTestCity) {
+                menuRebuildTestCity = false;
+                buildTestScene(roads, lots);
+                plantTestForest(nature);
+                lots.takeFresh(); // ohne Bauanimation
+                ui.setCurrentSave("");
+                ui.setGameSpeed(1);
+                menu.open(tt::MainMenu::Mode::Main);
+            }
+            if (!ui.currentSave().empty() && ui.currentSave() != settings.lastSave) {
+                settings.lastSave = ui.currentSave(); // für "Weiterspielen"
+                tt::saveSettings(settings);
+            }
+            if (audio) {
+                buildSoundWait -= dt;
+                if (g_audioTest) { // stumm: nur prüfen, dass Musik dekodiert wird
+                    audio->setVolumes(0.0f, 0.0f, 0.0f, 0.0f);
+                    static float at = 0.0f;
+                    static int report = 0;
+                    at += dt;
+                    if (at > 2.0f * static_cast<float>(report + 1) && report < 5) {
+                        ++report;
+                        std::fprintf(stderr, "[Audio-Test] t=%.0f s, Musik: %s\n", at, audio->nowPlaying().c_str());
+                        if (report == 3) {
+                            audio->skipSong();
+                        }
+                    }
+                }
+                audio->update(dt);
+            }
+
             // Zonen (Wohnen / Gewerbe / Industrie): alle paar Spielsekunden entsteht ein Haus, wo Nachfrage ist
             {
                 static float zoneTimer = 0.0f;
@@ -2565,6 +2878,77 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         std::fprintf(stderr, "[Zonen] gebaut (Nachfrage W %.2f G %.2f I %.2f, Waren %.0f %%, Lieferungen %d)\n", d[0], d[1],
                                      d[2], cityStats.goodsSupply() * 100.0f, cityStats.deliveriesDone());
                     }
+                }
+            }
+            if (glm::vec3 jumpTo; ui.takeJump(jumpTo)) { // Klick auf eine Bürger-Meldung
+                glm::vec3 t; float yaw, pitch, dist;
+                cameraController.view(t, yaw, pitch, dist);
+                cameraController.setView(glm::vec3(jumpTo.x, t.y, jumpTo.z), yaw, pitch, std::min(dist, 120.0f));
+            }
+            // Bürger-Meldung: neuer Industrie-/Gewerbebau oder Ausbau auf die nächste Stufe
+            if (const tt::LotCollection::ZoneChange zc = lots.takeZoneChange(); zc.lot != 0) {
+                const std::string name = tt::civicInfo(zc.civic).name;
+                cityStats.pushNoteNear(zc.center, tt::NoteKind::Event, zc.level > 1 ? tt::NoteTopic::Level : tt::NoteTopic::NewBuilding,
+                                       zc.level > 1 ? name + " w\xc3\xa4" "chst: Stufe " + std::to_string(zc.level) + "!"
+                                                    : "Neu er\xc3\xb6" "ffnet: " + name + "!");
+            }
+            if (g_longTest) { // Test: Langzeit-Wirtschaft im Zeitraffer, ein Log je Spielminute
+                static int ltFrame = 0;
+                static float ltClock = 0.0f, ltNext = 0.0f;
+                if (++ltFrame == 240) { // nach dem Laden (--loadsave)
+                    // Versorgung überall, Werke + Zonen auf die freien Grundstücke verteilen
+                    std::vector<uint32_t> edgeIds;
+                    for (const auto& [eid, e] : roads.edges()) {
+                        edgeIds.push_back(eid);
+                    }
+                    for (const uint32_t eid : edgeIds) {
+                        roads.setUtilities(eid, tt::RoadNetwork::kUtilityPower | tt::RoadNetwork::kUtilityWater);
+                    }
+                    std::vector<uint32_t> ids;
+                    for (const auto& [id, lot] : lots.lots()) {
+                        if (lot.civic == tt::CivicType::None && !lot.plaza) {
+                            ids.push_back(id);
+                        }
+                    }
+                    for (size_t k = 0; k < ids.size(); ++k) {
+                        if (k == 0) {
+                            lots.setCivicType(ids[k], tt::CivicType::PowerCoal, 1, roads);
+                        } else if (k == 1) {
+                            lots.setCivicType(ids[k], tt::CivicType::WaterWorks, 1, roads);
+                        } else if (k == 2 && ids.size() > 12) {
+                            lots.setCivicType(ids[k], tt::CivicType::WasteDepot, 2, roads);
+                        } else {
+                            const size_t j = (k - 2) % 5; // Wohnen, Industrie, Gewerbe, Wohnen, Wohnen
+                            const tt::Zone z = j == 1 ? tt::Zone::Industrial : (j == 2 ? tt::Zone::Commercial : tt::Zone::Residential);
+                            lots.setZone(ids[k], z, roads);
+                        }
+                    }
+                    ui.setGameSpeed(3);
+                    ltClock = 0.0f;
+                    std::fprintf(stderr, "[Langzeit] Start: %zu Grundstuecke, Tempo %.0fx\n", ids.size(), g_simSpeed * 3.0f);
+                }
+                ltClock += std::min(dt, 0.1f) * simSpeed;
+                if (g_longTestGrow && ltFrame > 240) { // Stufen-Test: Gewerbe/Industrie mit Nachfrage ausbauen
+                    static float growClock = 0.0f;
+                    growClock += std::min(dt, 0.1f) * simSpeed;
+                    if (growClock >= 6.0f) {
+                        growClock = 0.0f;
+                        growRandom = growRandom * 1664525u + 1013904223u;
+                        lots.developZone(growRandom, {0.0f, 0.8f, 0.8f}, roads, nullptr);
+                    }
+                }
+                if (ltFrame > 240 && ltClock >= ltNext) {
+                    ltNext += 60.0f;
+                    int lv[2][4] = {};
+                    for (const auto& [id, lot] : lots.lots()) {
+                        if (tt::isIndustry(lot.civic) || tt::isCommerce(lot.civic)) {
+                            ++lv[tt::isCommerce(lot.civic) ? 1 : 0][std::clamp(lot.civicLevel, 1, 3)];
+                        }
+                    }
+                    const auto& b = cityStats.budget();
+                    std::fprintf(stderr, "[Langzeit] min %.0f | Ind S1 %d S2 %d S3 %d | Gew S1 %d S2 %d S3 %d | Steuer W %.0f G %.0f I %.0f, Unterhalt %.0f | %s\n",
+                                 ltClock / 60.0f, lv[0][1], lv[0][2], lv[0][3], lv[1][1], lv[1][2], lv[1][3], b.residential, b.commercial,
+                                 b.industrial, b.expenses(), cityStats.report().c_str());
                 }
             }
             if (g_zoneTest) { // Test: drei vorhandene Grundstücke werden Zonen (W, G, I)
@@ -2620,8 +3004,36 @@ int run(bool testScene, bool noInput, bool styleTest) {
             params.ambient = day.ambient;
             params.night = day.lamps;
             params.skyColor = day.sky;
-            params.snowfall = snowfall;
-            params.haze = 0.55f + 0.6f * snowfall; // bei starkem Schneefall verschwimmt die Ferne mehr
+            // Wetter: wechselt in Spielstunden (wie die Uhr), überblendet weich
+            weather.advance(timeOfDay.speed * std::min(dt, 0.1f) * simSpeed / 60.0f);
+            const tt::WeatherState ws = weather.state();
+            {
+                // Wolken: Sonne schwach, Licht von überall (grau und weich), Himmel grau; Sturm dunkler
+                const float lum = glm::dot(day.sky, glm::vec3(0.3f, 0.55f, 0.15f));
+                const glm::vec3 grey = glm::vec3(lum) * glm::vec3(0.96f, 0.99f, 1.04f);
+                params.sunColor = day.lightColor * (1.0f - 0.82f * ws.cloud);
+                const float ambLum = glm::dot(day.ambient, glm::vec3(0.3f, 0.55f, 0.15f));
+                params.ambient = glm::mix(day.ambient, glm::vec3(ambLum) * glm::vec3(0.97f, 1.0f, 1.05f) * 1.12f,
+                                          ws.cloud * 0.7f) * (1.0f - 0.35f * ws.dark);
+                params.skyColor = glm::mix(day.sky, grey * 1.05f, ws.cloud) * (1.0f - 0.4f * ws.dark);
+                // Nebel: Himmel und Dunst hellgrau (nachts bleibt er dunkel)
+                const float fogK = std::clamp(ws.fog / 0.016f, 0.0f, 1.0f);
+                params.skyColor = glm::mix(params.skyColor, glm::vec3(lum * 1.2f + 0.02f) * glm::vec3(0.97f, 0.99f, 1.02f), fogK);
+            }
+            params.snowfall = ws.snowfall;
+            params.haze = 0.55f + 0.6f * ws.snowfall; // bei starkem Schneefall verschwimmt die Ferne mehr
+            params.wind = ws.wind;
+            params.fogDensity = ws.fog;
+            params.cloud = ws.cloud;
+            windDrift = std::fmod(windDrift + ws.wind * 9.0f * std::min(dt, 0.1f), 20000.0f);
+            params.windDrift = windDrift;
+            // Folgen des Wetters
+            traffic.setWeatherSpeed(ws.trafficSpeed);
+            emergency.setWeatherRisk(ws.risk);
+            // Solar: Wetter x Tageslicht (Speicher hält nachts ein Viertel)
+            utilities.setWeather(ws.solar * (0.25f + 0.75f * (1.0f - day.night)), ws.windPower);
+            cityStats.setWeatherMood(ws.mood);
+            weatherOutside = ws.outside;
             tt::g_watchStage = 3;
             frameLights.clear();
             if (day.lamps > 0.01f) {
@@ -2827,6 +3239,29 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 tt::g_watchStage = 21;
                 std::vector<tt::VehicleView> allViews = traffic.views();
                 railway.appendViews(allViews);
+                if (audio) { // Stadtgeräusche je nach Kamera
+                    tt::Soundscape::Input si;
+                    si.eye = params.camera.eye;
+                    si.target = params.camera.target;
+                    si.distance = walker.active() ? 2.0f : cameraController.distance();
+                    si.hour = timeOfDay.hour;
+                    si.paused = ui.gameSpeed() == 0.0f;
+                    si.walking = walker.active();
+                    const glm::vec3 feet = walker.feet();
+                    si.walkSpeed = dt > 0.0f ? glm::length(glm::vec2(feet.x - lastFeet.x, feet.z - lastFeet.z)) / dt : 0.0f;
+                    lastFeet = feet;
+                    static std::vector<glm::vec3> nearPeople;
+                    static std::vector<float> nearFeet;
+                    nearPeople.clear();
+                    nearFeet.clear();
+                    const glm::vec3 c = walker.active() ? feet : params.camera.target;
+                    people.collectNear(glm::vec2(c.x, c.z), 30.0f, nearPeople, nearFeet);
+                    si.peopleNear = static_cast<int>(nearPeople.size());
+                    si.vehicles = &allViews;
+                    si.crossings = &railway.crossings();
+                    si.wind = ws.wind;
+                    soundscape.update(*audio, si, dt);
+                }
                 tt::g_watchStage = 22;
                 for (const tt::VehicleView& v : allViews) {
                     // weit rausgezoomt: Fahrzeuge in großer Entfernung sind kleiner als ein Bildpunkt
@@ -3140,8 +3575,45 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 static int overlayFor = -1;
                 static uint32_t overlayVersion = 0;
                 static glm::ivec2 overlayCenter(-1000000);
+            {   // Stau-Karte: jede Spur als scharfes Farbband auf der Fahrbahn (grün fließt .. rot steht), jede Sekunde neu
+                const bool want = ui.statMap() == tt::StatMap::Jam;
+                jamMeshTimer -= dt;
+                if (want && jamMeshTimer <= 0.0f) {
+                    jamMeshTimer = 1.0f;
+                    tt::MeshData m;
+                    for (const tt::Traffic::JamLane& l : traffic.jamLanes()) {
+                        const float j = std::clamp(l.jam * 1.6f, 0.0f, 1.0f);
+                        const glm::vec3 col = j < 0.5f ? glm::mix(glm::vec3(0.15f, 0.75f, 0.25f), glm::vec3(0.98f, 0.82f, 0.15f), j * 2.0f)
+                                                       : glm::mix(glm::vec3(0.98f, 0.82f, 0.15f), glm::vec3(0.90f, 0.15f, 0.10f), j * 2.0f - 1.0f);
+                        for (size_t k = 0; k + 1 < l.pts.size(); ++k) {
+                            const glm::vec3 a = l.pts[k];
+                            const glm::vec3 b = l.pts[k + 1];
+                            glm::vec2 d(b.x - a.x, b.z - a.z);
+                            const float len = glm::length(d);
+                            if (len < 1e-3f) {
+                                continue;
+                            }
+                            d /= len;
+                            const glm::vec3 r(-d.y * 1.3f, 0.0f, d.x * 1.3f);
+                            const uint32_t base = static_cast<uint32_t>(m.vertices.size());
+                            for (const glm::vec3& q : {a - r, a + r, b + r, b - r}) {
+                                m.vertices.push_back({q + glm::vec3(0.0f, 0.08f, 0.0f), glm::vec3(0, 1, 0), col,
+                                                      tt::materialValue(tt::Material::CarPaint)}); // ohne Schnee
+                            }
+                            for (uint32_t ix : {0u, 1u, 2u, 0u, 2u, 3u, 0u, 2u, 1u, 0u, 3u, 2u}) {
+                                m.indices.push_back(base + ix);
+                            }
+                        }
+                    }
+                    renderer.updateMesh(jamMesh, m);
+                    jamMeshShown = true;
+                } else if (!want && jamMeshShown) {
+                    renderer.updateMesh(jamMesh, {});
+                    jamMeshShown = false;
+                }
+            }
                 const tt::StatMap map = ui.statMap();
-                if (map == tt::StatMap::None) {
+                if (map == tt::StatMap::None || map == tt::StatMap::Jam) { // Stau: eigene Bänder statt Raster
                     overlayFor = -1;
                     params.overlay = {};
                     params.overlayInfo = glm::vec4(0.0f);
@@ -3232,6 +3704,20 @@ int main(int argc, char* argv[]) {
         }
         if (std::strcmp(argv[i], "--testscene") == 0) {
             testScene = true;
+        } else if (std::strcmp(argv[i], "--menu") == 0) { // Hauptmenü wie beim normalen Start (Test)
+            g_menu = true;
+        } else if (std::strcmp(argv[i], "--menupage") == 0 && i + 1 < argc) { // Test: Seite (1 Neu, 2 Laden, 3-5 Einstellungen)
+            g_menu = true;
+            g_menuPage = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--menupause") == 0) { // Test: Pause-Menü statt Startbildschirm
+            g_menu = true;
+            g_menuPause = true;
+        } else if (std::strcmp(argv[i], "--mute") == 0) { // ohne Ton (Tests)
+            g_mute = true;
+        } else if (std::strcmp(argv[i], "--sound") == 0) { // Ton auch bei Test-Starts
+            g_sound = true;
+        } else if (std::strcmp(argv[i], "--audiotest") == 0) { // stumm: Musik-Dekoder prüfen
+            g_audioTest = true;
         } else if (std::strcmp(argv[i], "--noinput") == 0) {
             noInput = true;
         } else if (std::strcmp(argv[i], "--styletest") == 0) {
@@ -3339,6 +3825,13 @@ int main(int argc, char* argv[]) {
             g_statsReport = true;
         } else if (std::strcmp(argv[i], "--costtest") == 0) {
             g_costTest = true;
+        } else if (std::strcmp(argv[i], "--longtest") == 0) {
+            g_longTest = true;
+            g_simSpeed = 8.0f;
+            if (i + 1 < argc && std::strcmp(argv[i + 1], "grow") == 0) {
+                g_longTestGrow = true;
+                ++i;
+            }
         } else if (std::strcmp(argv[i], "--zonetest") == 0) {
             g_zoneTest = true;
         } else if (std::strcmp(argv[i], "--panels") == 0) {
@@ -3422,6 +3915,8 @@ int main(int argc, char* argv[]) {
             g_jSelect = glm::vec3(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr));
             g_hasJSelect = true;
             i += 3;
+        } else if (std::strcmp(argv[i], "--transitsavetest") == 0 && i + 1 < argc) {
+            g_transitSaveTest = argv[++i];
         } else if (std::strcmp(argv[i], "--saveas") == 0 && i + 1 < argc) {
             g_saveAs = argv[++i];
         } else if (std::strcmp(argv[i], "--dumproads") == 0) {
@@ -3449,6 +3944,8 @@ int main(int argc, char* argv[]) {
             }
             g_fpView = true;
             i += 4;
+        } else if (std::strcmp(argv[i], "--weather") == 0 && i + 1 < argc) {
+            g_weather = std::clamp(std::atoi(argv[++i]), -1, 3);
         } else if (std::strcmp(argv[i], "--nofar") == 0) {
             g_noFar = true;
         } else if (std::strcmp(argv[i], "--fpslog") == 0) {
@@ -3572,6 +4069,12 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (argc == 1) {
+        g_menu = true; // normaler Start: Hauptmenü mit Kamerafahrt über die Teststadt
+    }
+    if (g_menu) {
+        testScene = true;
+    }
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;

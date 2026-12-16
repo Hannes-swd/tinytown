@@ -621,6 +621,16 @@ void main() {
     float R = scene.view.x;
     float worldEdge = smoothstep(R * 0.7, R, length(vWorldPos.xz - scene.weather.xz));
     float fog = clamp(max(haze * scene.skyColor.w, worldEdge), 0.0, 1.0);
+    // Wetter-Nebel: dicht am Boden, nach oben dünner; weit rausgezoomt etwas schwächer, damit die Stadt erkennbar bleibt
+    if (scene.climate.y > 0.0) {
+        // weit rausgezoomt: dünner und erst ab kurz vor dem Blickpunkt (Nebelmeer um die Stadt)
+        float fogD = scene.climate.y * 160.0 / max(focus, 160.0);
+        float fogStart = max(focus - 160.0, 0.0) * 0.9;
+        float above = max(vWorldPos.y - scene.weather.y, 0.0);
+        float ground = exp(-above / 22.0);
+        float dense = (1.0 - exp(-max(distCam - fogStart, 0.0) * fogD)) * mix(0.55, 1.0, ground);
+        fog = max(fog, min(dense, 0.94));
+    }
     color = mix(color, scene.skyColor.rgb, fog);
     color = applyOverlay(color, vWorldPos); // Übersichtskarte nach dem Dunst: auch in der Ferne deutlich
     outColor = vec4(max(color, 0.0), 1.0);

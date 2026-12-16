@@ -189,10 +189,20 @@ public:
     bool growRandom(uint32_t random);
     // Zone setzen: alle Häuser des Grundstücks sind dann erst einmal unbebaut
     void setZone(uint32_t lot, Zone zone, const RoadNetwork& roads);
+    // Grundstück wird ein öffentliches Gebäude (z. B. für Tests): Häuser weichen, Zone fällt weg
+    void setCivicType(uint32_t lot, CivicType type, int level, const RoadNetwork& roads);
     // Ein unbebautes Haus in einer Zone mit Nachfrage bauen (demand: Wohnen, Gewerbe, Industrie -1..1).
     // filter: darf an diesem Grundstück gebaut werden (z. B. Strom und Wasser). false = nichts gebaut
     bool developZone(uint32_t random, const std::array<float, 3>& demand, const RoadNetwork& roads,
                      const std::function<bool(uint32_t lot)>& filter);
+    // Was developZone zuletzt mit einem Industrie-/Gewerbebau gemacht hat (für Bürger-Meldungen); lot 0 = nichts
+    struct ZoneChange {
+        uint32_t lot = 0;
+        CivicType civic = CivicType::None;
+        int level = 0;
+        glm::vec2 center{0.0f};
+    };
+    ZoneChange takeZoneChange() { ZoneChange c = m_zoneChange; m_zoneChange = {}; return c; }
     // Freie Bauplätze je Zone (Wohnen, Gewerbe, Industrie)
     std::array<int, 3> unbuiltByZone() const;
     // Welche Häuser wachsen dürfen (z. B. nur mit Strom und Wasser); leer = alle
@@ -343,6 +353,7 @@ public:
                             const std::vector<bool>& curved = {}, ClipReport* report = nullptr) const;
 
 private:
+    ZoneChange m_zoneChange;
     // Schneidet Straßen-/Kreuzungsflächen und alle Grundstücke mit kleinerer ID heraus.
     // Ergebnis: größtes übrig bleibendes Stück (leer, wenn nichts bleibt).
     Polyline clipOutline(const Polyline& outline, uint32_t olderThan, const RoadNetwork& roads,

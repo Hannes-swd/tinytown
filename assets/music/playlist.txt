@@ -1,0 +1,9 @@
+# Datei|Titel|Jahreszeiten (erzeugt mit tools/music/make_songs.cpp und der MusicEngine)
+erster_schnee|Erster Schnee|winter,autumn
+glockengasse|Glockengasse|winter
+kaminabend|Kaminabend|winter,autumn
+eislauf_walzer|Eislauf-Walzer|winter
+winterabend|Winterabend|winter
+nebel_am_fluss|Nebel am Fluss|winter,autumn,spring
+cafe_am_platz|Café am Platz|winter,spring,summer,autumn
+schneeflocken|Schneeflocken|winter,spring,summer,autumn

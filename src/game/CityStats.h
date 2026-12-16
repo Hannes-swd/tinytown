@@ -100,6 +100,23 @@ struct MoveEvent {
     float age = 0.0f;
 };
 
+// Bürger-Meldung als Sprechblase über einem Haus: Beschwerde, Ereignis oder Warnung der Stadt
+enum class NoteKind : uint8_t { Complaint, Event, Warning };
+enum class NoteTopic : uint8_t {
+    Noise, Dirt, Power, Water, Jobs, School, Taxes, Garbage, Safety, Health, Transit, Nature, // Beschwerden
+    Fire, Crime, Baby, MoveIn, Level, NewBuilding, Record,                                  // Ereignisse
+    Money, Graves, Goods, Care, Seats                                                       // Warnungen
+};
+struct CitizenNote {
+    glm::vec3 pos{0.0f};  // über dem Haus
+    std::string text;
+    NoteKind kind = NoteKind::Complaint;
+    NoteTopic topic = NoteTopic::Noise;
+    float age = 0.0f;     // Sekunden seit dem Entstehen
+    float stamp = 0.0f;   // Spielzeit beim Entstehen (Verlauf)
+};
+constexpr float kNoteLife = 9.0f; // so lange steht eine Sprechblase (Spielsekunden)
+
 class CityStats {
 public:
     // dt = Spielzeit (Sekunden). Rechnet die Werte je Haus alle ~2 s neu; Zuzug, Wegzug, Geld jedes Bild.
@@ -161,6 +178,12 @@ public:
     const HouseStats* house(uint32_t lot, uint32_t house) const;
     const std::vector<HouseStats>& houses() const { return m_houses; }
     const std::vector<MoveEvent>& moveEvents() const { return m_events; }
+    // Bürger-Meldungen: sichtbare Sprechblasen und Verlauf (neueste zuerst, höchstens 40)
+    const std::vector<CitizenNote>& notes() const { return m_notes; }
+    const std::vector<CitizenNote>& noteLog() const { return m_noteLog; }
+    void pushNote(glm::vec3 pos, NoteKind kind, NoteTopic topic, std::string text);
+    // Meldung über dem Haus, das am nächsten an p liegt (z. B. für Gebäude-Ereignisse)
+    void pushNoteNear(glm::vec2 p, NoteKind kind, NoteTopic topic, std::string text);
 
     // Wahrscheinlichkeit (0..1), dass ein Haus beim automatischen Wachsen dran ist
     float growChance(uint32_t lot, uint32_t house) const;
@@ -260,6 +283,8 @@ public:
     const AgeInfo& ages() const { return m_ageInfo; }
     // Test: Zuzug f-mal so schnell
     void setMoveRate(float f) { m_moveRate = f; }
+    // Wetter: Zuschlag auf die Zufriedenheit (schön = etwas besser, Sturm = schlechter)
+    void setWeatherMood(float m) { m_weatherMood = m; }
 
 private:
     struct Source {
@@ -357,6 +382,16 @@ private:
     std::map<uint64_t, int> m_lightLevels;
     std::vector<Move> m_moves;
     std::vector<MoveEvent> m_events;
+    std::vector<CitizenNote> m_notes;
+    std::vector<CitizenNote> m_noteLog;
+    float m_noteTimer = 8.0f;
+    float m_warnTimer = 20.0f;
+    uint32_t m_noteSeed = 0x51ed27u;
+    std::array<float, 32> m_topicLast{};   // wann zuletzt je Thema (nicht zu oft dasselbe)
+    int m_recordPop = -1; // -1: beim ersten Zählen setzen (geladene Stadt meldet keinen alten Rekord)
+    glm::vec2 m_cemeteryPos{0.0f};
+    bool m_hasCemetery = false;
+    void updateNotes(float dt);
     std::vector<std::pair<float, int>> m_recent; // (Zeitpunkt, +/-Einwohner) der letzten 5 Minuten
 
     double m_money = 0.0;
@@ -393,6 +428,7 @@ private:
     float m_clock = 0.0f;
     float m_arrivals = 0.0f;     // angesammelter Zuzug (Familien)
     float m_moveRate = 1.0f;
+    float m_weatherMood = 0.0f;
     glm::vec3 m_eye{0.0f, 1e6f, 0.0f};
     const Districts* m_districts = nullptr;
     uint32_t m_random = 0x1234567u;
