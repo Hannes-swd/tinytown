@@ -1265,6 +1265,19 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
         p.line(0.0f, -0.3f, 0.0f, 0.2f);
         p.fillCircle(0.0f, 0.45f, 0.08f);
         break;
+    case Icon::Signpost:
+        // Wegweiser: Pfosten mit zwei Pfeilschildern
+        p.line(0.0f, -0.85f, 0.0f, 0.88f);
+        p.poly({{-0.55f, -0.65f}, {0.55f, -0.65f}, {0.8f, -0.42f}, {0.55f, -0.2f}, {-0.55f, -0.2f}}, true);
+        p.poly({{0.55f, 0.02f}, {-0.55f, 0.02f}, {-0.8f, 0.25f}, {-0.55f, 0.48f}, {0.55f, 0.48f}}, true);
+        break;
+    case Icon::Trade:
+        // zwei Pfeile gegeneinander (Ein- und Ausfuhr)
+        p.line(-0.8f, -0.3f, 0.75f, -0.3f);
+        p.poly({{0.4f, -0.62f}, {0.8f, -0.3f}, {0.4f, 0.02f}}, false);
+        p.line(0.8f, 0.35f, -0.75f, 0.35f);
+        p.poly({{-0.4f, 0.03f}, {-0.8f, 0.35f}, {-0.4f, 0.67f}}, false);
+        break;
     }
 }
 

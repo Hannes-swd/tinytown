@@ -564,6 +564,13 @@ void Railway::update(float dt, const LotCollection& lots, const RoadNetwork& roa
             t.v = 0.0f;
             t.s = target;
             t.dwell = kDwell;
+            if (const Lot* sl = lots.lot(line.stations[static_cast<size_t>(t.nextStop)]); sl && !sl->outline.empty()) {
+                glm::vec2 c(0.0f);
+                for (glm::vec2 q : sl->outline) {
+                    c += q / static_cast<float>(sl->outline.size());
+                }
+                t.doorTo = c;
+            }
             // Fahrgäste
             const uint32_t sid = line.stations[static_cast<size_t>(t.nextStop)];
             t.onboard *= 0.5f;
@@ -647,6 +654,10 @@ void Railway::appendViews(std::vector<VehicleView>& out) const {
             m[3] = glm::vec4(c.x, y, c.y, 1.0f);
             v.transform = m;
             v.speed = t.v;
+            if (k > 0 && t.dwell > 0.0f) { // Türen zum Bahnsteig hin
+                v.doorsOpen = std::clamp(std::min((kDwell - t.dwell) / 1.2f, t.dwell / 1.2f), 0.0f, 1.0f);
+                v.doorSide = glm::dot(t.doorTo - c, glm::vec2(m[0].x, m[0].z)) >= 0.0f ? 1.0f : -1.0f;
+            }
             v.id = 0x7f000000u + lid * 8u + static_cast<uint32_t>(k);
             out.push_back(v);
             s -= l + kGap;

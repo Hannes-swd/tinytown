@@ -6,6 +6,7 @@
 #include "city/RoadNetwork.h"
 #include "game/BuildTools.h"
 #include "game/CityStats.h"
+#include "game/Trade.h"
 #include "game/Districts.h"
 #include "game/Budget.h"
 #include "game/DayNight.h"
@@ -2117,6 +2118,7 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
             return true;
         case Tool::Utility: out = tools.utilityBit() == RoadNetwork::kUtilityTram ? Tab::Transit : Tab::Utility; return true;
         case Tool::Transit: out = Tab::Transit; return true;
+        case Tool::Connect: out = Tab::Transport; return true;
         case Tool::District: out = Tab::Districts; return true;
         case Tool::Demolish: out = Tab::Demolish; return true;
         case Tool::Nature: out = Tab::Nature; return true;
@@ -2432,6 +2434,14 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                 }
                 ImGui::PopID();
             }
+        }
+        // Anschluss an eine Nachbarstadt (Handel, Pendler, Touristen)
+        next();
+        vSeparator(kToolSize);
+        firstTool = true;
+        if (tool("##connect", Icon::Signpost, tools.tool() == Tool::Connect, "Anschluss an Nachbarstadt",
+                 "Straß" "enende (Sackgasse) oder Gleisende anklicken: dort geht es zu einer Nachbarstadt.\nWaren verkaufen und einkaufen, Pendler, Touristen. Anschluss nochmal anklicken = entfernen")) {
+            use(Tool::Connect);
         }
         showProblem();
         break;
@@ -3525,6 +3535,37 @@ void Ui::drawWalkHud(bool lampOn, bool running, float windowW, float windowH) {
     }
 }
 
+// Symbol einer Bürger-Meldung
+static Icon noteIcon(NoteTopic t) {
+    switch (t) {
+        case NoteTopic::Noise: return Icon::Noise;
+        case NoteTopic::Dirt:
+        case NoteTopic::Garbage: return Icon::Clean;
+        case NoteTopic::Power: return Icon::Bolt;
+        case NoteTopic::Water: return Icon::Drop;
+        case NoteTopic::Jobs: return Icon::Work;
+        case NoteTopic::School:
+        case NoteTopic::Seats: return Icon::School;
+        case NoteTopic::Taxes:
+        case NoteTopic::Money: return Icon::Coin;
+        case NoteTopic::Safety:
+        case NoteTopic::Crime: return Icon::Police;
+        case NoteTopic::Health:
+        case NoteTopic::Care: return Icon::Hospital;
+        case NoteTopic::Transit: return Icon::BusStop;
+        case NoteTopic::Nature: return Icon::TreeRound;
+        case NoteTopic::Fire: return Icon::Fire;
+        case NoteTopic::Baby:
+        case NoteTopic::MoveIn:
+        case NoteTopic::Record: return Icon::People;
+        case NoteTopic::Level:
+        case NoteTopic::NewBuilding: return Icon::Upgrade;
+        case NoteTopic::Graves: return Icon::Church;
+        case NoteTopic::Goods: return Icon::Van;
+    }
+    return Icon::Speech;
+}
+
 void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
     windowW /= m_uiScale; // vergrößerte Oberfläche: in logischen Punkten rechnen
     windowH /= m_uiScale;
@@ -3687,6 +3728,14 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
                 m_historyOpen = !m_historyOpen;
             }
         }
+        // Handel: sobald es einen Anschluss an eine Nachbarstadt gibt
+        if (m_trade != nullptr && m_trade->connected()) {
+            ImGui::SameLine(0.0f, 4.0f);
+            if (iconButton("##trade", Icon::Trade, m_tradeOpen, 28.0f, "Handel",
+                           "Nachbarst\xc3\xa4" "dte: Waren, Pendler und Touristen")) {
+                m_tradeOpen = !m_tradeOpen;
+            }
+        }
         // Bürger-Meldungen (Verlauf): sobald jemand etwas gesagt hat
         if (!s.noteLog().empty()) {
             ImGui::SameLine(0.0f, 4.0f);
@@ -3702,6 +3751,7 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
     drawBudgetWindow();
     drawHistoryWindow();
     drawNotesWindow();
+    drawTradeWindow();
 
     // ---- Buchungen unter der Stadtkasse ("−1.240 €" rot, "+300 €" grün), "Nicht genug Geld" ----
     {
@@ -3886,6 +3936,39 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
         drawIcon(draw, Icon::People, ImVec2(p0.x + 7.0f + iconW * 0.5f, c.y), iconW, ImGui::GetColorU32(col));
         draw->AddText(bold, fs, ImVec2(p0.x + 7.0f + iconW + 4.0f, c.y - ts.y * 0.5f), ImGui::GetColorU32(col), text);
     }
+    // ---- Anschlüsse an Nachbarstädte: Wegweiser-Schild am Straßen-/Gleisende ----
+    if (m_trade != nullptr) {
+        ImFont* bold = g_fontBold ? g_fontBold : ImGui::GetFont();
+        for (const Connection& c : m_trade->connections()) {
+            const glm::vec3 pos(c.pos.x, 6.0f, c.pos.y);
+            const float dist = glm::distance(pos, camera.eye);
+            const glm::vec4 clip = viewProj * glm::vec4(pos, 1.0f);
+            if (dist > 1500.0f || clip.w <= 0.1f) {
+                continue;
+            }
+            const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+            if (std::abs(ndc.x) > 1.1f || std::abs(ndc.y) > 1.1f) {
+                continue;
+            }
+            const ImVec2 a((ndc.x * 0.5f + 0.5f) * windowW, (ndc.y * 0.5f + 0.5f) * windowH);
+            const std::string text = std::string(c.rail ? "Bahn nach " : "") + c.town;
+            const float fs = bold->FontSize;
+            const ImVec2 ts = bold->CalcTextSizeA(fs, FLT_MAX, 0.0f, text.c_str());
+            const float iconW = fs * 1.2f;
+            const ImVec2 p0(a.x - (ts.x + iconW + 22.0f) * 0.5f, a.y - fs - 14.0f);
+            const ImVec2 p1(a.x + (ts.x + iconW + 22.0f) * 0.5f, a.y);
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+            const ImU32 green = IM_COL32(38, 118, 72, 235);
+            dl->AddRectFilled(ImVec2(p0.x + 1.0f, p0.y + 2.0f), ImVec2(p1.x + 1.0f, p1.y + 2.0f), IM_COL32(0, 0, 0, 50), 6.0f);
+            dl->AddRectFilled(p0, p1, green, 6.0f);
+            dl->AddRect(ImVec2(p0.x + 2.0f, p0.y + 2.0f), ImVec2(p1.x - 2.0f, p1.y - 2.0f), IM_COL32(255, 255, 255, 200), 5.0f, 0, 1.2f);
+            drawIcon(dl, c.rail ? Icon::Train : Icon::Signpost, ImVec2(p0.x + 8.0f + iconW * 0.5f, (p0.y + p1.y) * 0.5f), iconW,
+                     IM_COL32(255, 255, 255, 255));
+            dl->AddText(bold, fs, ImVec2(p0.x + 12.0f + iconW, (p0.y + p1.y) * 0.5f - ts.y * 0.5f), IM_COL32(255, 255, 255, 255),
+                        text.c_str());
+        }
+    }
+
     // ---- Bürger-Meldungen: Sprechblasen über Häusern (Klick: Kamera dorthin) ----
     {
         ImFont* font = ImGui::GetFont();
@@ -3908,55 +3991,25 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
             }
             const ImVec2 tip((ndc.x * 0.5f + 0.5f) * windowW, (ndc.y * 0.5f + 0.5f) * windowH);
             const float alpha = std::clamp(std::min(n.age / 0.4f, (kNoteLife - n.age) / 1.5f), 0.0f, 1.0f);
-            const float fs = font->FontSize * std::clamp(160.0f / dist, 0.8f, 1.1f);
-            const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, n.text.c_str());
-            const float iconW = fs * 1.25f;
-            const float padX = 9.0f, padY = 6.0f, tail = 9.0f;
-            const float w = padX + iconW + 6.0f + ts.x + padX;
-            const float hgt = std::max(ts.y, iconW) + padY * 2.0f;
-            const ImVec2 p0(tip.x - w * 0.5f, tip.y - tail - hgt);
-            const ImVec2 p1(tip.x + w * 0.5f, tip.y - tail);
-            Icon icon = Icon::Speech;
-            switch (n.topic) {
-            case NoteTopic::Noise: icon = Icon::Noise; break;
-            case NoteTopic::Dirt:
-            case NoteTopic::Garbage: icon = Icon::Clean; break;
-            case NoteTopic::Power: icon = Icon::Bolt; break;
-            case NoteTopic::Water: icon = Icon::Drop; break;
-            case NoteTopic::Jobs: icon = Icon::Work; break;
-            case NoteTopic::School:
-            case NoteTopic::Seats: icon = Icon::School; break;
-            case NoteTopic::Taxes:
-            case NoteTopic::Money: icon = Icon::Coin; break;
-            case NoteTopic::Safety:
-            case NoteTopic::Crime: icon = Icon::Police; break;
-            case NoteTopic::Health:
-            case NoteTopic::Care: icon = Icon::Hospital; break;
-            case NoteTopic::Transit: icon = Icon::BusStop; break;
-            case NoteTopic::Nature: icon = Icon::TreeRound; break;
-            case NoteTopic::Fire: icon = Icon::Fire; break;
-            case NoteTopic::Baby:
-            case NoteTopic::MoveIn:
-            case NoteTopic::Record: icon = Icon::People; break;
-            case NoteTopic::Level:
-            case NoteTopic::NewBuilding: icon = Icon::Upgrade; break;
-            case NoteTopic::Graves: icon = Icon::Church; break;
-            case NoteTopic::Goods: icon = Icon::Van; break;
-            }
-            const ImVec4 accent = n.kind == NoteKind::Complaint ? rgb(0.82f, 0.30f, 0.22f, alpha)
-                                  : n.kind == NoteKind::Warning ? rgb(0.88f, 0.56f, 0.10f, alpha)
-                                                                : rgb(0.22f, 0.52f, 0.80f, alpha);
-            // unsichtbares Fenster über der Blase: fängt die Maus (Klick springt zum Haus)
+            // Rundes Symbol (Farbe = Art), Text erst beim Darüberfahren als Pille daneben
+            const float scale = std::clamp(160.0f / dist, 0.8f, 1.15f);
+            const float rad = 15.0f * scale;
+            const ImVec2 c(tip.x, tip.y - rad - 6.0f * scale);
+            const Icon icon = noteIcon(n.topic);
+            const ImVec4 accent = n.kind == NoteKind::Complaint ? rgb(0.91f, 0.36f, 0.30f, alpha)
+                                  : n.kind == NoteKind::Warning ? rgb(0.96f, 0.62f, 0.16f, alpha)
+                                                                : rgb(0.27f, 0.58f, 0.92f, alpha);
+            // unsichtbares Fenster über dem Symbol: fängt die Maus (Klick springt zum Haus)
             char wid[32];
             std::snprintf(wid, sizeof(wid), "##note%d", idx);
-            ImGui::SetNextWindowPos(p0);
-            ImGui::SetNextWindowSize(ImVec2(w, hgt + tail));
+            ImGui::SetNextWindowPos(ImVec2(c.x - rad, c.y - rad));
+            ImGui::SetNextWindowSize(ImVec2(rad * 2.0f, rad * 2.0f));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
             bool hovered = false;
             if (ImGui::Begin(wid, nullptr,
                              ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
                                  ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus)) {
-                if (ImGui::InvisibleButton("##hit", ImVec2(w, hgt))) {
+                if (ImGui::InvisibleButton("##hit", ImVec2(rad * 2.0f, rad * 2.0f))) {
                     m_jump = n.pos;
                     m_hasJump = true;
                 }
@@ -3968,18 +4021,24 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
             ImGui::End();
             ImGui::PopStyleVar();
             ImDrawList* dl = ImGui::GetBackgroundDrawList();
-            const ImU32 paper = ImGui::GetColorU32(rgb(0.99f, 0.98f, 0.96f, alpha));
-            dl->AddRectFilled(ImVec2(p0.x + 1.0f, p0.y + 2.0f), ImVec2(p1.x + 1.0f, p1.y + 2.0f),
-                              IM_COL32(0, 0, 0, static_cast<int>(45 * alpha)), 11.0f);
-            dl->AddTriangleFilled(ImVec2(tip.x - 7.0f, p1.y - 1.0f), ImVec2(tip.x + 7.0f, p1.y - 1.0f), tip, paper);
-            dl->AddRectFilled(p0, p1, paper, 11.0f);
+            const float r = hovered ? rad * 1.12f : rad;
+            const ImU32 col = ImGui::GetColorU32(accent);
+            // weicher Schatten, kleine Spitze nach unten, Kreis in der Farbe der Art, weißes Symbol
+            dl->AddCircleFilled(ImVec2(c.x, c.y + 2.5f), r + 1.5f, IM_COL32(0, 0, 0, static_cast<int>(40 * alpha)), 32);
+            dl->AddTriangleFilled(ImVec2(c.x - r * 0.38f, c.y + r * 0.8f), ImVec2(c.x + r * 0.38f, c.y + r * 0.8f),
+                                  ImVec2(c.x, c.y + r + 6.0f * scale), col);
+            dl->AddCircleFilled(c, r, col, 32);
+            drawIcon(dl, icon, c, r * 1.15f, ImGui::GetColorU32(rgb(1.0f, 1.0f, 1.0f, alpha)));
             if (hovered) {
-                dl->AddRect(p0, p1, ImGui::GetColorU32(accent), 11.0f, 0, 1.5f);
+                const float fs = font->FontSize;
+                const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, n.text.c_str());
+                const ImVec2 q0(c.x + r + 8.0f, c.y - ts.y * 0.5f - 7.0f);
+                const ImVec2 q1(q0.x + ts.x + 24.0f, c.y + ts.y * 0.5f + 7.0f);
+                ImDrawList* fg = ImGui::GetForegroundDrawList();
+                fg->AddRectFilled(ImVec2(q0.x, q0.y + 2.0f), ImVec2(q1.x, q1.y + 2.0f), IM_COL32(0, 0, 0, 38), 999.0f);
+                fg->AddRectFilled(q0, q1, IM_COL32(255, 255, 255, 245), 999.0f);
+                fg->AddText(font, fs, ImVec2(q0.x + 12.0f, c.y - ts.y * 0.5f), IM_COL32(40, 40, 46, 255), n.text.c_str());
             }
-            dl->AddRectFilled(ImVec2(p0.x, p0.y + 5.0f), ImVec2(p0.x + 3.0f, p1.y - 5.0f), ImGui::GetColorU32(accent), 1.5f);
-            drawIcon(dl, icon, ImVec2(p0.x + padX + iconW * 0.5f, (p0.y + p1.y) * 0.5f), iconW, ImGui::GetColorU32(accent));
-            dl->AddText(font, fs, ImVec2(p0.x + padX + iconW + 6.0f, (p0.y + p1.y) * 0.5f - ts.y * 0.5f),
-                        ImGui::GetColorU32(rgb(0.20f, 0.20f, 0.22f, alpha)), n.text.c_str());
         }
     }
 }
@@ -4030,12 +4089,18 @@ void Ui::drawBudgetWindow() {
     row("Steuern Einwohner", b.residential, false);
     row("Steuern Läden und Büros", b.commercial, false);
     row("Steuern Industrie", b.industrial, false);
+    if (b.trade > 0.5) {
+        row("Handel und Touristen", b.trade, false);
+    }
     ImGui::Spacing();
     label("Ausgaben pro Minute");
     row("Öffentliche Gebäude", b.services, true);
     row("Kraftwerke, Wasser, Müll, Leitungen", b.utilities, true);
     row("Straßen", b.roads, true);
     row("Kreditraten", b.loans, true);
+    if (b.imports > 0.5) {
+        row("Wareneinkauf (Nachbarst\xc3\xa4" "dte)", b.imports, true);
+    }
     ImGui::Separator();
     {
         const double net = b.income() - b.expenses();
@@ -4575,11 +4640,86 @@ void Ui::drawNotesWindow() {
             break;
         }
         char buf[160];
-        std::snprintf(buf, sizeof(buf), "%s  (vor %.0f min)##n%d", n.text.c_str(), std::max(0.0f, (now - n.stamp) / 60.0f), i);
-        if (ImGui::Selectable(buf)) {
+        std::snprintf(buf, sizeof(buf), "      %s  (vor %.0f min)##n%d", n.text.c_str(), std::max(0.0f, (now - n.stamp) / 60.0f), i);
+        const ImVec2 rowPos = ImGui::GetCursorScreenPos();
+        const bool clicked = ImGui::Selectable(buf);
+        const ImVec4 accent = n.kind == NoteKind::Complaint ? rgb(0.82f, 0.30f, 0.22f, 1.0f)
+                              : n.kind == NoteKind::Warning ? rgb(0.88f, 0.56f, 0.10f, 1.0f)
+                                                            : rgb(0.22f, 0.52f, 0.80f, 1.0f);
+        const float rowH = ImGui::GetTextLineHeight();
+        drawIcon(ImGui::GetWindowDrawList(), noteIcon(n.topic), ImVec2(rowPos.x + rowH * 0.6f, rowPos.y + rowH * 0.5f), rowH,
+                 ImGui::GetColorU32(accent));
+        if (clicked) {
             m_jump = n.pos;
             m_hasJump = true;
         }
+    }
+    ImGui::End();
+}
+
+// Handel mit den Nachbarstädten: Anschlüsse, Waren, Pendler, Touristen
+void Ui::drawTradeWindow() {
+    if (!m_tradeOpen || m_trade == nullptr) {
+        return;
+    }
+    if (!m_trade->connected()) {
+        m_tradeOpen = false;
+        return;
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f - 250.0f, vp->WorkPos.y + 70.0f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(340.0f, 0.0f), ImGuiCond_Always);
+    ImGui::Begin("Handel", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        const ImVec2 ws = ImGui::GetWindowSize();
+        softShadow(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), ImGui::GetStyle().WindowRounding);
+    }
+    const float right = ImGui::GetWindowContentRegionMax().x;
+    {
+        const float y = ImGui::GetCursorPosY();
+        ImGui::SetCursorPosY(y + 3.0f);
+        title("Handel");
+        ImGui::SetCursorPos(ImVec2(right - 30.0f, y));
+        if (iconButton("##tradeclose", Icon::Close, false, 30.0f, "Schlie\xc3\x9f" "en")) {
+            m_tradeOpen = false;
+        }
+    }
+    const auto line = [&](const char* name, const std::string& value, ImVec4 col) {
+        ImGui::TextUnformatted(name);
+        ImGui::SameLine(right - ImGui::CalcTextSize(value.c_str()).x);
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        ImGui::TextUnformatted(value.c_str());
+        ImGui::PopStyleColor();
+    };
+    const ImVec4 green = rgb(0.18f, 0.55f, 0.28f);
+    const ImVec4 red = rgb(0.78f, 0.25f, 0.18f);
+    const ImVec4 grey = rgb(0.35f, 0.35f, 0.38f);
+    label("Nachbarst\xc3\xa4" "dte");
+    for (const Connection& c : m_trade->connections()) {
+        line(c.town.c_str(), c.rail ? "Bahn" : "Stra\xc3\x9f" "e", grey);
+    }
+    const TradeStats& s = m_trade->stats;
+    char buf[64];
+    ImGui::Spacing();
+    label("Waren pro Minute");
+    std::snprintf(buf, sizeof(buf), "%.0f  (+%s)", s.exportUnits, euro(s.exportPerMin).c_str());
+    line("Verkauft", buf, green);
+    std::snprintf(buf, sizeof(buf), "%.0f  (\xe2\x88\x92%s)", s.importUnits, euro(s.importPerMin).c_str());
+    line("Eingekauft", buf, s.importUnits > 0.5 ? red : grey);
+    ImGui::Spacing();
+    label("Pendler");
+    line("Arbeiten drau\xc3\x9f" "en", std::to_string(s.commutersOut), grey);
+    line("Kommen zur Arbeit", std::to_string(s.commutersIn), grey);
+    ImGui::Spacing();
+    label("Touristen");
+    std::snprintf(buf, sizeof(buf), "%d  (+%s)", s.tourists, euro(s.touristPerMin).c_str());
+    line("Hotelg\xc3\xa4" "ste", buf, s.tourists > 0 ? green : grey);
+    if (s.tourists == 0) {
+        hint("Hotels im Gewerbegebiet holen G\xc3\xa4" "ste. Kultur und Natur machen die Stadt beliebter.");
     }
     ImGui::End();
 }

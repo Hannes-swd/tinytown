@@ -3,6 +3,7 @@
 #include "game/Districts.h"
 #include "game/Transit.h"
 #include "game/Railway.h"
+#include "game/Trade.h"
 
 #include <glm/glm.hpp>
 
@@ -70,6 +71,8 @@ struct ViewState {
     bool hasRail = false;
     std::map<uint32_t, RailTrack> railTracks;
     std::map<uint32_t, TrainLine> trainLines;
+    bool hasTrade = false;
+    std::vector<Connection> connections; // Anschlüsse an Nachbarstädte
 };
 
 struct SaveInfo {

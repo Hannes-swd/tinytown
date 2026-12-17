@@ -161,3 +161,41 @@ def make_coach(name):
 make_loco("train_loco")
 make_coach("train_coach")
 print("TT_VEHICLE %s L=%.2f B=%.2f Licht=%.2f" % _VEHICLE_INFO[-1])
+
+
+# --- Schiebetüren (Bus, Straßenbahn, Personenwagen) ----------------------------------
+# Je Modell und Seite (p = +X, n = -X; rechts in Fahrtrichtung = -X) drei Teile in Fahrzeug-Koordinaten:
+#   <modell>_sdoorgap_<s>  dunkle Türöffnung knapp außen auf der Flanke
+#   <modell>_sdoor_<s>a    vordere Flügel aller Türen dieser Seite (kleineres Y), geschlossene Lage
+#   <modell>_sdoor_<s>b    hintere Flügel
+# Das Spiel zeichnet sie nur an der Haltestelle: Flügel treten etwas heraus und schieben auseinander
+# (Schiebeweg je Modell in main.cpp, kTransitDoorSlide).
+
+def make_slide_doors(name, doors, x_out, z0, z1):
+    for s, tag in ((1, "p"), (-1, "n")):
+        mine = [(y0, y1) for (ds, y0, y1) in doors if ds == s]
+        if not mine:
+            continue
+        g = Piece("%s_sdoorgap_%s" % (name, tag))
+        for (y0, y1) in mine:
+            xa, xb = s * x_out, s * (x_out + 0.006)
+            g.box("Reifen", min(xa, xb), y0, z0, max(xa, xb), y1, z1)
+        g.build()
+        for half in ("a", "b"):
+            q = Piece("%s_sdoor_%s%s" % (name, tag, half))
+            for (y0, y1) in mine:
+                ym = (y0 + y1) / 2
+                ya, yb = (y0, ym - 0.01) if half == "a" else (ym + 0.01, y1)
+                fa, fb = s * (x_out + 0.008), s * (x_out + 0.03)
+                q.box("Reifen", min(fa, fb), ya, z0, max(fa, fb), yb, z1)
+                ga, gb = s * (x_out + 0.012), s * (x_out + 0.034)
+                q.box("Glas", min(ga, gb), ya + 0.06, z0 + 0.08, max(ga, gb), yb - 0.06, z1 - 0.08)
+                ma, mb = s * (x_out + 0.03), s * (x_out + 0.036)
+                q.box("Metall", min(ma, mb), ya + 0.02, z0 + 0.95, max(ma, mb), ya + 0.05, z1 - 0.6)
+            q.build()
+
+
+make_slide_doors("bus_city", [(-1, -4.55, -3.65), (-1, -0.05, 1.20)], 1.271, 0.44, 2.52)
+make_slide_doors("tram_car", [(s, yc - 0.68, yc + 0.68) for s in (-1, 1) for yc in (-3.6, 0.0, 3.6)], 1.222, 0.32, 2.58)
+make_slide_doors("train_coach", [(s, yd - 0.45, yd + 0.45) for s in (-1, 1) for yd in (-6.0, 6.0)], 1.41, 1.15, 3.2)
+print("TT_SDOORS ok")

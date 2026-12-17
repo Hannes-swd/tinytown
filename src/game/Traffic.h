@@ -88,6 +88,8 @@ struct VehicleView {
     float speed = 0.0f; // m/s
     int indicator = 0; // -1 Blinker links, +1 rechts, 0 aus
     bool siren = false; // Blaulicht blinkt
+    float doorsOpen = 0.0f; // Bus/Bahn an der Haltestelle: 0 zu .. 1 ganz offen
+    float doorSide = -1.0f; // Türseite: Vorzeichen der Modell-X-Achse (-1 = rechts in Fahrtrichtung)
     uint32_t id = 0;
 };
 

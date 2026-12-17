@@ -20,6 +20,7 @@ class Utilities;
 class Emergency;
 class Traffic;
 class Districts;
+class Trade;
 
 // ===========================================================================
 // Stadtwerte: Einwohner, Geld (Steuern), Arbeitsplätze und Zufriedenheit.
@@ -115,7 +116,7 @@ struct CitizenNote {
     float age = 0.0f;     // Sekunden seit dem Entstehen
     float stamp = 0.0f;   // Spielzeit beim Entstehen (Verlauf)
 };
-constexpr float kNoteLife = 9.0f; // so lange steht eine Sprechblase (Spielsekunden)
+constexpr float kNoteLife = 9.0f; // so lange steht eine Sprechblase (echte Sekunden)
 
 class CityStats {
 public:
@@ -126,6 +127,8 @@ public:
     void setViewer(glm::vec3 eye) { m_eye = eye; }
     // Stadtteile: Regeln (Tempo 30, Rauchverbot ...) wirken auf die Werte
     void setDistricts(const Districts* districts) { m_districts = districts; }
+    // Nachbarstädte und Handel (Trade.h): Waren, Pendler, Touristen
+    void setTrade(Trade* trade) { m_trade = trade; }
     // Nahverkehr (Haltestellen/Bahnhöfe mit Linie): Punkt + Gehweite
     void setTransitSources(std::vector<std::pair<glm::vec2, float>> s) { m_transitSources = std::move(s); }
     // Stau-Karte: Punkte auf den Straßen mit Stau 0 (fließt) .. 1 (steht)
@@ -184,6 +187,8 @@ public:
     void pushNote(glm::vec3 pos, NoteKind kind, NoteTopic topic, std::string text);
     // Meldung über dem Haus, das am nächsten an p liegt (z. B. für Gebäude-Ereignisse)
     void pushNoteNear(glm::vec2 p, NoteKind kind, NoteTopic topic, std::string text);
+    // Sprechblasen altern in echter Zeit (bleiben auch bei 3x lesbar)
+    void ageNotes(float realDt);
 
     // Wahrscheinlichkeit (0..1), dass ein Haus beim automatischen Wachsen dran ist
     float growChance(uint32_t lot, uint32_t house) const;
@@ -233,8 +238,10 @@ public:
         double utilities = 0.0;   // Unterhalt: Kraftwerke, Wasser, Müll, Leitungen
         double roads = 0.0;       // Unterhalt: Straßen
         double loans = 0.0;       // Kreditraten
-        double income() const { return residential + commercial + industrial; }
-        double expenses() const { return services + utilities + roads + loans; }
+        double trade = 0.0;       // Handel: verkaufte Waren und Touristen
+        double imports = 0.0;     // eingekaufte Waren (Nachbarstädte)
+        double income() const { return residential + commercial + industrial + trade; }
+        double expenses() const { return services + utilities + roads + loans + imports; }
     };
     const BudgetLines& budget() const { return m_budget; }
     float expensePerMinute() const { return m_expensePerMin; }
@@ -348,6 +355,8 @@ private:
         bool factory = true;
     };
     std::vector<IndustryLot> m_industryLots;
+    std::map<uint32_t, uint8_t> m_commerceTypes; // Gewerbe-Grundstück -> CivicType (Hotels für Touristen)
+    int m_commuteIn = 0;
     std::vector<IndustryLot> m_commerceLots; // Gewerbebauten (factory = Büro/Hotel: ohne Waren)
     int m_industryJobs = 0;
     struct Delivery {
@@ -431,6 +440,10 @@ private:
     float m_weatherMood = 0.0f;
     glm::vec3 m_eye{0.0f, 1e6f, 0.0f};
     const Districts* m_districts = nullptr;
+    Trade* m_trade = nullptr;
+    std::vector<Delivery> m_tradeTrips; // Pendlerautos und Handels-Lkw
+    float m_tradeTimer = 5.0f;
+    void tradeTraffic(float dt, Traffic& traffic);
     uint32_t m_random = 0x1234567u;
     uint32_t m_sourceSig = 0xFFFFFFFFu;
     uint32_t m_version = 1;

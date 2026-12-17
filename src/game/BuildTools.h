@@ -44,6 +44,7 @@ enum class Tool {
     Utility,   // Leitung (Strom/Wasser) auf Straßen legen oder entfernen (Klicken oder Ziehen)
     District,  // Stadtteil umranden (Ecken klicken, Enter = fertig; Ecken ziehen = verschieben)
     Transit,   // Nahverkehr: Haltestelle setzen/entfernen, Linie anlegen (Busbahnhof + Haltestellen anklicken)
+    Connect,   // Anschluss an eine Nachbarstadt: Straßen- oder Gleisende anklicken (nochmal = entfernen)
 };
 
 // Bau-Werkzeuge: Eingaben -> Änderungen an Straßen und Grundstücken.
@@ -271,6 +272,15 @@ public:
     enum class TransitMode { Stop, Line, Erase, Rail, RailErase };
     void setTransit(Transit* transit) { m_transit = transit; }
     void setRailway(Railway* railway) { m_railway = railway; }
+    // Anschluss-Werkzeug: Klicks (Bodenpunkt) für main.cpp abholen
+    bool takeConnectClick(glm::vec2& p) {
+        if (!m_connectClick) {
+            return false;
+        }
+        p = *m_connectClick;
+        m_connectClick.reset();
+        return true;
+    }
     void setTransitTool(TransitMode mode) {
         setTool(Tool::Transit);
         m_transitMode = mode;
@@ -304,6 +314,7 @@ public:
     bool debugRoadDrag(glm::vec2 from, glm::vec2 to);
 
 private:
+    std::optional<glm::vec2> m_connectClick;
     std::function<bool(double)> m_canAfford;
     double m_planCost = 0.0;
     double m_extraCost = 0.0;

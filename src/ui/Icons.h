@@ -55,6 +55,8 @@ enum class Icon {
     SkipSong,
     // Bürger-Meldungen (Sprechblase) und Warnung (Dreieck)
     Speech, Warning,
+    // Nachbarstädte und Handel
+    Signpost, Trade,
 };
 
 // Symbol in ein Quadrat der Kantenlänge size um center zeichnen

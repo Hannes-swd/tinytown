@@ -23,6 +23,7 @@ class Utilities;
 class RoadNetwork;
 class CityStats;
 class Districts;
+class Trade;
 class Transit;
 class Railway;
 enum class StatMap : uint8_t;
@@ -94,6 +95,9 @@ public:
     }
     void openPanels(bool budget, bool history) { m_budgetOpen = budget; m_historyOpen = history; } // Test
     void openNotes(bool open) { m_notesOpen = open; } // Test
+    // Nachbarstädte und Handel (Anschluss-Schilder, Handelsfenster)
+    void setTrade(const Trade* trade) { m_trade = trade; }
+    void openTrade(bool open) { m_tradeOpen = open; } // Test
     // Klick auf eine Bürger-Meldung: dorthin schauen (einmal abholen)
     bool takeJump(glm::vec3& to) {
         if (!m_hasJump) {
@@ -199,6 +203,9 @@ private:
     void drawBudgetWindow();
     void drawHistoryWindow();
     void drawNotesWindow();
+    void drawTradeWindow();
+    const Trade* m_trade = nullptr;
+    bool m_tradeOpen = false;
     bool m_notesOpen = false;   // Verlauf der Bürger-Meldungen
     bool m_hasJump = false;     // Klick auf eine Meldung: Kamera dorthin
     glm::vec3 m_jump{0.0f};

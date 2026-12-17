@@ -6,6 +6,7 @@
 #include "city/Lots.h"
 #include "city/Nature.h"
 #include "game/Districts.h"
+#include "game/Trade.h"
 #include "city/RoadNetwork.h"
 #include "game/Budget.h"
 #include "geometry/Polyline.h"
@@ -241,6 +242,7 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
     m_industryJobs = 0;
     m_industryLots.clear();
     m_commerceLots.clear();
+    m_commerceTypes.clear();
     m_hasCemetery = false;
     m_ageInfo.schoolSeats = 0;
     m_ageInfo.careSeats = 0;
@@ -421,6 +423,7 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
                 m_industryLots.push_back({id, c, lvl, lot.civic != CivicType::Warehouse});
             } else if (isCommerce(lot.civic)) {
                 m_commerceLots.push_back({id, c, lvl, lot.civic == CivicType::Office || lot.civic == CivicType::Hotel});
+                m_commerceTypes[id] = static_cast<uint8_t>(lot.civic);
             } else {
                 const double upkeep = civicPrice(lot.civic, lvl, 0.0f) * kCivicUpkeep;
                 (utilityOf(lot.civic) != UtilityService::None ? m_upkeepUtilities : m_upkeepServices) += upkeep;
@@ -952,7 +955,7 @@ void CityStats::ageTick(float dt) {
         }
         const int couples = adults / 2;
         for (int i = 0; i < couples && h.residents + born < h.capacity; ++i) {
-            born += ageRandom() < 0.03f * (0.5f + h.happiness) ? 1 : 0;
+            born += ageRandom() < 0.036f * (0.5f + h.happiness) ? 1 : 0;
         }
         h.kids += born - grownUp;
         h.seniors += aged - died;
@@ -1224,6 +1227,7 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
     // Zuzug, Wegzug, Umzugswagen
     migrate(dt, traffic);
     deliverGoods(dt, traffic); // Lkw bringen Waren aus der Industrie zu den Läden
+    tradeTraffic(dt, traffic); // Pendler und Handels-Lkw über die Anschlüsse
     ageTick(dt); // Älterwerden, Geburten, Sterbefälle
     for (MoveEvent& e : m_events) {
         e.age += dt;
@@ -1301,7 +1305,36 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
     }
     m_shops = shops;
     m_workers = static_cast<int>(std::lround(static_cast<float>(population) * kWorkShare));
-    m_employment = m_workers > 0 ? std::min(1.0f, static_cast<float>(m_jobs) / static_cast<float>(m_workers)) : 1.0f;
+    // Pendler: mit Anschluss arbeiten Arbeitslose draußen, freie Stellen holen Leute von außen
+    int commuteOut = 0, commuteIn = 0;
+    if (m_trade != nullptr && m_trade->connected()) {
+        const int cap = static_cast<int>(150.0f * m_trade->capacity());
+        commuteOut = std::min(cap, static_cast<int>(static_cast<float>(std::max(0, m_workers - m_jobs)) * 0.7f));
+        commuteIn = std::min(cap, static_cast<int>(static_cast<float>(std::max(0, m_jobs - m_workers)) * 0.6f));
+    }
+    m_employment = m_workers > 0 ? std::min(1.0f, static_cast<float>(m_jobs + commuteOut) / static_cast<float>(m_workers)) : 1.0f;
+    // Touristen: Hotels füllen sich mit Gästen von außen (schöne, kulturreiche Stadt = mehr)
+    int tourists = 0;
+    if (m_trade != nullptr && m_trade->connected()) {
+        int rooms = 0;
+        for (const IndustryLot& l : m_commerceLots) {
+            rooms += l.factory && m_commerceTypes.count(l.lot) && m_commerceTypes.at(l.lot) == static_cast<uint8_t>(CivicType::Hotel) ? 20 * l.level : 0;
+        }
+        const float attract = std::clamp(0.3f + 0.4f * static_cast<float>(population > 0 ? avg[static_cast<size_t>(Factor::Culture)] / population : 0.0) +
+                                             0.3f * static_cast<float>(population > 0 ? avg[static_cast<size_t>(Factor::Nature)] / population : 0.0),
+                                         0.0f, 1.0f);
+        tourists = static_cast<int>(static_cast<float>(rooms) * attract);
+        const double perMin = tourists * 0.3;
+        incomePerSec += perMin / 60.0;
+        lines.trade += perMin;
+        m_trade->stats.touristPerMin = perMin;
+    }
+    if (m_trade != nullptr) {
+        m_trade->stats.commutersOut = commuteOut;
+        m_trade->stats.commutersIn = commuteIn;
+        m_trade->stats.tourists = tourists;
+    }
+    m_commuteIn = commuteIn;
     m_happiness = population > 0 ? static_cast<float>(weighted / population) : 0.0f;
     for (int i = 0; i < kFactors; ++i) {
         m_average[static_cast<size_t>(i)] = population > 0 ? static_cast<float>(avg[static_cast<size_t>(i)] / population) : 0.0f;
@@ -1320,13 +1353,34 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
             made += (l.factory ? 12.0 : 6.0) * l.level;
         }
         const double need = std::max(1.0, 6.0 * shops);
-        const float target = std::clamp(0.35f + static_cast<float>(made / need) * 0.65f, 0.0f, 1.0f);
+        float target = std::clamp(0.35f + static_cast<float>(made / need) * 0.65f, 0.0f, 1.0f);
+        // Handel mit den Nachbarstädten: Überschuss verkaufen, Fehlendes teurer einkaufen
+        if (m_trade != nullptr) {
+            TradeStats& ts = m_trade->stats;
+            ts.exportUnits = ts.importUnits = ts.exportPerMin = ts.importPerMin = 0.0;
+            if (m_trade->connected()) {
+                const double cap = 60.0 * m_trade->capacity();
+                if (made > need) {
+                    ts.exportUnits = std::min(made - need, cap);
+                    ts.exportPerMin = ts.exportUnits * 0.9;
+                } else if (shops > 0) {
+                    ts.importUnits = std::min(need - made, cap);
+                    ts.importPerMin = ts.importUnits * 1.4;
+                    target = std::clamp(0.35f + static_cast<float>((made + ts.importUnits) / need) * 0.65f, 0.0f, 1.0f);
+                }
+                incomePerSec += ts.exportPerMin / 60.0;
+                lines.trade += ts.exportPerMin;
+                lines.imports += ts.importPerMin;
+            }
+        }
         m_goods += (target - m_goods) * std::min(1.0f, dt * 0.05f);
     }
     // Nachfrage W/G/I: freie Wohnungen bremsen Wohnen, Arbeitslose und fehlende Läden/Waren treiben Gewerbe und Industrie
     {
         const float freeShare = capacity > 0 ? static_cast<float>(m_free) / static_cast<float>(capacity) : 0.0f;
-        const float jobGap = static_cast<float>(m_workers - m_jobs) / static_cast<float>(std::max(30, m_workers));
+        // Pendler von außen füllen Stellen, Pendler nach draußen nehmen Arbeitslose mit
+        const int workersEff = m_workers + m_commuteIn - (m_trade != nullptr ? m_trade->stats.commutersOut : 0);
+        const float jobGap = static_cast<float>(workersEff - m_jobs) / static_cast<float>(std::max(30, m_workers));
         const float shopGap = (static_cast<float>(population) / 40.0f - static_cast<float>(shops)) /
                               std::max(3.0f, static_cast<float>(population) / 40.0f);
         // Wohnen: Leerstand über 15 % bremst; mehr Arbeitsplätze als Arbeiter ziehen Leute an
@@ -1334,7 +1388,9 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
         // Gewerbe/Industrie: Arbeitsplatz-Überschuss (z. B. viele öffentliche Gebäude) bremst nur mäßig
         const float jobPull = std::clamp(jobGap, -0.3f, 1.0f);
         const float cm = 0.1f + jobPull * 1.0f + shopGap * 0.8f;
-        const float in = jobPull * 1.0f + (1.0f - m_goods) * 0.7f - 0.1f;
+        // mit Anschluss: Nachbarstädte kaufen Waren (Industrie hat immer etwas Nachfrage)
+        const float exportPull = m_trade != nullptr && m_trade->connected() ? 0.25f : 0.0f;
+        const float in = jobPull * 1.0f + (1.0f - m_goods) * 0.7f - 0.1f + exportPull;
         m_demand = {std::clamp(r, -1.0f, 1.0f), std::clamp(cm, -1.0f, 1.0f), std::clamp(in, -1.0f, 1.0f)};
     }
     // Ausgaben: Unterhalt und Kreditraten
@@ -1356,7 +1412,7 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
     m_money += incomePerSec * dt;
     m_earned += incomePerSec * dt;
     if (!m_sandbox) {
-        m_money -= (lines.services + lines.utilities + lines.roads) * dt / 60.0;
+        m_money -= (lines.services + lines.utilities + lines.roads + lines.imports) * dt / 60.0;
     }
 
     // Verlauf (Statistik-Fenster)
@@ -1702,11 +1758,14 @@ void CityStats::pushNoteNear(glm::vec2 p, NoteKind kind, NoteTopic topic, std::s
     pushNote(pos, kind, topic, std::move(text));
 }
 
-void CityStats::updateNotes(float dt) {
+void CityStats::ageNotes(float realDt) {
     for (CitizenNote& n : m_notes) {
-        n.age += dt;
+        n.age += realDt;
     }
     std::erase_if(m_notes, [](const CitizenNote& n) { return n.age > kNoteLife; });
+}
+
+void CityStats::updateNotes(float dt) {
     if (m_houses.empty()) {
         return;
     }
@@ -1732,7 +1791,7 @@ void CityStats::updateNotes(float dt) {
     // --- Beschwerden: ein unzufriedenes Haus meldet sich ---
     m_noteTimer -= dt;
     if (m_noteTimer <= 0.0f) {
-        m_noteTimer = 14.0f + rnd() * 10.0f;
+        m_noteTimer = 40.0f + rnd() * 30.0f;
         struct Pick {
             const HouseStats* house = nullptr;
             NoteTopic topic = NoteTopic::Noise;
@@ -1779,7 +1838,7 @@ void CityStats::updateNotes(float dt) {
     // --- Warnungen der Stadt ---
     m_warnTimer -= dt;
     if (m_warnTimer <= 0.0f) {
-        m_warnTimer = 30.0f;
+        m_warnTimer = 60.0f;
         const HouseStats& any = m_houses[static_cast<size_t>(rnd() * static_cast<float>(m_houses.size())) % m_houses.size()];
         const AgeInfo& ai = m_ageInfo;
         if (!m_sandbox && m_money < 2000.0 && m_incomePerMin < m_expensePerMin && ready(NoteTopic::Money, 120.0f)) {
@@ -1806,6 +1865,76 @@ void CityStats::updateNotes(float dt) {
         } else if (ai.seniors > 10 && ai.seniors > ai.careSeats * 3 && ready(NoteTopic::Care, 150.0f)) {
             pushNote(above(any), NoteKind::Warning, NoteTopic::Care, "Es fehlen Pflegepl\xc3\xa4tze f\xc3\xbcr die Alten!");
         }
+    }
+}
+
+} // namespace tt
+
+// ===========================================================================
+// Verkehr über die Anschlüsse: Pendlerautos und Handels-Lkw
+// ===========================================================================
+namespace tt {
+
+void CityStats::tradeTraffic(float dt, Traffic& traffic) {
+    for (Delivery& d : m_tradeTrips) {
+        d.timer += dt;
+        const Traffic::MissionState ms = traffic.missionState(d.vehicle);
+        if (ms == Traffic::MissionState::Gone) {
+            d.state = 3;
+        } else if ((ms == Traffic::MissionState::Arrived && d.timer > 2.0f) || d.timer > 240.0f) {
+            traffic.release(d.vehicle); // angekommen: fährt in die Garage bzw. aus der Stadt
+            d.state = 3;
+        }
+    }
+    std::erase_if(m_tradeTrips, [](const Delivery& d) { return d.state == 3; });
+    if (m_trade == nullptr || !m_trade->connected() || m_houses.empty()) {
+        return;
+    }
+    const TradeStats& ts = m_trade->stats;
+    const double activity = ts.commutersIn + ts.commutersOut + ts.tourists + (ts.exportUnits + ts.importUnits) * 2.0;
+    if (activity < 1.0 || m_tradeTrips.size() >= 6) {
+        return;
+    }
+    m_tradeTimer -= dt;
+    if (m_tradeTimer > 0.0f) {
+        return;
+    }
+    m_tradeTimer = std::clamp(static_cast<float>(400.0 / activity), 6.0f, 40.0f);
+    m_deliverySeed = m_deliverySeed * 1664525u + 1013904223u;
+    const uint32_t r = m_deliverySeed;
+    const std::vector<Connection>& conns = m_trade->connections();
+    std::vector<const Connection*> roadConns;
+    for (const Connection& c : conns) {
+        if (!c.rail) {
+            roadConns.push_back(&c);
+        }
+    }
+    if (roadConns.empty()) {
+        return; // nur Bahn: Pendler und Waren fahren mit dem Zug
+    }
+    const Connection& con = *roadConns[(r >> 4) % roadConns.size()];
+    const glm::vec2 gate = con.pos - con.dir * 4.0f;
+    const HouseStats& house = m_houses[(r >> 10) % m_houses.size()];
+    const bool truck = (ts.exportUnits + ts.importUnits) > 0.0 && (r >> 20) % 3u == 0u;
+    glm::vec2 from = gate, to = house.front;
+    if (truck) {
+        if (ts.exportUnits > 0.0 && !m_industryLots.empty()) {
+            from = m_industryLots[(r >> 12) % m_industryLots.size()].center;
+            to = gate;
+        }
+    } else if (((r >> 16) & 1u) && ts.commutersOut > 0) {
+        from = house.front; // Pendler fährt hinaus
+        to = gate;
+    }
+    static const char* kCars[] = {"car_compact", "car_sedan", "car_wagon", "car_suv", "car_small"};
+    static const char* kCarColors[] = {"Auto schwarz", "Auto silber", "Auto grau", "Auto anthrazit", "Auto dunkelblau", "Auto blau"};
+    const int model = vehicleModelIndex(truck ? "truck_box" : kCars[(r >> 24) % 5u]);
+    const int palette = truck ? std::max(0, vehiclePaletteIndex("Lkw weiß")) : std::max(0, vehiclePaletteIndex(kCarColors[(r >> 8) % 6u]));
+    if (model < 0) {
+        return;
+    }
+    if (const uint32_t id = traffic.dispatch(model, palette, from, to, false)) {
+        m_tradeTrips.push_back({id, 0, 0.0f});
     }
 }
 

@@ -23,7 +23,7 @@ namespace tt {
 namespace {
 
 constexpr uint32_t kMagic = 0x56535454u; // "TTSV"
-constexpr uint32_t kVersion = 16;   // 2: Ruinen (Lot::ruins), 3: Gehwege an Straßen, 4: Einbahnstraßen, 5: Kreisverkehr,
+constexpr uint32_t kVersion = 17;   // 2: Ruinen (Lot::ruins), 3: Gehwege an Straßen, 4: Einbahnstraßen, 5: Kreisverkehr,
                                     // 6: Leitungen (Strom/Wasser) an Straßen,
                                     // 7: Blöcke des Blockrands in upgrades/facades/ruins (Schlüssel kBlockFlag | Nr.;
                                     //    Format gleich, ältere Programme sollen solche Stände aber nicht laden),
@@ -35,6 +35,7 @@ constexpr uint32_t kVersion = 16;   // 2: Ruinen (Lot::ruins), 3: Gehwege an Str
                                     //     Alter je Haus (Kinder, Senioren), belegte Gräber
                                     // 15: Nahverkehr (Haltestellen, Buslinien)
                                     // 16: Eisenbahn (Gleise, Zuglinien)
+                                    // 17: Anschlüsse an Nachbarstädte (Handel)
 constexpr uint32_t kOldestVersion = 1; // ältere Stände lassen sich noch laden
 const char* const kExtension = ".ttsave";
 
@@ -300,6 +301,13 @@ void io(Archive& a, RailTrack& t) {
     io(a, t.id);
     io(a, t.path);
 }
+void io(Archive& a, Connection& c) {
+    io(a, c.id);
+    io(a, c.pos);
+    io(a, c.dir);
+    io(a, c.rail);
+    io(a, c.town);
+}
 void io(Archive& a, TrainLine& l) {
     io(a, l.id);
     io(a, l.stations);
@@ -436,6 +444,10 @@ void io(Archive& a, CityData& c) {
         io(a, c.view.railTracks);
         io(a, c.view.trainLines);
         c.view.hasRail = a.ok();
+    }
+    if (a.version >= 17) {
+        io(a, c.view.connections);
+        c.view.hasTrade = a.ok();
     }
     uint32_t end = 0x444E45u; // "END": Datei vollständig
     io(a, end);

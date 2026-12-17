@@ -140,6 +140,7 @@ add_executable(TinyTown
     src/game/Budget.h
     src/game/Budget.cpp
     src/game/Districts.cpp
+    src/game/Trade.cpp
     src/game/SaveGame.h
     src/game/SaveGame.cpp
     src/game/Picking.h

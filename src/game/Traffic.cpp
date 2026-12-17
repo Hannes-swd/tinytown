@@ -4419,6 +4419,10 @@ std::vector<VehicleView> Traffic::views() const {
         view.braking = v.acc < -0.8f || v.v < 0.1f;
         view.speed = v.v;
         view.siren = v.siren;
+        if (!v.lineStops.empty() && v.dwell > 0.0f) { // Türen: auf nach dem Halten, zu vor der Abfahrt (9 s)
+            view.doorsOpen = std::min(1.0f, std::min(v.dwell / 0.9f, (9.0f - v.dwell) / 0.9f));
+            view.doorsOpen = view.doorsOpen < 0.0f ? 0.0f : view.doorsOpen;
+        }
         view.id = v.id;
 
         // Blinker: beim Ausparken links, beim Einparken rechts, beim Spurwechsel, vor und in Kurven

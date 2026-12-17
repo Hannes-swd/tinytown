@@ -2674,6 +2674,10 @@ void BuildTools::onLeftDown(bool doubleClick, bool shift) {
         transitClick(*m_cursor, doubleClick);
         break;
 
+    case Tool::Connect:
+        m_connectClick = *m_cursor;
+        break;
+
     case Tool::Utility:
         paintUtility(*m_cursor);
         m_painting = true;
@@ -2945,6 +2949,7 @@ std::string BuildTools::roadKindName() const {
 std::string BuildTools::baseStatusText() const {
     switch (m_tool) {
     case Tool::Transit: return transitStatus();
+    case Tool::Connect: return "Anschluss: Straß" "enende (Sackgasse) oder Gleisende am Rand anklicken  |  Anschluss anklicken = entfernen";
     case Tool::District:
         return drawing() ? "Stadtteil: weiter Ecken klicken  |  Startpunkt / Enter / Rechtsklick = fertig  |  Rücktaste = zurück"
                          : "Stadtteil: Ecken klicken, um ihn zu umranden  |  Ecke ziehen = verschieben  |  Namen anklicken = Regeln";
@@ -3514,6 +3519,10 @@ MeshData BuildTools::buildPreview() const {
     case Tool::Transit:
         transitPreview(mesh);
         marker(*m_cursor, glm::vec3(0.95f, 0.75f, 0.15f), 0.6f);
+        break;
+
+    case Tool::Connect:
+        marker(*m_cursor, glm::vec3(0.25f, 0.75f, 0.45f), 0.9f);
         break;
 
     case Tool::Utility: {

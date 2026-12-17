@@ -108,6 +108,7 @@ private:
         float v = 0.0f;
         float dwell = 0.0f;
         int nextStop = 1;           // Index in stops
+        glm::vec2 doorTo{0.0f};     // Bahnsteig-Seite beim Halt (Mitte des Bahnhofs)
         float onboard = 0.0f;
         uint32_t pathFor = 0;       // Version, für die path gilt
     };

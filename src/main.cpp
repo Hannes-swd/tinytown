@@ -37,6 +37,7 @@
 #include "game/Utilities.h"
 #include "game/Transit.h"
 #include "game/Railway.h"
+#include "game/Trade.h"
 #include "game/CityStats.h"
 #include "game/Budget.h"
 #include "game/People.h"
@@ -1424,6 +1425,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
         utilities.setGarbageRate(g_garbageRate);
         tt::Transit transit; // Nahverkehr: Haltestellen, Linien, Linienbusse
         tt::Railway railway; // Eisenbahn: Gleise, Bahnhöfe, Züge, Bahnübergänge
+        tt::Trade trade;     // Anschlüsse an Nachbarstädte: Waren, Pendler, Touristen
+        cityStats.setTrade(&trade);
         railway.setTerrain(&terrain);
         const tt::MeshHandle railMesh = renderer.createMesh({});
         {
@@ -1724,6 +1727,31 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
         }
+        // Schiebetüren von Bus, Straßenbahn und Personenwagen (transit_kit.py): je Seite Öffnung + zwei Flügel
+        struct TransitDoorParts {
+            tt::InstanceHandle inst[6]{}; // gap_p, a_p, b_p, gap_n, a_n, b_n
+            bool has[6] = {false, false, false, false, false, false};
+            float slide = 0.5f;           // Schiebeweg eines Flügels (m)
+        };
+        std::vector<TransitDoorParts> transitDoorParts(tt::vehicleModels().size());
+        std::vector<std::vector<tt::InstanceData>> transitDoorData(tt::vehicleModels().size() * 6);
+        for (size_t m = 0; m < tt::vehicleModels().size(); ++m) {
+            static const char* kSuffix[6] = {"_sdoorgap_p", "_sdoor_pa", "_sdoor_pb", "_sdoorgap_n", "_sdoor_na", "_sdoor_nb"};
+            const std::string base = tt::vehicleModels()[m].piece;
+            transitDoorParts[m].slide = base == "tram_car" ? 0.62f : base == "train_coach" ? 0.40f : 0.42f;
+            for (int k = 0; k < 6; ++k) {
+                const int index = kit.pieceIndex(base + kSuffix[k]);
+                if (index < 0 || static_cast<size_t>(index) >= pieceMeshes.size()) {
+                    continue;
+                }
+                transitDoorParts[m].has[k] = true;
+                transitDoorParts[m].inst[k] = renderer.createInstances({});
+                tt::SceneObject obj;
+                obj.mesh = pieceMeshes[static_cast<size_t>(index)];
+                obj.instances = transitDoorParts[m].inst[k];
+                scene.push_back(obj);
+            }
+        }
         // Leute: Figuren mit Skelett (assets/kit/tt_people.glb), je Modell eine Instanzliste, Knochen je Bild
         tt::SkinnedModelSet peopleModels;
         tt::People people;
@@ -1818,6 +1846,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             return static_cast<float>(growDice >> 8) / 16777216.0f < cityStats.growChance(lot, house);
         });
         ui.setCityStats(&cityStats);
+        ui.setTrade(&trade);
         ui.openPanels(g_panels, g_panels);
         // Baukosten (game/Budget.h): Wert der Stadt vor und nach den Eingaben des Spielers vergleichen
         tools.setBudget([&cityStats](double cost) { return cityStats.canAfford(cost); });
@@ -2273,6 +2302,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             const float simSpeed = g_simSpeed * ui.gameSpeed();
             timeOfDay.speed = g_fixedTime ? 0.0f : ui.gameSpeed();
             cityStats.ageCharges(std::min(dt, 0.25f));
+            cityStats.ageNotes(std::min(dt, 0.25f));
             last = now;
             if (g_fpsLog) { // Test: Bildrate (Mittel und schlechtestes Bild) alle 2 s
                 static double fpsAcc = 0.0;
@@ -2724,6 +2754,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     lots.takeFresh();
                     cityStats.setMoney(tt::kStartBudget); // neue Stadt bzw. alter Stand ohne Geld: Startbudget
                     districts.clear();
+                    trade.clear();
                     tools.selectDistrict(0);
                 };
                 switch (req.kind) {
@@ -2751,6 +2782,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         v.hasRail = true;
                         v.railTracks = railway.tracks();
                         v.trainLines = railway.lines();
+                        v.hasTrade = true;
+                        v.connections = trade.connections();
                         v.hasPaid = true;
                         for (const auto& [k, p] : ledger.paid()) {
                             v.paid[k] = static_cast<float>(p);
@@ -2780,6 +2813,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                         v.hasRail ? v.trainLines : std::map<uint32_t, tt::TrainLine>{});
                         if (v.hasDistricts) {
                             districts.restore(v.districts);
+                        }
+                        if (v.hasTrade) {
+                            trade.set(v.connections);
                         }
                         if (v.hasEconomy) {
                             cityStats.restore({v.money, v.earned, v.occupancy, v.occupancyIsFraction, v.sandbox, v.hasBudget, v.taxes, v.loans,
@@ -2885,6 +2921,26 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 cameraController.view(t, yaw, pitch, dist);
                 cameraController.setView(glm::vec3(jumpTo.x, t.y, jumpTo.z), yaw, pitch, std::min(dist, 120.0f));
             }
+            // Anschluss an eine Nachbarstadt setzen oder (Klick auf einen bestehenden) entfernen
+            if (glm::vec2 cp; tools.takeConnectClick(cp)) {
+                if (trade.removeNear(cp, 8.0f)) {
+                    ui.setSaveResult("Anschluss entfernt", false);
+                } else if (const std::string why = trade.add(cp, 18.0f, roads, &railway); why.empty()) {
+                    const tt::Connection& c = trade.connections().back();
+                    ui.setSaveResult("Angeschlossen: " + c.town, false);
+                    cityStats.pushNoteNear(c.pos, tt::NoteKind::Event, tt::NoteTopic::NewBuilding,
+                                           (c.rail ? "Bahn nach " : "Stra\xc3\x9f" "e nach ") + c.town + "!");
+                } else {
+                    ui.setSaveResult(why, true);
+                }
+            }
+            {
+                static uint32_t tradeRoads = 0;
+                if (roads.version() != tradeRoads) { // Straßenende abgerissen oder verlängert: Anschluss prüfen
+                    tradeRoads = roads.version();
+                    trade.validate(roads, &railway);
+                }
+            }
             // Bürger-Meldung: neuer Industrie-/Gewerbebau oder Ausbau auf die nächste Stufe
             if (const tt::LotCollection::ZoneChange zc = lots.takeZoneChange(); zc.lot != 0) {
                 const std::string name = tt::civicInfo(zc.civic).name;
@@ -2924,6 +2980,12 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         }
                     }
                     ui.setGameSpeed(3);
+                    for (const auto& [nid, node] : roads.nodes()) { // Anschluss an eine Nachbarstadt (erstes Straßenende)
+                        if (node.edges.size() == 1 && trade.add(node.position, 2.0f, roads, &railway).empty()) {
+                            std::fprintf(stderr, "[Langzeit] Anschluss %s bei %.0f %.0f\n", trade.connections().back().town.c_str(), node.position.x, node.position.y);
+                            break;
+                        }
+                    }
                     ltClock = 0.0f;
                     std::fprintf(stderr, "[Langzeit] Start: %zu Grundstuecke, Tempo %.0fx\n", ids.size(), g_simSpeed * 3.0f);
                 }
@@ -3353,6 +3415,60 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 tt::g_watchStage = 23;
                 for (size_t k = 0; k < vehicleInstances.size(); ++k) {
                     renderer.updateInstances(vehicleInstances[k], vehicleData[k]);
+                }
+                // Schiebetüren an Haltestellen und Bahnhöfen: Flügel treten heraus und schieben auseinander
+                {
+                    for (auto& list : transitDoorData) {
+                        list.clear();
+                    }
+                    std::vector<tt::VehicleView> doorViews = allViews;
+                    if (g_vehicleShow && g_doorShow >= 0.0f) { // Ausstellung: Türen beider Seiten offen
+                        doorViews.clear();
+                        for (size_t k = 0; k < vehicleData.size(); ++k) {
+                            for (const tt::InstanceData& d : vehicleData[k]) {
+                                for (float sd : {1.0f, -1.0f}) {
+                                    tt::VehicleView q;
+                                    q.model = static_cast<int>(k);
+                                    q.transform = d.model;
+                                    q.palette = static_cast<int>(d.color.x);
+                                    q.doorsOpen = g_doorShow;
+                                    q.doorSide = sd;
+                                    doorViews.push_back(q);
+                                }
+                            }
+                        }
+                    }
+                    for (const tt::VehicleView& v : doorViews) {
+                        if (v.doorsOpen <= 0.0f || v.model < 0 || static_cast<size_t>(v.model) >= transitDoorParts.size()) {
+                            continue;
+                        }
+                        const size_t model = static_cast<size_t>(v.model);
+                        const TransitDoorParts& td = transitDoorParts[model];
+                        const int side = v.doorSide > 0.0f ? 0 : 3;
+                        if (!td.has[side]) {
+                            continue;
+                        }
+                        const float out = std::min(1.0f, v.doorsOpen * 3.0f) * 0.06f * v.doorSide;      // erst heraus
+                        const float slide = std::clamp(v.doorsOpen * 1.4f - 0.4f, 0.0f, 1.0f) * td.slide; // dann zur Seite
+                        const glm::vec4 pal(static_cast<float>(v.palette), 0, 0, 0);
+                        transitDoorData[model * 6 + static_cast<size_t>(side)].push_back({v.transform, pal});
+                        // Flügel a liegt vorn (Modell +Z), schiebt nach vorn; b nach hinten
+                        for (int k = 1; k <= 2; ++k) {
+                            if (!td.has[side + k]) {
+                                continue;
+                            }
+                            const glm::vec3 off(out, 0.0f, k == 1 ? slide : -slide);
+                            transitDoorData[model * 6 + static_cast<size_t>(side + k)].push_back(
+                                {v.transform * glm::translate(glm::mat4(1.0f), off), pal});
+                        }
+                    }
+                    for (size_t m = 0; m < transitDoorParts.size(); ++m) {
+                        for (int k = 0; k < 6; ++k) {
+                            if (transitDoorParts[m].has[k]) {
+                                renderer.updateInstances(transitDoorParts[m].inst[k], transitDoorData[m * 6 + static_cast<size_t>(k)]);
+                            }
+                        }
+                    }
                 }
                 // Offene Autotüren (Leute steigen ein/aus; Stand vom letzten Bild)
                 {
