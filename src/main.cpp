@@ -626,9 +626,8 @@ void buildRoadTest(tt::RoadNetwork& realRoads) {
     roads.addRoad({{180, 150}, {180, 210}}, RoadType::Alley);
 }
 
-std::string makeTitle(const tt::BuildTools& tools, bool dream) {
-    return std::string("TinyTown  |  [1] Straße  [2] Grundstück  [3] Abreißen  |  ") + tools.statusText() +
-           (dream ? "  |  Stil: verträumt (T)" : "  |  Stil: realistisch (T)");
+std::string makeTitle(const tt::BuildTools&, bool) {
+    return "TinyTown"; // Hinweise stehen in den Tooltips, der Fenstertitel bleibt ruhig
 }
 
 // Leute (tools/blender/people_kit.py): Materialname -> Platz in der Farbtabelle (Paletten "Leute", HouseStyle.cpp)
@@ -653,11 +652,18 @@ int peopleRole(const std::string& material) {
 }
 
 int run(bool testScene, bool noInput, bool styleTest) {
-    SDL_Window* window = SDL_CreateWindow("TinyTown", 1280, 720,
-                                          SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    // Testläufe (--noinput): Fenster außerhalb des Bildschirms und ohne Fokus, damit es beim Nutzer nicht aufpoppt
+    SDL_WindowFlags winFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (noInput) {
+        winFlags |= SDL_WINDOW_NOT_FOCUSABLE;
+    }
+    SDL_Window* window = SDL_CreateWindow("TinyTown", 1280, 720, winFlags);
     if (!window) {
         std::fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
+    }
+    if (noInput) {
+        SDL_SetWindowPosition(window, -6000, 100);
     }
 
     {
@@ -2538,7 +2544,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                                appliedWindow.width != settings.width || appliedWindow.height != settings.height;
                     appliedWindow = settings;
                     applySettings(windowChanged);
-                    tt::saveSettings(settings);
+                    if (!noInput) { tt::saveSettings(settings); } // Testläufe schreiben nie in die Einstellungen
                 }
                 if (skipSong && audio) {
                     audio->skipSong();
@@ -2882,7 +2888,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             }
             if (!ui.currentSave().empty() && ui.currentSave() != settings.lastSave) {
                 settings.lastSave = ui.currentSave(); // für "Weiterspielen"
-                tt::saveSettings(settings);
+                if (!noInput) { tt::saveSettings(settings); }
             }
             if (audio) {
                 buildSoundWait -= dt;

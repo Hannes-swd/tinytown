@@ -48,6 +48,8 @@ enum class Icon {
     Bus, BusStop, BusLine, BusDepot, Tram, Rails, Train,
     // Hauptgruppen der Leiste
     GroupTransport, GroupBuild, GroupLand, GroupPlan,
+    // Pflegeheim und Friedhof (eigene Symbole statt Krankenhaus/Kirche)
+    NursingHome, Cemetery,
     // Wetter
     WeatherCloud, WeatherFog, WeatherStorm,
     // Hauptmenü und Einstellungen

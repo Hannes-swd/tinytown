@@ -896,6 +896,26 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
         p.rect(-0.3f, -0.68f, 0.3f, -0.35f, 0.08f);
         p.line(-0.82f, 0.08f, 0.82f, 0.08f);
         break;
+    case Icon::NursingHome:
+        // Haus mit Herz
+        p.poly({{-0.8f, -0.05f}, {0.0f, -0.78f}, {0.8f, -0.05f}}, false);
+        p.poly({{-0.58f, -0.25f}, {-0.58f, 0.78f}, {0.58f, 0.78f}, {0.58f, -0.25f}}, false);
+        p.d->PathArcTo(p.P(-0.14f, 0.12f), 0.15f * p.h, kPi, 2.0f * kPi);
+        p.d->PathArcTo(p.P(0.14f, 0.12f), 0.15f * p.h, kPi, 2.0f * kPi);
+        p.d->PathLineTo(p.P(0.0f, 0.52f));
+        p.d->PathFillConvex(color);
+        break;
+    case Icon::Cemetery:
+        // Grabstein mit Kreuz auf einem Hügel
+        p.d->PathLineTo(p.P(-0.42f, 0.62f));
+        p.d->PathLineTo(p.P(-0.42f, -0.3f));
+        p.d->PathArcTo(p.P(0.0f, -0.3f), 0.42f * p.h, kPi, 2.0f * kPi);
+        p.d->PathLineTo(p.P(0.42f, 0.62f));
+        p.d->PathStroke(color, ImDrawFlags_None, p.w);
+        p.line(0.0f, -0.42f, 0.0f, 0.2f);
+        p.line(-0.2f, -0.18f, 0.2f, -0.18f);
+        p.line(-0.85f, 0.72f, 0.85f, 0.72f);
+        break;
     case Icon::GroupTransport:
         // Auto von vorn: Dach, Karosserie, Scheinwerfer, Räder
         p.poly({{-0.52f, -0.08f}, {-0.36f, -0.55f}, {0.36f, -0.55f}, {0.52f, -0.08f}}, false);

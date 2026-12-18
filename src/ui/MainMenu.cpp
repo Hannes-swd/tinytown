@@ -253,14 +253,36 @@ MainMenu::Action MainMenu::draw(SDL_Window* window, Settings& settings, bool& se
     } else if (m_page == Page::NewCity) {
         ImGui::SetNextWindowPos(pagePos);
         ImGui::Begin("##menunew", nullptr, pageFlags);
-        if (button("##sandbox", Icon::Coin, m_sandbox, kSmall, m_sandbox ? "Sandkasten: an" : "Sandkasten: aus",
-                   m_sandbox ? "Unbegrenztes Geld: alles gratis" : "50.000 € Startbudget, Bauen kostet Geld\nAnklicken = Sandkasten")) {
-            m_sandbox = !m_sandbox;
+        // Zwei Möglichkeiten zur Auswahl (wie Radio-Knöpfe), darunter "Los geht's"
+        const auto option = [&](const char* id, Icon icon, bool on, const char* title, const char* sub) {
+            const float rowY = ImGui::GetCursorPosY();
+            const bool clicked = button(id, icon, on, kSmall, title, sub);
+            ImGui::SameLine(0.0f, 14.0f);
+            ImGui::BeginGroup();
+            const float textH = ImGui::GetTextLineHeight() * 2.0f + 2.0f;
+            const float rowH = std::max(kSmall, textH);
+            ImGui::SetCursorPosY(rowY + (rowH - textH) * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 2.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text, on ? kInk : kMuted);
+            ImGui::TextUnformatted(title);
+            ImGui::PopStyleColor();
+            ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+            ImGui::TextUnformatted(sub);
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar();
+            ImGui::EndGroup();
+            ImGui::SetCursorPosY(rowY + rowH + 10.0f);
+            return clicked;
+        };
+        if (option("##budget", Icon::Coin, !m_sandbox, "Mit Startbudget", "50.000 \xe2\x82\xac, Bauen kostet Geld")) {
+            m_sandbox = false;
         }
-        ImGui::SameLine(0.0f, 14.0f);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (kSmall - ImGui::GetTextLineHeight()) * 0.5f);
-        ImGui::TextUnformatted(m_sandbox ? "\xe2\x88\x9e  Unbegrenztes Geld" : "50.000 \xe2\x82\xac Startbudget");
-        if (button("##newgo", Icon::Check, true, kSmall, "Los geht's", "Neue Stadt in leerer Landschaft beginnen")) {
+        if (option("##sandbox", Icon::NewCity, m_sandbox, "Sandkasten", "Unbegrenztes Geld, alles gratis")) {
+            m_sandbox = true;
+        }
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        if (option("##newgo", Icon::Check, true, "Stadt gr\xc3\xbcnden", "Leere Winterlandschaft")) {
             act.kind = Action::Kind::NewCity;
             act.sandbox = m_sandbox;
         }

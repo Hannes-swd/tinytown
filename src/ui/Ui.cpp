@@ -43,6 +43,8 @@ namespace {
 
 // Platz, den Leiste + aufgeklappte Werkzeugreihe unten höchstens brauchen
 constexpr float kBarHeight = 150.0f;
+constexpr float kTopGap = 70.0f;    // Fenster beginnen unter der Leiste oben
+constexpr float kBottomGap = 96.0f; // und enden über der Leiste unten
 constexpr float kCatSize = 48.0f;  // Kategorie-Knopf in der Leiste
 constexpr float kToolSize = 44.0f; // Werkzeug-Knopf in der aufgeklappten Reihe
 ImFont* g_fontBold = nullptr;
@@ -62,7 +64,7 @@ void swatch(const char* id, ImVec4 color) {
 }
 
 // Helle, ruhige Flächen mit einem warmen Akzent
-const ImVec4 kPaper = rgb(0.985f, 0.98f, 0.975f, 0.96f);  // Fensterfläche
+const ImVec4 kPaper = rgb(0.985f, 0.98f, 0.975f, 1.0f);  // Fensterfläche
 const ImVec4 kPaperDark = rgb(0.93f, 0.925f, 0.915f, 1.0f); // Knöpfe, Regler-Spur
 const ImVec4 kHover = rgb(0.90f, 0.895f, 0.885f, 1.0f);
 const ImVec4 kInk = rgb(0.20f, 0.21f, 0.25f, 1.0f);
@@ -1848,9 +1850,9 @@ void Ui::buildSavePanel() {
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float width = 490.0f;
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.42f),
-                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, vp->WorkSize.y - kBarHeight - 32.0f));
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + kTopGap), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, vp->WorkSize.y - kTopGap - kBottomGap));
     ImGui::Begin("Spielstände", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
@@ -2536,8 +2538,8 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
                 continue; // Werke unter "Versorgung", Parks unter "Parks und Plätze", Industrie entsteht in Industriegebieten
             }
             ImGui::PushID(i);
-            const Icon civicIcon = type == CivicType::NursingHome ? Icon::Hospital
-                                   : type == CivicType::Cemetery  ? Icon::Church
+            const Icon civicIcon = type == CivicType::NursingHome ? Icon::NursingHome
+                                   : type == CivicType::Cemetery  ? Icon::Cemetery
                                                                   : icons[std::min(i - 1, 7)];
             if (tool("##civic", civicIcon, tools.civic() == type, civicInfo(type).name,
                      "Fläche markieren wie ein Grundstück\nGrößere Fläche = größeres Gebäude + Hof-Plätze  ·  "
@@ -3423,7 +3425,7 @@ void Ui::drawUtilities(const BuildTools& tools, const RoadNetwork& roads, const 
     const ImU32 paper = ImGui::GetColorU32(rgb(0.98f, 0.97f, 0.95f));
     const ImU32 shadow = IM_COL32(0, 0, 0, 60);
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const float maxDist = view ? 420.0f : 240.0f;
+    const float maxDist = view ? 420.0f : 160.0f; // ohne Versorgungs-Ansicht nur in der Nähe
     for (const HouseSupply& h : m_utilities->houses()) {
         if (h.plant) {
             continue;
@@ -3464,6 +3466,16 @@ void Ui::drawUtilities(const BuildTools& tools, const RoadNetwork& roads, const 
         if (trash) {
             badges[n++] = {Icon::Trash, kWasteCol, h.garbage >= 1.0f ? "Müllberg" : "Keine Müllabfuhr",
                            h.wasteService ? "Der Müllwagen kommt bald" : "Kein Müllhof in Reichweite"};
+        }
+        // Ohne Versorgungs-Ansicht nur ein Symbol je Haus (das wichtigste), Tooltip nennt alles was fehlt
+        std::string allDetail;
+        if (!view && n > 1) {
+            for (int i = 0; i < n; ++i) {
+                allDetail += std::string(i ? "\n" : "") + badges[i].title + ": " + badges[i].detail;
+            }
+            badges[0].title = "Versorgung fehlt";
+            badges[0].detail = allDetail.c_str();
+            n = 1;
         }
         const float gap = r * 2.3f;
         float x = c.x - gap * static_cast<float>(n - 1) * 0.5f;
@@ -3748,6 +3760,15 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
     ImGui::End();
     ImGui::PopStyleVar(3);
 
+    // Seitenfenster: links Haushalt oder Handel, rechts Statistik oder Meldungen - das zuletzt geoeffnete gewinnt
+    {
+        static bool prevBudget = false, prevTrade = false, prevHistory = false, prevNotes = false;
+        if (m_budgetOpen && !prevBudget) { m_tradeOpen = false; }
+        if (m_tradeOpen && !prevTrade) { m_budgetOpen = false; }
+        if (m_historyOpen && !prevHistory) { m_notesOpen = false; }
+        if (m_notesOpen && !prevNotes) { m_historyOpen = false; }
+        prevBudget = m_budgetOpen; prevTrade = m_tradeOpen; prevHistory = m_historyOpen; prevNotes = m_notesOpen;
+    }
     drawBudgetWindow();
     drawHistoryWindow();
     drawNotesWindow();
@@ -4054,7 +4075,7 @@ void Ui::drawBudgetWindow() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f - 250.0f, vp->WorkPos.y + 70.0f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowSize(ImVec2(400.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(400.0f, 0.0f), ImVec2(400.0f, vp->WorkSize.y - kTopGap - kBottomGap));
     ImGui::Begin("Haushalt", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
@@ -4119,11 +4140,11 @@ void Ui::drawBudgetWindow() {
         float v = s.taxRate(t);
         ImGui::PushID(i);
         ImGui::SetNextItemWidth(right - 90.0f);
-        if (ImGui::SliderFloat("##tax", &v, 0.0f, 20.0f, "%.0f %%")) {
+        if (ImGui::SliderFloat("##tax", &v, 0.0f, 20.0f, "")) {
             s.setTaxRate(t, std::round(v));
         }
         ImGui::SameLine();
-        ImGui::TextUnformatted(names[i]);
+        ImGui::Text("%s  %.0f %%", names[i], s.taxRate(t)); // Wert neben dem Namen, nicht unter dem Griff
         ImGui::PopID();
     }
     hint("Über 9 % bringt mehr Geld, macht die Leute aber unzufrieden.");
@@ -4167,7 +4188,7 @@ void Ui::drawHistoryWindow() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f + 230.0f, vp->WorkPos.y + 70.0f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(420.0f, 0.0f), ImVec2(420.0f, vp->WorkSize.y - kTopGap - kBottomGap));
     ImGui::Begin("Statistik", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
@@ -4194,7 +4215,7 @@ void Ui::drawHistoryWindow() {
     {
         const float span = h.back().time - h.front().time;
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "Letzte %.0f Spielminuten", std::max(1.0f, span / 60.0f));
+        std::snprintf(buf, sizeof(buf), span < 90.0f ? "Letzte Spielminute" : "Letzte %.0f Spielminuten", std::max(1.0f, span / 60.0f));
         hint(buf);
     }
     struct Series {
@@ -4628,7 +4649,7 @@ void Ui::drawNotesWindow() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f + 230.0f, vp->WorkPos.y + 70.0f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowSize(ImVec2(360.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 0.0f), ImVec2(360.0f, vp->WorkSize.y - kTopGap - kBottomGap));
     ImGui::Begin("Meldungen", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
@@ -4669,7 +4690,7 @@ void Ui::drawTradeWindow() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f - 250.0f, vp->WorkPos.y + 70.0f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowSize(ImVec2(340.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(340.0f, 0.0f), ImVec2(340.0f, vp->WorkSize.y - kTopGap - kBottomGap));
     ImGui::Begin("Handel", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
