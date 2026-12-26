@@ -66,7 +66,7 @@ People::Person* People::findPerson(uint32_t id) {
 }
 
 bool People::eligible(const Person& p) const {
-    return !p.gone && p.scene == 0 && p.marker == 0 && p.boardCar == 0 && !p.boarding && !p.riding &&
+    return !p.gone && p.stopKey == 0 && p.scene == 0 && p.marker == 0 && p.boardCar == 0 && !p.boarding && !p.riding &&
            (p.activity == Activity::Walk || p.activity == Activity::Idle) && p.lying < 0.01f && p.unseen <= 0.0f &&
            !(p.pathIndex < p.pathCross.size() && p.pathCross[p.pathIndex]);
 }

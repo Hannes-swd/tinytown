@@ -60,7 +60,12 @@ public:
     // Änderungen übernehmen: Glättung und Meshes der betroffenen Chunks erneuern
     void commit();
     // Vorgemerkte Einebnung verwerfen, wenn nichts geändert wurde
-    void discardPending() { m_anchors.clear(); }
+    void discardPending() {
+        m_anchors.clear();
+        m_before.clear();
+    }
+    // Liegt seit dem letzten commit irgendeine Zelle anders als vorher? (Hin und zurück geändert zählt nicht)
+    bool hasPendingChange() const;
 
     // Selbst gezeichneter Fluss (Mittellinie, halbe Breite)
     void addRiver(const Polyline& path, float halfWidth);
@@ -121,6 +126,8 @@ public:
         MeshData water;
     };
     ChunkMesh buildChunk(ChunkKey key) const;
+    // Mehrere Chunks auf einmal, auf mehrere Threads verteilt (z. B. nach dem Bauen einer Straße)
+    std::vector<ChunkMesh> buildChunks(const std::vector<ChunkKey>& keys) const;
     // Ferne Landschaft beim weiten Rauszoomen: grobes Gitter aus n x n Zellen à cell Metern ab origin.
     // Zellen, die ganz von geladenen Detail-Chunks bedeckt sind (loaded), bleiben frei; ein Ring
     // darum wird abgesenkt mitgezeichnet, damit an der Grenze keine Ritzen entstehen.
@@ -201,9 +208,33 @@ private:
         glm::vec2 lo{0.0f}, hi{0.0f};
     };
     std::vector<CoverData> m_covers;
+    // Je Chunk: welche Korridore und Grundstücke hineinragen (Nummern, aufsteigend), damit eine Höhenabfrage nicht
+    // die ganze Stadt durchsucht
+    std::unordered_map<int64_t, std::vector<uint32_t>> m_corridorsAt;
+    std::unordered_map<int64_t, std::vector<uint32_t>> m_coversAt;
+    template <typename Item>
+    static void indexByChunk(const std::vector<Item>& items, std::unordered_map<int64_t, std::vector<uint32_t>>& at) {
+        at.clear();
+        for (uint32_t i = 0; i < items.size(); ++i) {
+            const ChunkKey a = chunkOf(items[i].lo);
+            const ChunkKey b = chunkOf(items[i].hi);
+            for (int cz = a.z; cz <= b.z; ++cz) {
+                for (int cx = a.x; cx <= b.x; ++cx) {
+                    at[key64(cx, cz)].push_back(i);
+                }
+            }
+        }
+    }
+    static const std::vector<uint32_t>& itemsAt(const std::unordered_map<int64_t, std::vector<uint32_t>>& at, glm::vec2 p) {
+        static const std::vector<uint32_t> kNone;
+        const ChunkKey k = chunkOf(p);
+        const auto it = at.find(key64(k.x, k.z));
+        return it != at.end() ? it->second : kNone;
+    }
     // Höchste erlaubte Bodenhöhe in einem Grundstück (nullopt = kein Grundstück)
     std::optional<float> coverCap(glm::vec2 p) const;
     void markChunksDirty(glm::vec2 lo, glm::vec2 hi);
+    std::unordered_map<int64_t, int> m_before;  // mit setLevel geänderte Zellen -> Stufe beim letzten commit
     std::unordered_map<int64_t, int> m_anchors; // von flattenArea gesetzte Zellen -> Bezugsstufe (bis commit)
     glm::ivec4 m_dirty{0, 0, -1, -1};          // geänderte Zellen seit dem letzten commit
     std::unordered_set<int64_t> m_meshDirty;   // Chunks mit veraltetem Mesh

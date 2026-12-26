@@ -597,13 +597,10 @@ void main() {
         gRoomUnlit = noPower ? 1.0 : 0.0;
         gRoomLit = roomLit;
         gRoomShow = roomShow;
-        if (vRoomBox.w > 0.5) {
-            gInterior = interiorColor(vWorldPos, vRoomOutward, vRoomTangent, scene.cameraPos.xyz, vRoomOrigin, vRoomParams,
-                                      vRoomBox);
-        } else {
-            gInterior = interiorColor(vWorldPos, normalize(vNormal), T, scene.cameraPos.xyz, vRoomOrigin, vRoomParams,
-                                      vec4(0.0));
-        }
+        // nur ein Aufruf: zwei würden den Shader (und seine Übersetzungszeit) verdoppeln
+        bool joint = vRoomBox.w > 0.5;
+        gInterior = interiorColor(vWorldPos, joint ? vRoomOutward : normalize(vNormal), joint ? vRoomTangent : T,
+                                  scene.cameraPos.xyz, vRoomOrigin, vRoomParams, joint ? vRoomBox : vec4(0.0));
 #endif
         gHasInterior = true;
     }

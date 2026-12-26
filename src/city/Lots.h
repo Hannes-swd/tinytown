@@ -48,6 +48,8 @@ struct Lot {
     std::vector<bool> curved;
     glm::vec3 color{1.0f};
     Polyline outline;  // berechnet
+    glm::vec2 boundsMin{-1e30f}, boundsMax{1e30f}; // Rahmen um outline (schnelle Vorprüfung), mit outline berechnet
+    bool mayContain(glm::vec2 p) const { return p.x >= boundsMin.x && p.y >= boundsMin.y && p.x <= boundsMax.x && p.y <= boundsMax.y; }
     LotLayout layout;  // berechnet: Häuser, Gärten, Innenhöfe
     std::map<uint32_t, HouseUpgrade> upgrades; // Index in layout.houses -> Ausbau
     // Zusammengewachsene Häuser: aufgenommenes Haus -> Haupthaus (wird nicht mehr einzeln gebaut)
@@ -86,6 +88,8 @@ public:
 
     // Gelände: neue Grundstücke legen ihre Terrassen nach den Höhenstufen an
     void setTerrain(const Terrain* terrain) { m_terrain = terrain; }
+    // Nach Änderungen an Gelände oder Straßenhöhen: Häuser neu bauen, vor deren Erdgeschoss der Boden jetzt anders liegt
+    void refitGround();
     // Terrassen aller Grundstücke neu aus dem Gelände bestimmen (z. B. nach dem Start)
     void retrace();
     // Stufe des Terrassenstreifens bei p und Höhe der Oberfläche (Platte) dort
@@ -336,6 +340,11 @@ public:
     // Mindesthöhe für die Kamera an dieser Bodenstelle: über dem höchsten Haus im Umkreis margin (sonst 0)
     float clearHeightAt(glm::vec2 p, float margin) const;
     uint32_t version() const { return m_version; }
+    // Ändert sich nur, wenn sich Umriss oder Terrassen eines Grundstücks ändern (nicht beim Wachsen der Häuser):
+    // für alles, was nur vom Boden abhängt (Gelände, Bodenhöhen, Masten)
+    uint32_t groundVersion() const { return m_groundVersion; }
+    // Dazu Grundrisse der Häuser und Blöcke (Hindernisse für das Gehwegnetz)
+    uint32_t footprintVersion() const { return m_footprintVersion; }
     const std::map<uint32_t, Lot>& lots() const { return m_lots; }
 
     // Umriss aus Ecken berechnen (folgt Straßenrändern, noch ohne Beschneiden).
@@ -393,7 +402,30 @@ private:
                      const HouseShape& shape, const HouseSpec& base, const HouseStyle& style, int palette);
     // Hochhaus/Wolkenkratzer: Sockelbau, schmalerer Schaft, beim Wolkenkratzer noch eine Krone
     void buildHighRise(const LotLayout::House& house, const HouseSpec& base, const HouseStyle& style, int palette);
-    void rebuildMesh();
+    void rebuildMesh();             // alle Grundstücke
+    void rebuildMesh(uint32_t lot); // nur dieses hat sich geändert: ersetzt seinen Abschnitt, Rest bleibt
+    float groundHeight(glm::vec2 p) const; // Bodenplatte oder Gelände
+    float raisedToFront(float baseY, glm::vec2 front, glm::vec2 out) const; // Haus auf Straßenhöhe, wenn die Straße höher liegt
+    int groundClass(glm::vec2 p, float y) const; // Boden bei p gegen y: -1 tiefer, 0 passt, 1 höher
+    std::function<int(glm::vec2, float)> groundProbe(uint32_t id);
+    struct GroundCheck {
+        glm::vec2 p;
+        float y;
+        int result;
+    };
+    std::map<uint32_t, std::vector<GroundCheck>> m_groundChecks; // je Grundstück: was beim Bauen gemessen wurde
+    void buildLot(uint32_t id, const Lot& lot); // hängt ein Grundstück an m_mesh, m_pieces, m_hits ... an
+    void updateVersions();
+    // Abschnitt eines Grundstücks in den gemeinsamen Listen (Reihenfolge wie m_lots)
+    struct LotRange {
+        size_t vertex = 0, index = 0, piece = 0, hit = 0, light = 0; // Anfang
+        size_t vertices = 0, indices = 0, pieces = 0, hits = 0, lights = 0; // Anzahl
+    };
+    std::map<uint32_t, LotRange> m_ranges;
+    uint32_t m_groundVersion = 0;
+    uint32_t m_footprintVersion = 0;
+    uint64_t m_groundSig = 0;
+    uint64_t m_footprintSig = 0;
 
     std::map<uint32_t, Lot> m_lots;
     uint32_t m_nextId = 1;

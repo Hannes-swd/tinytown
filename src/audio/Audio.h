@@ -31,6 +31,7 @@ enum class Layer : uint8_t {
     Steps,   // Schritte vieler Leute im Schnee
     Siren,   // Martinshorn
     Barrier, // Bahnübergang (Glocke)
+    Engine,  // Motor des eigenen Autos (Tonhöhe folgt der Drehzahl)
     Count
 };
 
@@ -62,7 +63,7 @@ public:
     // Geräusch abspielen; pan -1 links .. 1 rechts
     void play(Sfx sfx, float gain = 1.0f, float pan = 0.0f, float pitch = 1.0f);
     // Ziel-Lautstärke einer Umgebungs-Schleife
-    void setLayer(Layer layer, float gain, float pan = 0.0f);
+    void setLayer(Layer layer, float gain, float pan = 0.0f, float rate = 1.0f);
 
 private:
     struct Buffer {
@@ -78,7 +79,8 @@ private:
     struct LoopState {
         float target = 0.0f, gain = 0.0f;
         float targetPan = 0.0f, pan = 0.0f;
-        size_t pos = 0;
+        float targetRate = 1.0f, rate = 1.0f; // Abspieltempo
+        double pos = 0.0;
     };
     struct Song {
         std::string file, title;

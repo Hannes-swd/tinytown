@@ -118,9 +118,13 @@ add_custom_target(TinyTownShaders DEPENDS ${SHADER_BINARIES} SOURCES ${SHADER_SO
 # ---------------------------------------------------------------------------
 add_executable(TinyTown
     src/main.cpp
+    src/app/LaunchOptions.cpp
+    src/debug/Diagnostics.cpp
+    src/debug/TestScenes.cpp
     src/game/CameraController.h
     src/game/CameraController.cpp
     src/game/FirstPerson.cpp
+    src/game/PlayerCar.cpp
     src/game/BuildTools.h
     src/game/BuildTools.cpp
     src/game/BuildToolsTransit.cpp
@@ -128,8 +132,10 @@ add_executable(TinyTown
     src/game/Construction.cpp
     src/game/Traffic.h
     src/game/Traffic.cpp
+    src/game/TrafficSteering.cpp
     src/game/VehicleCatalog.h
     src/game/VehicleCatalog.cpp
+    src/game/VehicleWheels.cpp
     src/game/Emergency.cpp
     src/game/Utilities.h
     src/game/Utilities.cpp
@@ -153,6 +159,8 @@ add_executable(TinyTown
     src/game/People.h
     src/game/People.cpp
     src/game/PeopleScenes.cpp
+    src/game/PeopleRide.cpp
+    src/game/DemoCity.cpp
     src/city/HouseStyle.h
     src/city/HouseStyle.cpp
     src/city/HouseBuilder.h
@@ -221,6 +229,12 @@ target_compile_definitions(TinyTown PRIVATE
     GLM_FORCE_DEPTH_ZERO_TO_ONE
     GLM_FORCE_RADIANS)
 add_dependencies(TinyTown TinyTownShaders)
+
+enable_testing()
+add_test(NAME TinyTown.SkeletonRectangle
+    COMMAND TinyTown --skeltest 0 0 10 0 10 8 0 8)
+set_tests_properties(TinyTown.SkeletonRectangle PROPERTIES
+    PASS_REGULAR_EXPRESSION "Skelett ok, 4 " TIMEOUT 10)
 
 if(MSVC)
     target_compile_options(TinyTown PRIVATE /W4 /permissive- /utf-8)

@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "city/HouseBuilder.h"
 
 #include "geometry/Polygon.h"
@@ -1063,6 +1064,115 @@ float roofHeightAcross(const HouseStyle& style, const RoofPlan& plan, float acro
     return plan.wallTop + (plan.halfAcross - a) * tanPitch;
 }
 
+// Boden vor einem Stück Wand (Mitte c, halbe Breite half): der ungünstigste Wert von drei Stellen in zwei Abständen.
+// 1 = Erde liegt davor, -1 = Boden deutlich tiefer (Hang), 0 = eben
+static int groundBefore(const HouseSpec& spec, glm::vec2 c, glm::vec2 tan, glm::vec2 out, float half, float y) {
+    if (!spec.ground) {
+        return 0;
+    }
+    int low = 0;
+    for (const float d : {0.35f, 1.0f}) {
+        for (const float s : {-1.0f, 0.0f, 1.0f}) {
+            const int g = spec.ground(c + tan * (s * half) + out * d, y);
+            if (g > 0) {
+                return 1;
+            }
+            low = std::min(low, g);
+        }
+    }
+    return low;
+}
+
+// Liegt die Haustür deutlich über dem Gehweg: Podest und Treppe entlang der Wand, mit Geländer
+static void doorStairs(Builder& b, const HouseSpec& spec, glm::vec2 centerW, glm::vec2 tanW, glm::vec2 outW, float length, float doorX,
+                       float doorHalf, glm::vec3 center, glm::vec3 tangent, glm::vec3 outward) {
+    if (!spec.groundY) {
+        return;
+    }
+    const glm::vec2 doorW = centerW + tanW * doorX;
+    const float drop = spec.baseY - spec.groundY(doorW + outW * 0.9f);
+    if (drop < 0.6f || drop > 3.4f) {
+        return;
+    }
+    constexpr float kTread = 0.29f;
+    constexpr float kDepth = 1.45f; // vor den Stufen, die zur Tür selbst gehören
+    const int n = std::max(2, static_cast<int>(std::ceil(drop / 0.19f)));
+    const float rise = drop / static_cast<float>(n);
+    const float half = doorHalf + 0.45f;
+    const float run = static_cast<float>(n - 1) * kTread;
+    // Zur Seite mit mehr Platz an der Wand; dort muss der Boden ungefähr gleich hoch sein
+    float side = doorX > 0.0f ? -1.0f : 1.0f;
+    const auto fits = [&](float s) {
+        const float end = doorX + s * (half + run);
+        return std::abs(end) < length * 0.5f && std::abs(spec.groundY(centerW + tanW * end + outW * 0.9f) - (spec.baseY - drop)) < 0.3f;
+    };
+    if (!fits(side) && fits(-side)) {
+        side = -side;
+    }
+    const glm::vec3 up(0.0f, 1.0f, 0.0f);
+    const auto at = [&](float x, float y, float z) { return center + tangent * (doorX + side * x) + up * y + outward * z; };
+    // Quader aus unterer und oberer Kante (auch schräg für den Handlauf)
+    const auto block = [&](float x0, float x1, float z0, float z1, float a0, float a1, float t0, float t1, Role role) {
+        const glm::vec3 c[8] = {at(x0, a0, z0), at(x1, a1, z0), at(x1, a1, z1), at(x0, a0, z1),
+                                at(x0, t0, z0), at(x1, t1, z0), at(x1, t1, z1), at(x0, t0, z1)};
+        const glm::vec3 mid = (c[0] + c[6]) * 0.5f;
+        const auto face = [&](int i, int j, int k, int l) {
+            glm::vec3 nrm = glm::normalize(glm::cross(c[k] - c[i], c[l] - c[j]));
+            if (glm::dot(nrm, (c[i] + c[k]) * 0.5f - mid) < 0.0f) {
+                nrm = -nrm;
+            }
+            if (side > 0.0f) {
+                b.quad(c[i], c[j], c[k], c[l], nrm, role);
+            } else {
+                b.quad(c[l], c[k], c[j], c[i], nrm, role);
+            }
+        };
+        face(4, 5, 6, 7);
+        face(0, 1, 5, 4);
+        face(2, 3, 7, 6);
+        face(3, 0, 4, 7);
+        face(1, 2, 6, 5);
+    };
+    const float foot = -drop - 0.4f;
+    block(-half, half, 0.0f, kDepth, foot, foot, 0.0f, 0.0f, Role::Plinth);
+    for (int i = 1; i < n; ++i) {
+        const float x = half + static_cast<float>(i - 1) * kTread;
+        const float top = -rise * static_cast<float>(i);
+        block(x, x + kTread, 0.0f, kDepth, foot, foot, top, top, Role::Plinth);
+    }
+    // Geländer außen: Handlauf am Podest und die Treppe hinab, dazu Pfosten
+    const float z0 = kDepth - 0.1f;
+    const float z1 = kDepth - 0.06f;
+    block(-half + 0.04f, half, z0, z1, 0.88f, 0.88f, 0.93f, 0.93f, Role::Metal);
+    block(half, half + run, z0, z1, 0.88f, 0.88f - drop + rise, 0.93f, 0.93f - drop + rise, Role::Metal);
+    block(-half + 0.04f, -half + 0.08f, 0.0f, kDepth - 0.06f, 0.88f, 0.88f, 0.93f, 0.93f, Role::Metal);
+    for (float x = -half + 0.04f; x < half; x += 0.16f) {
+        block(x, x + 0.025f, z0, z1, 0.0f, 0.0f, 0.9f, 0.9f, Role::Metal);
+    }
+    for (int i = 1; i < n; ++i) {
+        const float x = half + (static_cast<float>(i) - 0.5f) * kTread;
+        const float top = -rise * static_cast<float>(i);
+        block(x, x + 0.025f, z0, z1, top, top, top + 0.9f + rise * 0.5f, top + 0.9f + rise * 0.5f, Role::Metal);
+    }
+}
+
+// Platz für die Haustür: Mitte der Wand, am Hang die nächste Stelle, vor der der Boden eben ist
+template <typename Free>
+static float doorSpot(const HouseSpec& spec, glm::vec2 center, glm::vec2 tan, glm::vec2 out, float length, float half, const Free& free) {
+    if (!spec.ground || groundBefore(spec, center, tan, out, half, spec.baseY) == 0) {
+        return 0.0f;
+    }
+    const float limit = length * 0.5f - half - 0.4f;
+    for (float d = 0.5f; d <= limit; d += 0.5f) {
+        for (const float x : {d, -d}) {
+            if (free(x) && groundBefore(spec, center + tan * x, tan, out, half, spec.baseY) == 0) {
+                return x;
+            }
+        }
+    }
+    return 0.0f;
+}
+
 float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit& kit, const HouseStyle& style,
                  int paletteIndex, const HouseSpec& spec) {
     Builder b(body, pieces, kit, paletteIndex, spec);
@@ -1443,12 +1553,21 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
                  [&](float x, float half, float y) { return blocked(local(x, y + 0.5f)) || coveredAt(fi, x, half + 0.05f, y); },
                  spec.report, &openings);
 
+        const float doorHalf = halfWidthOf(kit.piece(style.doorPiece), 0.7f);
+        const float doorX = !hasDoor ? 0.0f : doorSpot(spec, centerW, tanW, outW, fa.length, doorHalf, [&](float x) {
+            return !blocked(local(x, 0.5f)) && !coveredAt(fi, x, 1.0f);
+        });
+        std::vector<float> plain; // Plätze ohne Schaufenster, weil dort der Hang liegt: normales Fenster
         if (shopHere) {
             const std::vector<float> shops = distribute(fa.length, shopHalf + 0.5f, style.shopfrontSpacing,
                                                         2.0f * shopHalf + 0.3f);
             for (float x : shops) {
-                if ((hasDoor && std::abs(x) < shopHalf + 0.8f) || blocked(local(x, 0.5f)) ||
+                if ((hasDoor && std::abs(x - doorX) < shopHalf + 0.8f) || blocked(local(x, 0.5f)) ||
                     coveredAt(fi, x, shopHalf + 0.2f) || offAuto(x, 0.0f, shopHalf, glm::vec2(0.0f, 3.3f))) {
+                    continue;
+                }
+                if (groundBefore(spec, centerW + tanW * x, tanW, outW, shopHalf, spec.baseY) != 0) {
+                    plain.push_back(x);
                     continue;
                 }
                 b.piece(style.shopfrontPiece, onFacade(fa.center, tangent, fa.outward, x, 0.0f));
@@ -1457,14 +1576,15 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
             }
         }
         const glm::vec2 doorH = pieceHeight(kit.piece(style.doorPiece), 2.4f);
-        if (hasDoor && !blocked(local(0.0f, 0.5f)) && !coveredAt(fi, 0.0f, 1.0f) &&
-            !offAuto(0.0f, 0.0f, halfWidthOf(kit.piece(style.doorPiece), 0.7f), doorH)) {
-            b.piece(style.doorPiece, onFacade(fa.center, tangent, fa.outward, 0.0f, 0.0f));
-            openings.push_back({-0.8f, 0.8f, 0.0f, 3.4f});
-            reportAuto(0.0f, 0.0f, OpeningKind::Door, style.doorPiece, false, false, false);
+        if (hasDoor && !blocked(local(doorX, 0.5f)) && !coveredAt(fi, doorX, 1.0f) &&
+            !offAuto(doorX, 0.0f, doorHalf, doorH)) {
+            b.piece(style.doorPiece, onFacade(fa.center, tangent, fa.outward, doorX, 0.0f));
+            openings.push_back({doorX - 0.8f, doorX + 0.8f, 0.0f, 3.4f});
+            doorStairs(b, spec, centerW, tanW, outW, fa.length, doorX, doorHalf, fa.center, tangent, fa.outward);
+            reportAuto(doorX, 0.0f, OpeningKind::Door, style.doorPiece, false, false, false);
         }
 
-        for (int f = shopHere ? 1 : 0; f < floors; ++f) {
+        for (int f = shopHere && plain.empty() ? 1 : 0; f < floors; ++f) {
             const bool ground = f == 0;
             const bool top = f == floors - 1 && f > 0;
             std::string windowName = style.windowPiece;
@@ -1474,9 +1594,13 @@ float buildHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const Kit&
                 windowName = "window_small";
             }
             const float y = floorBase(f) + std::max(style.sillHeight, ground ? style.plinthHeight + 0.35f : 0.0f);
-            for (size_t i = 0; i < xs.size(); ++i) {
-                const float x = xs[i];
-                if (hasDoor && ground && std::abs(x) < 0.9f + windowHalf) {
+            const std::vector<float>& row = ground && shopHere ? plain : xs;
+            for (size_t i = 0; i < row.size(); ++i) {
+                const float x = row[i];
+                if (ground && groundBefore(spec, centerW + tanW * x, tanW, outW, windowHalf, spec.baseY + y) > 0) {
+                    continue; // läge in der Erde
+                }
+                if (hasDoor && ground && std::abs(x - doorX) < 0.9f + windowHalf) {
                     continue; // Platz für die Tür
                 }
                 if (blocked(local(x, y))) {
@@ -2468,22 +2592,31 @@ float buildFreeHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const 
         placeDeco(b, rs.edits, style, centerW, no, tanW, length, wallTop, center, tangent, outward,
                   [&](float x, float y) { return frontHidden(x, 0.2f, y); });
 
+        const float doorHalf = halfWidthOf(kit.piece(style.doorPiece), 0.7f);
+        const float doorX = !hasDoor ? 0.0f : doorSpot(rs, centerW, tanW, no, length, doorHalf, [&](float x) {
+            return !frontHidden(x, doorHalf, 0.3f);
+        });
+        std::vector<float> plain; // hier liegt der Hang: normales Fenster statt Schaufenster
         if (shopHere) {
             for (float x : distribute(length, shopHalf + 0.5f, style.shopfrontSpacing, 2.0f * shopHalf + 0.3f)) {
-                if ((hasDoor && std::abs(x) < shopHalf + 0.8f) || frontHidden(x, shopHalf, 0.3f) ||
+                if ((hasDoor && std::abs(x - doorX) < shopHalf + 0.8f) || frontHidden(x, shopHalf, 0.3f) ||
                     offAuto(x, 0.0f, shopHalf, glm::vec2(0.0f, 3.3f))) {
+                    continue;
+                }
+                if (groundBefore(rs, centerW + tanW * x, tanW, no, shopHalf, spec.baseY) != 0) {
+                    plain.push_back(x);
                     continue;
                 }
                 b.piece(style.shopfrontPiece, onFacade(center, tangent, outward, x, 0.0f));
                 b.piece(style.awningPiece, onFacade(center, tangent, outward, x, 2.62f));
             }
         }
-        if (hasDoor && !offAuto(0.0f, 0.0f, halfWidthOf(kit.piece(style.doorPiece), 0.7f),
-                                pieceHeight(kit.piece(style.doorPiece), 2.4f))) {
-            b.piece(style.doorPiece, onFacade(center, tangent, outward, 0.0f, 0.0f));
-            reportAuto(0.0f, 0.0f, OpeningKind::Door, style.doorPiece, false, false, false);
+        if (hasDoor && !offAuto(doorX, 0.0f, doorHalf, pieceHeight(kit.piece(style.doorPiece), 2.4f))) {
+            b.piece(style.doorPiece, onFacade(center, tangent, outward, doorX, 0.0f));
+            doorStairs(b, rs, centerW, tanW, no, length, doorX, doorHalf, center, tangent, outward);
+            reportAuto(doorX, 0.0f, OpeningKind::Door, style.doorPiece, false, false, false);
         }
-        for (int f = shopHere ? 1 : 0; f < floors; ++f) {
+        for (int f = shopHere && plain.empty() ? 1 : 0; f < floors; ++f) {
             const bool ground = f == 0;
             const bool top = f == floors - 1 && f > 0;
             std::string windowName = style.windowPiece;
@@ -2493,10 +2626,14 @@ float buildFreeHouse(MeshData& body, std::vector<PiecePlacement>& pieces, const 
                 windowName = "window_small";
             }
             const float y = floorBase(f) + std::max(style.sillHeight, ground ? style.plinthHeight + 0.35f : 0.0f);
-            for (size_t k = 0; k < xs.size(); ++k) {
-                const float x = xs[k];
+            const std::vector<float>& row = ground && shopHere ? plain : xs;
+            for (size_t k = 0; k < row.size(); ++k) {
+                const float x = row[k];
+                if (ground && groundBefore(rs, centerW + tanW * x, tanW, no, windowHalf, spec.baseY + y) > 0) {
+                    continue; // läge in der Erde
+                }
                 const auto ku = static_cast<uint32_t>(k);
-                if (hasDoor && ground && std::abs(x) < 0.9f + windowHalf) {
+                if (hasDoor && ground && std::abs(x - doorX) < 0.9f + windowHalf) {
                     continue;
                 }
                 if (frontHidden(x, std::max(windowHalf, shutterHalf) + 0.15f, y - 0.1f)) {

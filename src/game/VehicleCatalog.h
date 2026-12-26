@@ -40,6 +40,16 @@ int pickVehiclePalette(const VehicleModel& model, float r);
 int vehiclePaletteIndex(const char* name);
 // Modellindex über den Bauteilnamen (z. B. "truck_fire"), 0 = unbekannt
 int vehicleModelIndex(const char* piece);
+// Achsen für die Lenkung (Lage gemessen von der Fahrzeugmitte, wie in tools/blender/vehicle_kit.py)
+struct VehicleAxles {
+    float front = 1.4f;     // Vorderachse vor der Mitte (m)
+    float rear = 1.4f;      // Hinterachse (bzw. Mitte der Doppelachse) hinter der Mitte
+    float wheelbase = 2.8f; // Radstand
+    float maxSteer = 0.68f; // größter Lenkeinschlag (rad)
+    float steerRate = 1.0f; // so schnell dreht der Einschlag (rad/s)
+    bool rail = false;      // Schienenfahrzeug: folgt dem Gleis, keine Lenkung
+};
+const VehicleAxles& vehicleAxles(int model);
 // Einsatzfahrzeuge (Rettungswagen, Löschfahrzeug) haben Gewicht 0: sie fahren nur zu Einsätzen
 
 } // namespace tt

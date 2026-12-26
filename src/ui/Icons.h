@@ -43,7 +43,7 @@ enum class Icon {
     // Parks und Plätze, Stadtteile und ihre Regeln
     Park, Square, Fountain, Monument, District, Speed30, NoThrough, NoSmoking, NightQuiet, Claim,
     // Ego-Modus (zu Fuß durch die Stadt)
-    Walk,
+    Walk, Car, SteeringWheel, CarDoor, Mouse,
     // Nahverkehr
     Bus, BusStop, BusLine, BusDepot, Tram, Rails, Train,
     // Hauptgruppen der Leiste

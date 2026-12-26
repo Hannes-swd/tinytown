@@ -98,22 +98,27 @@ public:
     }
     Zone zone() const { return m_tool == Tool::Lot && m_civic == CivicType::None ? m_zone : Zone::None; }
     RoadType roadType() const { return m_roadType; }
-    void setRoadType(RoadType type, bool sidewalk = false) {
-        m_roadType = type;
-        m_roadSidewalk = sidewalk && isCarRoad(type);
-    }
-    bool roadSidewalk() const { return m_roadSidewalk; }
+    void setRoadType(RoadType type) { m_roadType = type; }
+    // Gehweg an beiden Seiten (gilt für alle Straßenarten, Einstellung bleibt beim Wechseln)
+    bool roadSidewalk() const { return m_roadSidewalk && isCarRoad(m_roadType); }
+    void setRoadSidewalk(bool on) { m_roadSidewalk = on; }
+    // Tempo für neue Straßen in km/h, 0 = automatisch nach Art der Straße
+    int roadSpeed() const { return m_roadSpeed; }
+    void setRoadSpeed(int kmh) { m_roadSpeed = kmh; }
+    // Preis der geplanten Straße je Meter
+    double roadPlanPrice() const;
     // Ganze Breite der geplanten Straße (Fahrbahn + Gehwege)
     float roadBuildWidth() const {
-        return roadWidth(m_roadType, roadLanes()) + (m_roadSidewalk ? 2.0f * kSidewalkWidth : 0.0f);
+        return (roadOneWay() ? oneWayWidth(m_roadType, roadLanes()) : roadWidth(m_roadType, roadLanes())) +
+               (roadSidewalk() ? 2.0f * kSidewalkWidth : 0.0f);
     }
     // Name des gewählten Typs (mit Gehweg)
     std::string roadKindName() const;
-    // Fahrstreifen je Richtung für neue Straßen (Gasse immer 1)
+    // Fahrstreifen je Richtung für neue Straßen (Gasse immer 1), bei Einbahnstraßen alle zusammen
     int roadLanes() const { return std::min(m_roadLanes, maxLanes(m_roadType)); }
     void setRoadLanes(int lanes) { m_roadLanes = std::clamp(lanes, 1, 3); }
     // Einbahnstraße für neue Straßen (Fahrtrichtung = Zeichenrichtung); Fußwege nie
-    bool roadOneWay() const { return m_roadOneWay && isCarRoad(m_roadType); }
+    bool roadOneWay() const { return m_roadOneWay && isCarRoad(m_roadType) && m_tool != Tool::Circle; }
     void setRoadOneWay(bool oneWay) { m_roadOneWay = oneWay; }
     const std::string& naturePiece() const { return m_naturePiece; }
     void setNaturePiece(const std::string& piece) { m_naturePiece = piece; }
@@ -261,6 +266,8 @@ public:
     void setJunctionPhase(int phase) { m_phase = phase; m_arrowHover = -1; }
     // Spuren der ausgewählten Straße ändern (schneidet Grundstücke zurück); false = geht nicht
     bool setSelectedRoadLanes(int lanes);
+    bool setSelectedRoadSidewalk(bool on);
+    bool setSelectedRoadSpeed(int kmh);
     // Ausgewählte Straße: Einbahnstraße an/aus bzw. Fahrtrichtung umdrehen; false = geht nicht
     bool setSelectedRoadOneWay(bool oneWay);
     bool reverseSelectedRoad();
@@ -393,7 +400,9 @@ private:
     std::vector<glm::vec2> m_points;
     std::vector<bool> m_sharp; // pro Punkt: scharfe Ecke statt Kurve
     RoadType m_roadType = RoadType::Street;
-    bool m_roadSidewalk = false;
+    bool m_roadSidewalk = true;
+    int m_roadSpeed = 0;
+    void fitLotsToRoad(uint32_t edge); // Grundstücke an eine breiter gewordene Straße anpassen
     int m_roadLanes = 1;
     bool m_roadOneWay = false;
     RoadNetwork::RoadCheck m_roadCheck; // Prüfung der geplanten Straße

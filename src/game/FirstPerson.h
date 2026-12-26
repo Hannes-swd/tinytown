@@ -112,6 +112,16 @@ public:
     // Einsteigen bei p (Boden) mit Blickrichtung yaw (wie CameraController); sucht freien Platz in der Nähe
     void enter(glm::vec2 p, float yaw, const WalkWorld& world);
     void exit() { m_active = false; }
+    // Fährt gerade Auto: der Spieler ist dort, wo das Auto ist
+    void ride(glm::vec3 pos) {
+        m_pos = pos;
+        m_vel = glm::vec2(0.0f);
+        m_velY = 0.0f;
+        m_grounded = true;
+        m_eyeLag = m_bob = m_bobAmp = 0.0f;
+        m_jumpQueued = false;
+        m_running = false;
+    }
 
     void handleEvent(const SDL_Event& event);
     // Tasten lesen, bewegen, Kollision

@@ -29,13 +29,19 @@ class NatureCollection;
 constexpr double kStartBudget = 50000.0;
 constexpr double kDemolishFee = 100.0;   // Bagger je Abriss
 constexpr double kRefundShare = 0.5;     // so viel vom Wert gibt es beim Abriss zurück
+// Starthilfe: kleine Städte bauen günstiger (Faktor auf alle Baupreise, main setzt ihn je Bild aus CityStats).
+// Die Preisfunktionen unten liefern immer den vollen Preis; bezahlt und angezeigt wird Preis * buildPriceFactor().
+double buildPriceFactor();
+void setBuildPriceFactor(double factor);
 // Laufender Unterhalt pro Spielminute (Anteil am Baupreis)
 constexpr double kCivicUpkeep = 0.0035; // öffentliche Gebäude und Werke
 constexpr double kRoadUpkeep = 0.0015;  // Straßen
 constexpr double kLineUpkeep = 0.003;   // Strom- und Wasserleitungen
 
 // Preise
-double roadPricePerMeter(RoadType type, int lanes, bool sidewalk);
+// lanes = Fahrstreifen je Fahrbahnhälfte (Einbahnstraße: alle Spuren / 2)
+double roadPricePerMeter(RoadType type, double lanes, bool sidewalk);
+double roadPricePerMeter(const RoadNetwork::Edge& e); // ohne Leitungen
 double utilityPricePerMeter(uint8_t bits);           // RoadNetwork::kUtilityPower / kUtilityWater
 double housePricePerSquareMeter(BuildingType type);  // je m² Geschossfläche
 double civicPrice(CivicType type, int level, float area); // Gebäude bis zu dieser Stufe zusammen
@@ -70,7 +76,8 @@ public:
     // Änderungen der Stadt von selbst (Wachsen, Brand): nichts bezahlen, Bezahltes höchstens so viel wie der Wert
     void absorb(const PartValues& values);
     // Änderungen durch den Spieler: Rückgabe = Kosten (> 0 bezahlen, < 0 Geld zurück; Abriss inkl. Bagger)
-    double settle(const PartValues& values, double& refund);
+    // factor = Preisnachlass (buildPriceFactor); bezahlt gilt nur, was wirklich gezahlt wurde
+    double settle(const PartValues& values, double& refund, double factor = 1.0);
     const std::map<uint64_t, double>& paid() const { return m_paid; }
     void setPaid(std::map<uint64_t, double> paid) { m_paid = std::move(paid); }
     double paidTotal() const;

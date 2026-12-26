@@ -158,13 +158,29 @@ float roadWidth(RoadType type, int lanes) {
     return style(type).width + static_cast<float>(lanes - 1) * 2.0f * kLaneWidth;
 }
 
+float oneWayWidth(RoadType type, int lanes) {
+    lanes = std::clamp(lanes, 1, maxLanes(type));
+    if (maxLanes(type) == 1) {
+        return style(type).width; // Gasse
+    }
+    return std::max(5.2f, style(type).width + static_cast<float>(lanes - 2) * kLaneWidth); // eine Spur: Platz zum Parken
+}
+
+int autoSpeed(RoadType type) {
+    switch (type) {
+    case RoadType::Alley: return 20;
+    case RoadType::Avenue: return 50;
+    default: return 40;
+    }
+}
+
 int maxLanes(RoadType type) { return type == RoadType::Alley || type == RoadType::Footpath ? 1 : 3; }
 
 float RoadNetwork::laneOffset(const Edge& e, int k) {
     if (e.oneWay) {
         // alle Spuren in eine Richtung, gleichmäßig über die Fahrbahn verteilt (wie bei Gegenverkehr)
-        const int n = 2 * e.lanes;
-        const float w = e.lanes <= 1 ? e.width * 0.5f : kLaneWidth;
+        const int n = lanesPerDirection(e);
+        const float w = !e.exactLanes && e.lanes <= 1 ? e.width * 0.5f : kLaneWidth;
         return (static_cast<float>(k) - 0.5f * static_cast<float>(n - 1)) * w;
     }
     if (e.lanes <= 1) {
@@ -185,7 +201,7 @@ uint32_t RoadNetwork::addNode(glm::vec2 position) {
 }
 
 uint32_t RoadNetwork::addEdge(uint32_t a, uint32_t b, Polyline path, RoadType type, int lanes, float sidewalk,
-                              bool oneWay) {
+                              bool oneWay, bool exactLanes, int speed) {
     path.front() = m_nodes.at(a).position;
     path.back() = m_nodes.at(b).position;
     if (a == b || polylineLength(path) < kMinEdgeLength) {
@@ -198,9 +214,11 @@ uint32_t RoadNetwork::addEdge(uint32_t a, uint32_t b, Polyline path, RoadType ty
     e.path = std::move(path);
     e.type = type;
     e.lanes = std::clamp(lanes, 1, maxLanes(type));
-    e.width = roadWidth(type, e.lanes);
     e.sidewalk = isCarRoad(type) ? sidewalk : 0.0f;
     e.oneWay = oneWay && isCarRoad(type);
+    e.exactLanes = e.oneWay && exactLanes;
+    e.speed = static_cast<uint8_t>(std::clamp(speed, 0, 250));
+    e.width = e.exactLanes ? oneWayWidth(type, e.lanes) : roadWidth(type, e.lanes);
     m_nodes.at(a).edges.push_back(id);
     m_nodes.at(b).edges.push_back(id);
     return id;
@@ -256,8 +274,8 @@ uint32_t RoadNetwork::splitEdge(uint32_t edgeId, size_t segment, glm::vec2 point
     const uint32_t mid = addNode(point);
     uint32_t ids[2] = {0, 0};
     int k = 0;
-    ids[k++] = addEdge(e.a, mid, std::move(first), e.type, e.lanes, e.sidewalk, e.oneWay);
-    ids[k++] = addEdge(mid, e.b, std::move(second), e.type, e.lanes, e.sidewalk, e.oneWay);
+    ids[k++] = addEdge(e.a, mid, std::move(first), e.type, e.lanes, e.sidewalk, e.oneWay, e.exactLanes, e.speed);
+    ids[k++] = addEdge(mid, e.b, std::move(second), e.type, e.lanes, e.sidewalk, e.oneWay, e.exactLanes, e.speed);
     for (uint32_t id : ids) {
         if (id != 0) {
             m_edges.at(id).ring = e.ring; // Kreisverkehr bleibt Kreisverkehr
@@ -317,13 +335,36 @@ bool RoadNetwork::setLanes(uint32_t edge, int lanes) {
     if (it == m_edges.end()) {
         return false;
     }
-    lanes = std::clamp(lanes, 1, maxLanes(it->second.type));
-    if (lanes == it->second.lanes || !isCarRoad(it->second.type)) {
+    Edge& e = it->second;
+    lanes = std::clamp(lanes, 1, maxLanes(e.type));
+    if (lanes == lanesPerDirection(e) || !isCarRoad(e.type)) {
         return false;
     }
-    it->second.lanes = lanes;
-    it->second.width = roadWidth(it->second.type, lanes);
+    e.lanes = lanes;
+    e.exactLanes = e.oneWay;
+    e.width = e.oneWay ? oneWayWidth(e.type, lanes) : roadWidth(e.type, lanes);
     rebuild();
+    return true;
+}
+
+bool RoadNetwork::setSidewalk(uint32_t edge, bool on) {
+    auto it = m_edges.find(edge);
+    if (it == m_edges.end() || !isCarRoad(it->second.type) || (it->second.sidewalk > 0.0f) == on) {
+        return false;
+    }
+    it->second.sidewalk = on ? kSidewalkWidth : 0.0f;
+    rebuild();
+    return true;
+}
+
+bool RoadNetwork::setSpeed(uint32_t edge, int kmh) {
+    auto it = m_edges.find(edge);
+    const auto v = static_cast<uint8_t>(std::clamp(kmh, 0, 250));
+    if (it == m_edges.end() || !isCarRoad(it->second.type) || it->second.speed == v) {
+        return false;
+    }
+    it->second.speed = v;
+    ++m_version; // Verkehr übernimmt das Tempo; Fahrbahn bleibt
     return true;
 }
 
@@ -342,10 +383,20 @@ bool RoadNetwork::setOneWay(uint32_t edge, bool oneWay) {
     if (it == m_edges.end() || !isCarRoad(it->second.type) || it->second.oneWay == oneWay) {
         return false;
     }
-    it->second.oneWay = oneWay;
-    if (!oneWay) {
-        it->second.ring = false; // ohne Einbahn kein Kreisverkehr mehr
+    Edge& e = it->second;
+    if (oneWay) {
+        // Breite bleibt: aus einer Spur je Richtung werden zwei in Fahrtrichtung (Gasse: eine)
+        e.exactLanes = e.lanes <= 1;
+        e.lanes = e.exactLanes ? std::min(2, maxLanes(e.type)) : e.lanes;
+    } else {
+        if (e.exactLanes) {
+            e.lanes = (e.lanes + 1) / 2;
+        }
+        e.exactLanes = false;
+        e.ring = false; // ohne Einbahn kein Kreisverkehr mehr
     }
+    e.oneWay = oneWay;
+    e.width = e.exactLanes ? oneWayWidth(e.type, e.lanes) : roadWidth(e.type, e.lanes);
     rebuild();
     return true;
 }
@@ -377,7 +428,7 @@ bool RoadNetwork::reverseEdge(uint32_t edge) {
 }
 
 void RoadNetwork::addRoad(const std::vector<glm::vec2>& clickPoints, RoadType type, const std::vector<bool>& sharp,
-                          int lanes, bool sidewalk, bool oneWay) {
+                          int lanes, bool sidewalk, bool oneWay, bool exactLanes, int speed) {
     const bool foot = !isCarRoad(type);
     const float sw = sidewalk && !foot ? kSidewalkWidth : 0.0f;
     if (clickPoints.size() < 2) {
@@ -442,20 +493,21 @@ void RoadNetwork::addRoad(const std::vector<glm::vec2>& clickPoints, RoadType ty
         rest.insert(rest.end(), remaining.begin() + static_cast<std::ptrdiff_t>(bestI + 1), remaining.end());
 
         if (crossing != current) {
-            addEdge(current, crossing, std::move(part), type, lanes, sw, oneWay);
+            addEdge(current, crossing, std::move(part), type, lanes, sw, oneWay, exactLanes, speed);
             current = crossing;
         }
         remaining = std::move(rest);
     }
 
     const uint32_t end = resolveEndpoint(remaining.back(), foot);
-    addEdge(current, end, std::move(remaining), type, lanes, sw, oneWay);
+    addEdge(current, end, std::move(remaining), type, lanes, sw, oneWay, exactLanes, speed);
 
     rebuild();
 }
 
 RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clickPoints, RoadType type,
-                                              const std::vector<bool>& sharp, int lanes, bool sidewalk) const {
+                                              const std::vector<bool>& sharp, int lanes, bool sidewalk,
+                                              bool exactOneWay) const {
     const bool foot = !isCarRoad(type);
     constexpr float kClearance = 0.3f;                                  // Mindestabstand der Ränder
     const float kMinSin = std::sin(glm::radians(25.0f));               // spitzester erlaubter Winkel
@@ -467,7 +519,7 @@ RoadNetwork::RoadCheck RoadNetwork::checkRoad(const std::vector<glm::vec2>& clic
     if (path.size() < 2 || polylineLength(path) < 1.0f) {
         return check;
     }
-    const float halfNew = roadWidth(type, lanes) * 0.5f + (sidewalk && !foot ? kSidewalkWidth : 0.0f);
+    const float halfNew = (exactOneWay ? oneWayWidth(type, lanes) : roadWidth(type, lanes)) * 0.5f + (sidewalk && !foot ? kSidewalkWidth : 0.0f);
     // Andere Art Weg: Straßen prüfen Fußwege nicht; ein Fußweg darf Straßen nur quer kreuzen (Zebrastreifen)
     auto other = [&](const Edge& e) { return isCarRoad(e.type) == foot; };
 
@@ -1191,13 +1243,14 @@ void RoadNetwork::rebuild() {
                 }
             }
         }
-        if (e.oneWay && e.lanes > 1) {
+        if (e.oneWay && lanesPerDirection(e) > 1 && maxLanes(e.type) > 1) {
             // Einbahnstraße, mehrspurig: nur gestrichelte Linien zwischen den Fahrstreifen (keine Mittellinie)
-            for (int k = 1; k < 2 * e.lanes; ++k) {
-                const float off = static_cast<float>(k - e.lanes) * kLaneWidth;
+            const int n = lanesPerDirection(e);
+            for (int k = 1; k < n; ++k) {
+                const float off = (static_cast<float>(k) - 0.5f * static_cast<float>(n)) * kLaneWidth;
                 appendDashes(m_flatMesh, offsetPolyline(center, off), kRoadHeight + 0.01f, 0.16f);
             }
-        } else if (e.lanes > 1) {
+        } else if (e.lanes > 1 && !e.oneWay) {
             // Mehrspurig: doppelte durchgezogene Mittellinie, gestrichelte Linien zwischen den Fahrstreifen
             for (float side : {-1.0f, 1.0f}) {
                 appendRibbon(m_flatMesh, offsetPolyline(center, side * 0.14f), 0.13f, kRoadHeight + 0.01f, kCenterLine);
@@ -1206,7 +1259,7 @@ void RoadNetwork::rebuild() {
                                  kRoadHeight + 0.01f, 0.16f);
                 }
             }
-        } else if (e.type == RoadType::Avenue) {
+        } else if (e.type == RoadType::Avenue && !e.oneWay) {
             appendDashes(m_flatMesh, center, kRoadHeight + 0.01f);
         }
         m_parts.push_back({mark, m_flatMesh.vertices.size(), markI, m_flatMesh.indices.size(), id, 0});

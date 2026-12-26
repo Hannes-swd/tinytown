@@ -3,6 +3,7 @@
 #include "city/Lots.h"
 #include "city/RoadNetwork.h"
 #include "game/Emergency.h"
+#include "game/MeshParts.h"
 #include "game/Traffic.h"
 #include "game/VehicleCatalog.h"
 #include "geometry/Polygon.h"
@@ -31,6 +32,7 @@ constexpr float kArmHalf = 0.75f; // Kabel-Abstand
 constexpr float kFillTime = 300.0f; // Sekunden, bis eine Tonne voll ist
 constexpr float kPickup = 0.6f;     // ab hier holt der Müllwagen
 constexpr float kCollectRadius = 35.0f;
+constexpr float kPassRadius = 24.0f; // im Vorbeifahren (Hin- und Rückweg) geleerte Tonnen
 
 glm::vec3 hexc(unsigned v) {
     auto lin = [](unsigned c) { return std::pow(static_cast<float>(c & 0xFF) / 255.0f, 2.2f); };
@@ -536,6 +538,17 @@ void Utilities::updateWaste(float dt, Traffic& traffic) {
     for (Truck& t : m_trucks) {
         t.timer += dt;
         const Traffic::MissionState ms = traffic.missionState(t.vehicle);
+        // Unterwegs die vollen Tonnen am Straßenrand mitnehmen (eine Tour versorgt so ganze Straßenzüge)
+        glm::vec3 at(0.0f), dir(0.0f);
+        if (t.state != 1 && traffic.vehiclePose(t.vehicle, at, dir)) {
+            for (HouseSupply& h : m_houses) {
+                if (!h.plant && h.wasteService && h.garbage >= kPickup &&
+                    glm::distance(h.center, glm::vec2(at.x, at.z)) <= kPassRadius) {
+                    h.garbage = 0.0f;
+                    m_garbage[key(h.lot, h.house)] = 0.0f;
+                }
+            }
+        }
         if (t.state == 0) {
             if (ms == Traffic::MissionState::Arrived) {
                 t.state = 1;
@@ -698,9 +711,9 @@ std::string Utilities::report() const {
 }
 
 // ---------------------------------------------------------------------------
-// Sichtbares: Strommasten mit Kabeln, Kanaldeckel und Hydranten, Müllberge
+// Sichtbares: Strommasten mit Kabeln, Kanaldeckel und Hydranten; Müllberge
 // ---------------------------------------------------------------------------
-MeshData Utilities::buildMesh(const RoadNetwork& roads, const LotCollection& lots) const {
+MeshData Utilities::buildMesh(const RoadNetwork& roads, const LotCollection& lots, const std::vector<glm::vec2>& keepFree) const {
     MeshData mesh;
     const glm::vec3 wood = hexc(0x5a4330);
     const glm::vec3 cable = hexc(0x1e1e22);
@@ -718,6 +731,29 @@ MeshData Utilities::buildMesh(const RoadNetwork& roads, const LotCollection& lot
             y = std::max(y, *s);
         }
         return y + RoadNetwork::kRoadHeight;
+    };
+
+    // Steht p in einer Haltestelle, entlang der Straße bis zur nächsten freien Stelle rücken (from..to = erlaubte Bogenlänge)
+    auto freeArc = [&](const RoadNetwork::Edge& e, float arc, float sideSign, float from, float to) {
+        const auto ok = [&](float a) {
+            glm::vec2 c, dir;
+            pointAt(e.path, a, c, dir);
+            const glm::vec2 p = c + glm::vec2(-dir.y, dir.x) * (sideSign * sideOffset(e));
+            for (const glm::vec2 k : keepFree) {
+                if (glm::distance(k, p) < 5.0f) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (float off = 0.0f; off <= 9.0f; off += 0.5f) {
+            for (const float a : {arc + off, arc - off}) {
+                if (a >= from && a <= to && ok(a)) {
+                    return a;
+                }
+            }
+        }
+        return arc;
     };
 
     // Strom: Masten an der rechten Straßenseite, drei Kabel je Feld; an Knoten zum ersten Mast verbunden
@@ -759,7 +795,7 @@ MeshData Utilities::buildMesh(const RoadNetwork& roads, const LotCollection& lot
         const int count = std::max(2, static_cast<int>(std::ceil(usable / kPoleSpacing)) + 1);
         std::vector<PoleTop> poles;
         for (int i = 0; i < count; ++i) {
-            const float arc = margin + usable * static_cast<float>(i) / static_cast<float>(count - 1);
+            const float arc = freeArc(e, margin + usable * static_cast<float>(i) / static_cast<float>(count - 1), 1.0f, margin, len - margin2);
             glm::vec2 c, dir;
             pointAt(e.path, arc, c, dir);
             const glm::vec2 right(-dir.y, dir.x);
@@ -775,6 +811,12 @@ MeshData Utilities::buildMesh(const RoadNetwork& roads, const LotCollection& lot
             }
             // Schräge Stütze unter dem Querträger
             appendBeam(mesh, glm::vec3(p.x, y + kArmY - 0.9f, p.y), top + across * 0.55f, 0.06f, 0.06f, wood, Material::Wood);
+            appendBeam(mesh, glm::vec3(p.x, y + kArmY - 0.9f, p.y), top - across * 0.55f, 0.06f, 0.06f, wood, Material::Wood);
+            // Stahlschellen und verzinkte Kappe
+            for (float b : {-0.95f, -0.12f}) {
+                addCylinder(mesh, glm::vec3(p.x, y + kArmY + b, p.y), 0.145f, 0.09f, iron, Material::Metal, 10);
+            }
+            parts::rod(mesh, glm::vec3(p.x, y + kPoleHeight - 0.06f, p.y), glm::vec3(p.x, y + kPoleHeight + 0.04f, p.y), 0.16f, 0.05f, iron * 1.6f, Material::Metal, 10);
             poles.push_back({top, across});
         }
         for (size_t i = 0; i + 1 < poles.size(); ++i) {
@@ -802,26 +844,49 @@ MeshData Utilities::buildMesh(const RoadNetwork& roads, const LotCollection& lot
             addCylinder(mesh, glm::vec3(c.x, y + 0.005f, c.y), 0.36f, 0.035f, iron, Material::Metal, 14);
             addCylinder(mesh, glm::vec3(c.x, y + 0.01f, c.y), 0.28f, 0.032f, iron * 1.3f, Material::Metal, 14);
         }
-        for (float arc = 12.0f; arc < len - 4.0f; arc += 48.0f) {
+        for (float at = 12.0f; at < len - 4.0f; at += 48.0f) {
+            const float arc = freeArc(e, at, -1.0f, 4.0f, len - 4.0f);
             glm::vec2 c, dir;
             pointAt(e.path, arc, c, dir);
             const glm::vec2 left(dir.y, -dir.x);
             const glm::vec2 p = c + left * sideOffset(e);
             const float y = groundAt(id, arc, p, e);
-            addCylinder(mesh, glm::vec3(p.x, y - 0.03f, p.y), 0.15f, 0.72f, hydrant, Material::Paint, 10);
-            {
-                const size_t mark = mesh.vertices.size();
-                appendSphere(mesh, glm::vec3(p.x, y + 0.6f, p.y), glm::vec3(0.3f), hydrant, 5, 10);
-                mesh.setMaterial(mark, materialValue(Material::Paint));
-            }
+            // Überflurhydrant: Flansch, Schaft, Bund, gewölbte Haube, zwei Abgänge mit Kappen und Kettchen
             const glm::vec3 side(dir.x, 0.0f, dir.y);
-            addBox(mesh, glm::vec3(p.x, y + 0.48f, p.y), glm::vec3(0.46f, 0.12f, 0.12f) * glm::vec3(1.0f), hydrant * 0.8f,
-                   Material::Metal);
-            (void)side;
+            const glm::vec3 front(-left.x, 0.0f, -left.y); // zur Straße hin
+            const auto h = [&](float up) { return glm::vec3(p.x, y + up, p.y); };
+            const auto ring = [&](float h0, float h1, float r0, float r1, glm::vec3 col) {
+                parts::rod(mesh, h(h0), h(h1), r0, r1, col, Material::CarPaint, 14);
+            };
+            ring(-0.03f, 0.05f, 0.21f, 0.21f, hydrant * 0.7f);
+            for (int k = 0; k < 6; ++k) {
+                const float w = glm::two_pi<float>() * static_cast<float>(k) / 6.0f;
+                const glm::vec3 o(std::cos(w) * 0.175f, 0.0f, std::sin(w) * 0.175f);
+                parts::rod(mesh, h(0.05f) + o, h(0.075f) + o, 0.02f, 0.02f, iron, Material::CarPaint, 6);
+            }
+            ring(0.05f, 0.12f, 0.155f, 0.125f, hydrant);
+            ring(0.12f, 0.58f, 0.125f, 0.118f, hydrant);
+            ring(0.58f, 0.63f, 0.165f, 0.165f, hydrant * 0.8f);
+            ring(0.63f, 0.70f, 0.145f, 0.125f, hydrant);
+            ring(0.70f, 0.755f, 0.125f, 0.075f, hydrant);
+            ring(0.755f, 0.775f, 0.075f, 0.03f, hydrant);
+            ring(0.77f, 0.83f, 0.032f, 0.028f, iron);
+            for (float s : {-1.0f, 1.0f}) {
+                parts::rod(mesh, h(0.47f), h(0.47f) + side * (s * 0.19f), 0.06f, 0.06f, hydrant, Material::CarPaint, 12);
+                parts::rod(mesh, h(0.47f) + side * (s * 0.18f), h(0.47f) + side * (s * 0.235f), 0.078f, 0.07f, porcelain, Material::CarPaint, 12);
+                parts::rod(mesh, h(0.47f) + side * (s * 0.23f), h(0.47f) + side * (s * 0.26f), 0.025f, 0.025f, iron, Material::CarPaint, 6);
+            }
+            parts::rod(mesh, h(0.40f), h(0.40f) + front * 0.19f, 0.08f, 0.08f, hydrant, Material::CarPaint, 12);
+            parts::rod(mesh, h(0.40f) + front * 0.18f, h(0.40f) + front * 0.23f, 0.10f, 0.09f, porcelain, Material::CarPaint, 12);
         }
     }
 
-    // Müllberge vor Häusern, deren Tonnen übervoll sind
+    return mesh;
+}
+
+// Müllberge vor Häusern, deren Tonnen übervoll sind
+MeshData Utilities::buildPiles(const LotCollection& lots) const {
+    MeshData mesh;
     const glm::vec3 bagColors[4] = {hexc(0x1b1c1f), hexc(0x2c3a2a), hexc(0x2a3f6e), hexc(0x3b3b3e)};
     for (const HouseSupply& h : m_houses) {
         if (h.plant || h.garbage < 1.0f) {

@@ -61,8 +61,19 @@ double civicBase(CivicType t) {
 
 } // namespace
 
-double roadPricePerMeter(RoadType type, int lanes, bool sidewalk) {
-    const double extra = std::max(0, lanes - 1);
+namespace {
+double g_priceFactor = 1.0;
+}
+double buildPriceFactor() { return g_priceFactor; }
+void setBuildPriceFactor(double factor) { g_priceFactor = std::clamp(factor, 0.05, 1.0); }
+
+double roadPricePerMeter(const RoadNetwork::Edge& e) {
+    const double lanes = RoadNetwork::lanesPerDirection(e) * (e.oneWay ? 0.5 : 1.0);
+    return roadPricePerMeter(e.type, lanes, e.sidewalk > 0.0f);
+}
+
+double roadPricePerMeter(RoadType type, double lanes, bool sidewalk) {
+    const double extra = std::max(-0.5, lanes - 1.0);
     double p = 0.0;
     switch (type) {
     case RoadType::Alley: p = 8.0; break;
@@ -128,7 +139,7 @@ void cityValues(const RoadNetwork& roads, const LotCollection& lots, const Natur
     for (const auto& [id, e] : roads.edges()) {
         const double len = polylineLength(e.path);
         out[partKey(PartKind::Road, id)] +=
-            len * (roadPricePerMeter(e.type, e.lanes, e.sidewalk > 0.0f) + utilityPricePerMeter(e.utilities));
+            len * (roadPricePerMeter(e) + utilityPricePerMeter(e.utilities));
     }
     for (const auto& [id, lot] : lots.lots()) {
         const float area = polygonArea(lot.corners);
@@ -204,7 +215,7 @@ void BuildLedger::absorb(const PartValues& values) {
     m_values = values;
 }
 
-double BuildLedger::settle(const PartValues& values, double& refund) {
+double BuildLedger::settle(const PartValues& values, double& refund, double factor) {
     refund = 0.0;
     double diff = 0.0;
     double released = 0.0;  // bezahlter Wert, der weggefallen ist
@@ -244,7 +255,7 @@ double BuildLedger::settle(const PartValues& values, double& refund) {
     if (diff >= -0.5) {
         // Bauen (oder Umbauen, z. B. Grundstück von einer Straße geteilt): Unterschied bezahlen,
         // das freigewordene Bezahlte wandert mit
-        cost = std::max(0.0, diff);
+        cost = std::max(0.0, diff) * factor;
         give = released + cost;
     } else {
         // Abriss: das Bezahlte, das nicht in Neues gewandert ist, kommt zur Hälfte zurück; Bagger kostet

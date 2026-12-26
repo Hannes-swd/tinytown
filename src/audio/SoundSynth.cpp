@@ -252,6 +252,24 @@ std::vector<float> loopWind() { // Böen: rosa Rauschen durch langsam wandernden
     return d;
 }
 
+std::vector<float> loopEngine() { // Vierzylinder im Leerlauf: Zündungen mit Obertönen, dazu etwas Ansauggeräusch
+    auto d = buffer(2.0f);
+    Rng rng{777u};
+    Biquad lp, body;
+    lp.set(0, 700.0f, 0.7f);
+    body.set(0, 420.0f, 0.9f);
+    for (size_t i = 0; i < d.size(); ++i) { // alle Töne passen ganzzahlig in 2 s: nahtlose Schleife
+        const float t = static_cast<float>(i) / kRate;
+        float s = 0.0f;
+        for (int h = 1; h <= 10; ++h) {
+            s += std::sin(2 * kPi * 30.0f * static_cast<float>(h) * t + static_cast<float>(h * h)) / static_cast<float>(h);
+        }
+        s += 0.45f * std::sin(2 * kPi * 15.0f * t) + 0.25f * std::sin(2 * kPi * 45.0f * t + 1.0f); // ungleiche Zylinder
+        d[i] = body.run(s * 0.32f) + lp.run(rng.next()) * 0.10f;
+    }
+    return d;
+}
+
 std::vector<float> loopTraffic() { // Stadtrauschen: tiefes Brummen, Motoren, vorbeirollende Reifen im Schnee
     auto d = buffer(14.0f);
     Rng rng{4321u};
@@ -369,6 +387,7 @@ std::vector<float> synthLoop(Layer l) {
     case Layer::Steps: return loopSteps();
     case Layer::Siren: return loopSiren();
     case Layer::Barrier: return loopBarrier();
+    case Layer::Engine: return loopEngine();
     default: return {};
     }
 }

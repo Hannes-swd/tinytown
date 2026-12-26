@@ -1027,6 +1027,32 @@ void drawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 colo
         p.fillCircle(-0.5f, 0.6f, 0.18f);
         p.fillCircle(0.55f, 0.6f, 0.18f);
         break;
+    case Icon::Car:
+        // Pkw von der Seite
+        p.poly({{-0.92f, 0.38f}, {-0.92f, 0.0f}, {-0.56f, -0.1f}, {-0.28f, -0.48f}, {0.3f, -0.48f}, {0.58f, -0.08f}, {0.92f, 0.04f}, {0.92f, 0.38f}}, true);
+        p.line(-0.5f, -0.08f, 0.56f, -0.08f);
+        p.line(0.02f, -0.48f, 0.02f, -0.08f);
+        p.fillCircle(-0.5f, 0.42f, 0.21f);
+        p.fillCircle(0.5f, 0.42f, 0.21f);
+        break;
+    case Icon::SteeringWheel:
+        p.circle(0.0f, 0.0f, 0.82f);
+        p.fillCircle(0.0f, 0.0f, 0.2f);
+        p.line(-0.8f, -0.08f, -0.18f, -0.02f);
+        p.line(0.8f, -0.08f, 0.18f, -0.02f);
+        p.line(0.0f, 0.18f, 0.0f, 0.8f);
+        break;
+    case Icon::CarDoor:
+        // Autotür mit Pfeil
+        p.poly({{-0.75f, 0.75f}, {-0.75f, -0.1f}, {-0.3f, -0.75f}, {0.35f, -0.75f}, {0.35f, 0.75f}}, true);
+        p.line(-0.75f, -0.05f, 0.35f, -0.05f);
+        p.line(0.0f, 0.2f, 0.2f, 0.2f);
+        p.fillPoly({{0.55f, -0.25f}, {0.95f, 0.1f}, {0.55f, 0.45f}});
+        break;
+    case Icon::Mouse:
+        p.rect(-0.45f, -0.8f, 0.45f, 0.8f, 0.42f);
+        p.line(0.0f, -0.5f, 0.0f, -0.15f);
+        break;
     case Icon::Noise:
         // Lautsprecher mit Schallbögen
         p.fillPoly({{-0.82f, -0.25f}, {-0.5f, -0.25f}, {-0.5f, 0.25f}, {-0.82f, 0.25f}});

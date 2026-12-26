@@ -85,6 +85,7 @@ private:
         Buffer vertices;
         Buffer indices;
         uint32_t indexCount = 0;
+        uint32_t glassFirst = 0; // ab hier nur Fensterscheiben (Kit-Rolle Glas), siehe MeshPart
     };
 
     void createFrames();
@@ -102,7 +103,9 @@ private:
     void recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const FrameData& frame,
                         const FrameParams& params, std::span<const SceneObject> objects, ImDrawData* ui);
     enum class DrawPass { Solid, Particles, Ghost, Glow };
-    void drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> objects, DrawPass pass);
+    // Der große Zimmer-Shader läuft nur für Fensterscheiben, und zwar nach allem anderen (verdeckte fallen weg)
+    enum class MeshPart { All, Body, Glass };
+    void drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> objects, DrawPass pass, MeshPart part = MeshPart::All);
 
     VulkanContext& m_ctx;
 

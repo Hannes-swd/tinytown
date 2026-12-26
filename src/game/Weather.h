@@ -104,6 +104,15 @@ public:
         m_left = durationOf(k);
     }
 
+    // Für den Spielstand
+    WeatherKind target() const { return m_to; }
+    float hoursLeft() const { return m_left; }
+    void restore(int savedMode, int kind, float left) {
+        mode = std::clamp(savedMode, -1, static_cast<int>(WeatherKind::Count) - 1);
+        setNow(static_cast<WeatherKind>(std::clamp(kind, 0, static_cast<int>(WeatherKind::Count) - 1)));
+        m_left = std::clamp(left, 0.0f, 24.0f);
+    }
+
     WeatherKind current() const { return m_blend >= 0.5f ? m_to : m_from; }
     WeatherState state() const {
         const float t = m_blend * m_blend * (3.0f - 2.0f * m_blend);

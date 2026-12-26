@@ -184,6 +184,9 @@ struct HouseSpec {
     std::array<std::vector<glm::vec3>, 4> coveredBelow;
     // Freie Blöcke desselben Hauses, die diesen Flügel überschneiden
     std::vector<Occluder> occluders;
+    // Boden an einem Punkt vor der Wand (Welt x/z) gegen die Höhe y: -1 = deutlich tiefer, 0 = passt, 1 = Erde darüber
+    std::function<int(glm::vec2, float)> ground;
+    std::function<float(glm::vec2)> groundY; // Höhe des Bodens dort (für Treppen vor hoch liegenden Haustüren)
     // Fassade: Fenster des Spielers (nullptr = nur automatische) und Bericht, was gebaut wurde
     const FacadeEdits* edits = nullptr;
     FacadeReport* report = nullptr;

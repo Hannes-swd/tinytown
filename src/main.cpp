@@ -10,6 +10,9 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include "app/LaunchOptions.h"
+#include "debug/Diagnostics.h"
+#include "debug/TestScenes.h"
 #include "city/Lots.h"
 #include "city/Nature.h"
 #include "assets/Kit.h"
@@ -19,12 +22,13 @@
 #include "city/Terrain.h"
 #include "city/Bridges.h"
 #include "geometry/Polygon.h"
-#include "geometry/Skeleton.h"
+#include "game/DemoCity.h"
 #include "game/BuildTools.h"
 #include "game/Construction.h"
 #include "game/SaveGame.h"
 #include "game/CameraController.h"
 #include "game/FirstPerson.h"
+#include "game/PlayerCar.h"
 #include "game/Weather.h"
 #include "game/Settings.h"
 #include "audio/Audio.h"
@@ -33,6 +37,8 @@
 #include "game/DayNight.h"
 #include "game/Picking.h"
 #include "game/Traffic.h"
+#include "game/SteerCheck.h"
+#include "game/VehicleWheels.h"
 #include "game/Emergency.h"
 #include "game/Utilities.h"
 #include "game/Transit.h"
@@ -49,9 +55,7 @@
 #include "ui/Ui.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdlib>
-#include <thread>
 #include <unordered_map>
 #include <chrono>
 #include <cstdio>
@@ -63,302 +67,7 @@
 
 namespace {
 
-// Feste Kameraansicht von der Kommandozeile (--view)
-float g_view[5] = {};
-bool g_hasView = false;
-bool g_selectDemo = false; // --selectdemo: Haus am Kameraziel auswählen (Screenshots)
-bool g_selectBlock = false; // --selectblock: wie --selectdemo, aber nur Blöcke des Blockrands
-int g_selFloors = 0;        // --selfloors d: ausgewähltes Haus/Block um d Geschosse auf-/abstocken
-int g_selUpgrade = -1;      // --selupgrade typ: ausgewähltes Haus/Block zu diesem Typ ausbauen (BuildingType)
-bool g_selRuin = false;     // --selruin: ausgewähltes Haus/Block abbrennen lassen
-int g_housePage = -1;       // --housepage n: Seite des Hausfensters (0 Form .. 4 Ausbau)
-bool g_roadTest = false;   // --roadtest: viele Kreuzungsarten zum Prüfen
-bool g_walkTest = false;   // --walktest: Gehwege, Fußwege, Zebrastreifen
-bool g_cityTest = false;   // --cities: vier Städte mit eigenem Stil, die zusammenwachsen
-float g_startHour = 19.0f; // --time h: Uhrzeit beim Start (dann angehalten, für Screenshots)
-bool g_fixedTime = false;
-bool g_upgradeTest = false; // --upgradetest: Häuser der Testszene in verschiedene Stufen ausbauen
-bool g_civicBump = false;  // --civicbump: öffentliche Test-Gebäude danach eine Stufe hoch (Anbauten zählen)
-bool g_gardenTest = false; // --gardentest: Gärten mit Anbauten in allen Stufen bebauen
-int g_gardenPanel = -1;     // --gardenpanel N: Auswahlfenster für Bauplatz N öffnen (Test)
-uint32_t g_terrainSeed = 7; // --terrainseed N: andere Hügel
-std::vector<glm::vec4> g_terrainRaise; // --terrainraise x z radius stufen (Test, mehrfach)
-std::vector<glm::vec2> g_lotPreview; // --lotpreview x z x z ...: Grundstück wird gerade gezeichnet (Screenshot)
-bool g_lotPreviewCurve = false;     // --lotcurve: Vorschau im Modus Kurve (alle Ecken rund)
-glm::vec2 g_lotSweep(0.0f);         // --lotsweep radius schritt: Mauszeiger rasterweise bewegen, Zeit messen (Test)
-// Formen am ausgewählten Haus, in Reihenfolge der Kommandozeile. Lokale Meter ab Hausmitte
-// (x entlang der Straße, y von der Straße weg):
-//   --shape cut x0 y0 x1 y1                        Kasten anbauen (cut 0) / wegschneiden (cut 1)
-//   --block x0 y0 x1 y1 x2 y2 x3 y3 geschosse cut  Block mit vier Ecken anbauen / wegschneiden
-//   --blockedit x0 y0 ... x3 y3 geschosse wahl hover  Block als stehende Vorschau (wahl 0..3 Ecke, 4 ganz;
-//                                                  hover -1 keiner, 0..4, 10/11 Pfeile, 12 hoch, 13 drehen)
-struct TestShape {
-    int kind = 0; // 0 Kasten, 1 Block, 2 Block-Vorschau
-    bool cut = false;
-    glm::vec2 a{0.0f};
-    glm::vec2 b{0.0f};
-    std::array<glm::vec2, 4> q{};
-    int floors = 1;
-    int sel = 4;
-    int hover = -1;
-};
-std::vector<TestShape> g_testShapes;
-// --wing x y d: danach den Flügel an diesem Punkt (lokale Meter) auswählen und um d Geschosse ändern
-struct TestWing { glm::vec2 p{0.0f}; int delta = 0; };
-std::vector<TestWing> g_testWings;
-bool g_blockSpawn = false; // --blockspawn: am Ende "Neuer Block" am ausgewählten Haus (wie der Knopf)
-// Fenster am ausgewählten Haus:
-//   --facadetest                         vorne ein Fenster zum großen Bogenfenster mit Läden, eins entfernt,
-//                                        rechts ein neues Fenster mit Balkon und eine Tür
-//   --windowsel n griff                  Fenster Nummer n (siehe Ausgabe "Fenster n: ...") auswählen, Griff hervorheben
-//                                        (-1 keiner, 20 Seite, 21 hoch, 22 Größe)
-//   --windowadd art wand entlang höhe    Vorschau "neues Fenster" (art 0 hoch, 1 klein, 2 Bogen, 3 Tür) auf Wand Nummer wand
-bool g_facadeTest = false;
-std::optional<glm::ivec2> g_windowSel;
-struct TestWindowAdd {
-    int kind = 0;
-    int wall = 0;
-    float along = 0.0f;
-    float height = 0.0f;
-};
-std::optional<TestWindowAdd> g_windowAdd;
-// --deco werkzeug wand entlang höhe höhe2 klick   Deko-Werkzeug am ausgewählten Haus (mehrmals möglich, der letzte
-//                                                bleibt als Vorschau): werkzeug 0 Efeu malen, 1 Efeu wächst,
-//                                                2 Eiszapfen, 3 Blumenkasten, 4 Radierer; klick 1 = ausführen
-//                                                (Malen/Radieren: Strich von höhe bis höhe2)
-struct TestDeco {
-    int tool = 0;
-    int wall = 0;
-    float along = 0.0f;
-    float height = 0.0f;
-    float height2 = 0.0f;
-    bool apply = false;
-};
-std::vector<TestDeco> g_decoTests;
-// --roof form neigung überstand first deckung   Dach des ausgewählten Hauses (form -1 auto, 0 Sattel, 2 Walm,
-//                                               3 Mansarde, 4 Flach, 5 Treppengiebel; neigung 0 / überstand -1 = auto)
-std::optional<tt::RoofSettings> g_roofTest;
-// --roofitem art fx fz klick   Aufbau (0 Gaube, 1 Schornstein, 2 Dachfenster) an der Stelle fx/fz (Anteil der halben
-//                              Hausmaße entlang/quer, -1..1); klick 1 = setzen, sonst Vorschau (mehrmals möglich)
-struct TestRoofItem {
-    int kind = 0;
-    glm::vec2 f{0.0f};
-    bool apply = false;
-};
-std::vector<TestRoofItem> g_roofItems;
-int g_roofSel = -2; // --roofsel n: Aufbau Nummer n im Bericht auswählen (-1 = nur Dach-Tab)
-float g_buildFreeze = -1.0f; // --buildfreeze s: Bauanimation bei s Sekunden anhalten (mit --latelot)
-int g_uiTab = -1; // --uitab n: Werkzeugreihe n der Leiste aufklappen (Screenshots)
-std::vector<std::pair<float, std::vector<glm::vec2>>> g_testRivers; // --river halbeBreite x z x z ...: Fluss zeichnen (Test)
-std::vector<glm::vec3> g_testFills; // --fill x z radius: Fluss auffüllen (Test, mehrfach)
-std::vector<std::pair<int, std::vector<glm::vec2>>> g_testRoads; // --road typ(0 Gasse,1 Straße,2 Haupt) x z x z ...: Straße (Test)
-std::vector<std::vector<glm::vec2>> g_testLots; // --lot x z x z x z ...: Grundstück (Test, Ecken)
-std::vector<std::vector<glm::vec2>> g_testLotsLate; // --latelot x z ...: Grundstück erst nach dem Start bauen (wie im Spiel)
-struct LateRoad { float t; int type; std::vector<glm::vec2> pts; bool remove; bool done; };
-std::vector<LateRoad> g_lateRoads; // --roadat t typ x z x z ... / --removeat t x z: Straße zur Zeit t bauen/abreißen (Test)
-int g_testLotStyle = -1; // --lotstyle N: Stadt-Stil der Test-Grundstücke (-1 = automatisch)
-std::vector<std::vector<glm::vec2>> g_testCurveLots; // --curvelot x z ...: Grundstück mit lauter runden Ecken (Test)
-std::vector<glm::vec4> g_testCircles; // --circle art x z radius: 0 Kreisverkehr, 1 Sternplatz, 2 runder Platz (Test)
-std::vector<glm::vec4> g_testRoadDrags; // --roaddrag fx fz tx tz: Straße anfassen und ziehen (Test)
-struct TestCivic { int type = 1, level = 1, style = -1, addons = 0; std::vector<glm::vec2> pts; };
-std::vector<TestCivic> g_testCivics; // --civic typ stufe stil anbauten x z ...: öffentliches Gebäude (Test)
-// --district regeln x z x z ...: Stadtteil (Test), regeln = Bitmaske (1 Tempo 30, 2 Durchfahrt, 4 Rauchen, 8 Nachtruhe)
-std::vector<std::pair<int, std::vector<glm::vec2>>> g_testDistricts;
-int g_districtClaim = 0; // --districtclaim n: Überlappungen dem n-ten Test-Stadtteil zuordnen
-int g_districtSel = 0;   // --districtsel n: n-ten Test-Stadtteil auswählen (Stadtteil-Fenster)
-int g_testTraffic = -1; // --traffic N: N Fahrzeuge (statt automatisch), sofort verteilt (Test)
-bool g_peopleLog = false; // --peoplelog: Leute-Zahlen alle 5 s ins Log (Test)
-int g_testPeople = -1; // --people N: N Leute (statt nach Stadt und Uhrzeit), sofort verteilt (Test)
-int g_peopleScene = -1; // --peoplescene k: dieses Leute-Ereignis immer wieder in der Bildmitte (Test, 0..8)
-bool g_peopleShow = false; // --peopleshow x z: alle Figuren mit allen Tätigkeiten in Reihen (Test)
-glm::vec2 g_peopleShowAt{0.0f};
-bool g_vehicleShow = false; // --vehicleshow: alle Fahrzeugmodelle nebeneinander am Ursprung (Test)
-int g_watchAct = -1;        // --watchact n: Kamera folgt einer Person mit Tätigkeit n (Test, Activity als Zahl)
-float g_doorShow = -1.0f;   // --doorshow w: in der Ausstellung Türen offen (0..1, Test)
-// --emergency art x z: Einsatz sofort auslösen (Test; art 0 Hausbrand .. 6 Unfall), --eventrate f: Häufigkeit mal f
-struct TestEmergency {
-    int kind = 0;
-    glm::vec2 at{0.0f};
-};
-std::vector<TestEmergency> g_testEmergencies;
-float g_eventRate = 1.0f;
-// Versorgung (Test): --line bits x z (Leitung auf die Straße bei x z; bits 1 Strom, 2 Wasser), --lineall bits,
-// --utilreport (Stand alle 10 s), --garbagerate f, --garbagefill g (alle Tonnen auf g), --utilview (Ansicht an)
-struct TestLine {
-    int bits = 1;
-    glm::vec2 at{0.0f};
-};
-std::vector<TestLine> g_testLines;
-std::vector<glm::vec2> g_testBusStops;              // --busstop x z: Haltestelle (Test)
-std::vector<glm::vec2> g_testTramTracks;            // --tramtrack x z: Straßenbahngleise auf die Straße dort (Test)
-std::vector<std::vector<glm::vec2>> g_testRails;     // --rail x z x z ...: Bahngleis (Test)
-std::vector<std::vector<glm::vec2>> g_testTrainLines; // --trainline x z x z ...: Bahnhöfe (Punkte in den Grundstücken)
-std::vector<std::vector<glm::vec2>> g_testBusLines; // --busline depotX depotZ x z ...: Linie über die Haltestellen nahe der Punkte
-int g_lineAll = 0;
-bool g_utilReport = false;
-float g_garbageRate = 1.0f;
-float g_garbageFill = -1.0f;
-bool g_utilView = false;
-int g_statMap = 0;          // --statmap n: Übersichtskarte zeigen (1 Zufriedenheit .. 11 Lärm)
-bool g_statsReport = false; // --statsreport: Stadtwerte alle 10 s nach stderr
-double g_startMoney = 0.0;  // --money m: Test, so viel Geld gutschreiben
-float g_moveRate = 1.0f;     // --moverate f: Test, Zuzug/Wegzug f-mal so schnell
-bool g_sandbox = false;      // --sandbox: Test, unbegrenztes Geld
-bool g_zoneTest = false;     // --zonetest: drei Grundstücke werden Zonen (W/G/I), Häuser entstehen von selbst
-bool g_longTest = false;     // --longtest: Langzeit-Wirtschaft im Zeitraffer (Versorgung + Zonen automatisch, Log je Spielminute)
-bool g_longTestGrow = false; // --longtest grow: Gewerbe/Industrie bekommen zusätzlich Nachfrage (Stufen-Test)
-bool g_costTest = false;     // --costtest: Test, baut nach ein paar Bildern einen Platz und reißt ihn wieder ab
-uint32_t g_costLot = 0;
-bool g_panels = false;  // --panels: Haushalt + Statistik beim Start offen (Screenshots)
-float g_simSpeed = 1.0f; // --simspeed f: Verkehr und Einsätze f-mal so schnell (nur für Tests)
-bool g_overlapCheck = false; // --overlapcheck: ineinander stehende Fahrzeuge melden (Test)
-bool g_fpsLog = false; // --fpslog: Bildrate alle 2 s nach stderr (Test; mit --novsync ungebremst)
-bool g_noFar = false;  // --nofar: wie vor dem weiten Zoom (keine Fern-Landschaft, Dunst-Rand 280 m), zum Vergleichen
-bool g_fpView = false;        // --fpview x z drehungGrad neigungGrad: im Ego-Modus starten (Screenshots)
-float g_fpViewArgs[4] = {};
-int g_weather = -2;           // --weather k: Wetter fest (0 klar, 1 Schnee, 2 Nebel, 3 Sturm), -1 = automatisch
-std::atomic<unsigned> g_watchBeat{0}; // zählt Bilder; der Test-Wachhund prüft, ob es weitergeht
-
-// Test-Wachhund: hängt das Spiel 10 s lang, meldet er, wo, und beendet es (statt ewig zu warten)
-void startWatchdog() {
-    std::thread([] {
-        unsigned last = g_watchBeat.load();
-        int still = 0;
-        for (;;) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            const unsigned now = g_watchBeat.load();
-            still = (now == last && now > 0) ? still + 1 : 0;
-            last = now;
-            if (still >= 10) {
-                std::fprintf(stderr, "[Haenger] seit 10 s kein Bild: Abschnitt %d, Fahrzeug #%d\n", tt::g_watchStage.load(),
-                             tt::g_watchVehicle.load());
-                std::fflush(stderr);
-                std::_Exit(3);
-            }
-        }
-    }).detach();
-}
-
-// Test: Fahrzeuge, deren Grundrisse sich überschneiden (0.25 m Toleranz rundum), nach stderr
-void reportOverlaps(const tt::Traffic& traffic, const std::vector<tt::VehicleView>& views, float now) {
-    struct Box { glm::vec2 c, f, r; float hl, hw; };
-    std::vector<Box> boxes;
-    boxes.reserve(views.size());
-    for (const tt::VehicleView& v : views) {
-        const glm::vec2 c(v.transform[3].x, v.transform[3].z);
-        glm::vec2 f(v.transform[2].x, v.transform[2].z);
-        f = glm::length(f) > 1e-4f ? glm::normalize(f) : glm::vec2(0.0f, 1.0f);
-        const glm::vec2 r(f.y, -f.x);
-        boxes.push_back({c, f, r, v.length * 0.5f - 0.25f, v.width * 0.5f - 0.25f});
-    }
-    auto proj = [](const Box& b, glm::vec2 axis) {
-        return b.hl * std::abs(glm::dot(b.f, axis)) + b.hw * std::abs(glm::dot(b.r, axis));
-    };
-    int count = 0;
-    for (size_t i = 0; i < boxes.size(); ++i) {
-        for (size_t j = i + 1; j < boxes.size(); ++j) {
-            const Box& a = boxes[i];
-            const Box& b = boxes[j];
-            const glm::vec2 d = b.c - a.c;
-            if (glm::dot(d, d) > 100.0f) {
-                continue;
-            }
-            bool sep = false;
-            for (glm::vec2 axis : {a.f, a.r, b.f, b.r}) {
-                if (std::abs(glm::dot(d, axis)) > proj(a, axis) + proj(b, axis)) {
-                    sep = true;
-                    break;
-                }
-            }
-            if (!sep) {
-                ++count;
-                const tt::VehicleView& va = views[i];
-                const tt::VehicleView& vb = views[j];
-                std::fprintf(stderr, "[Ueberlappung] t=%.0f #%u%s%s %s und #%u%s%s %s bei (%.1f, %.1f)\n", now, va.id,
-                             va.parked ? " geparkt" : "", va.siren ? " Blaulicht" : "", traffic.debugDescribe(va.id).c_str(), vb.id, vb.parked ? " geparkt" : "",
-                             vb.siren ? " Blaulicht" : "", traffic.debugDescribe(vb.id).c_str(), a.c.x, a.c.y);
-            }
-        }
-    }
-    (void)count;
-}
-std::vector<glm::vec3> g_testLanes; // --lanes x z n: Straße bei (x,z) bekommt n Fahrstreifen je Richtung (Test)
-std::vector<glm::vec3> g_testOneWays; // --oneway x z umdrehen: Straße bei (x,z) wird Einbahnstraße (1 = Richtung umdrehen) (Test)
-struct TestJunction { glm::vec2 at{0.0f}; int rule = 0; int stop = 0; };
-std::vector<TestJunction> g_testJunctions; // --junction x z regel stop: 0 rechts vor links, 1 Vorfahrtstraße, 2 Ampel, 3 Stop überall (Test)
-struct TestForbid { glm::vec2 node{0.0f}; glm::vec2 approach{0.0f}; char turn = 'L'; };
-std::vector<TestForbid> g_testForbids; // --jforbid kx kz zx zz L/R/S: an der Kreuzung (kx,kz) von der Zufahrt nahe (zx,zz) Abbiegen sperren (Test)
-glm::vec3 g_jSelect{0.0f}; bool g_hasJSelect = false; // --jselect x z phase: Kreuzung auswählen (Editor, Screenshots), phase -1 = Fahrwege
-glm::vec2 g_roadSel{0.0f}; bool g_hasRoadSel = false; // --roadsel x z: Straße auswählen (Screenshots)
-glm::ivec3 g_jDebug{-1}; bool g_hasJDebug = false; // --jdebug pfeil von nach: Pfeil hervorheben / Ziehen zeigen (Screenshots)
-std::string g_saveAs;   // --saveas Name: nach 60 Bildern so speichern (Test)
-std::string g_loadSave; // --loadsave Name: beim Start diesen Spielstand laden (Test)
-bool g_menu = false;      // Hauptmenü beim Start (normaler Start ohne Argumente, oder --menu)
-int g_menuPage = -1;      // --menupage n: Seite des Menüs vorwählen (Test)
-bool g_menuPause = false; // --menupause: Pause-Menü zeigen (Test)
-bool g_mute = false;      // --mute: kein Ton
-bool g_sound = false;     // --sound: Ton auch bei Test-Starts
-bool g_audioTest = false; // --audiotest: Ton-Ausgabe mit Lautstärke 0 starten, Musik prüfen (stumm)
-bool g_openSaves = false; // --saves: Spielstände-Fenster offen (Screenshots)
-bool g_dumpRoads = false; // --dumproads: Kreuzungen mit Höhen ausgeben (Test)
-int g_saveTestFrame = 0;
-std::string g_transitSaveTest; // --transitsavetest Name: Nahverkehr speichern, laden und vergleichen (Test)
-std::string g_transitSigBefore;
-int g_gardenKind = -1;      // --gardenkind K STUFE: Anbau K überall bauen, wo er hinpasst (Test), Kamera auf den größten
-int g_gardenLevel = 3;
-
-// Kann man von 'from' über Ausbaustufen 'to' erreichen?
-bool reachable(tt::BuildingType from, tt::BuildingType to) {
-    if (from == to) {
-        return true;
-    }
-    for (tt::BuildingType n : tt::stageInfo(from).next) {
-        if (reachable(n, to)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Haus Stufe für Stufe bis 'target' ausbauen (wie ein Spieler, der mehrmals klickt), dann aufstocken
-void climbTo(tt::LotCollection& lots, uint32_t lot, uint32_t house, tt::BuildingType target, int extraFloors) {
-    for (int step = 0; step < 6; ++step) {
-        const auto h = lots.houseAt(lot, house);
-        if (!h || h->type == target) {
-            break;
-        }
-        bool moved = false;
-        for (tt::BuildingType n : tt::stageInfo(h->type).next) {
-            if (reachable(n, target)) {
-                moved = lots.upgradeTo(lot, house, n);
-                break;
-            }
-        }
-        if (!moved) {
-            return;
-        }
-    }
-    for (int i = 0; i < extraFloors; ++i) {
-        lots.changeFloors(lot, house, 1);
-    }
-}
-
-void applyUpgradeTest(tt::LotCollection& lots) {
-    const std::vector<tt::LotCollection::HouseHit> hits = lots.houseHits();
-    const tt::BuildingType targets[] = {tt::BuildingType::Skyscraper, tt::BuildingType::Tower,
-                                        tt::BuildingType::Mansion, tt::BuildingType::Commercial};
-    for (size_t i = 0; i < hits.size(); i += 3) {
-        // erst mit einem Nachbarn zusammenwachsen (falls einer da ist), dann ausbauen
-        if ((i / 3) % 2 == 1) {
-            for (const auto& n : lots.neighbors(hits[i].lot, hits[i].house)) {
-                if (lots.mergeWith(hits[i].lot, hits[i].house, n.house)) {
-                    break;
-                }
-            }
-        }
-        climbTo(lots, hits[i].lot, hits[i].house, targets[(i / 3) % 4], static_cast<int>(i % 7));
-    }
-}
+using namespace tt::debug;
 
 // Laterne aus dem Kit: Höhe des Lichtpunkts im Glas (muss zu tools/blender/make_kit.py passen)
 constexpr float kLampLightHeight = 3.72f;
@@ -369,262 +78,6 @@ constexpr uint32_t kSnowflakes = 9000;   // fallende Flocken (Anteil sichtbar je
 constexpr int kSmokePuffs = 8;           // Rauchwolken pro Schornstein
 // Fahrzeuge aus dem Kit (tools/blender/vehicle_kit.py) und Höhe ihrer Scheinwerfer über der Straße
 // (Liste, Maße und Häufigkeit: src/game/VehicleCatalog.cpp)
-
-// Nächster Punkt auf einem Straßenrand (wie beim Einrasten mit der Maus)
-glm::vec2 onRoadEdge(const tt::RoadNetwork& roads, glm::vec2 p) {
-    tt::ClosestPoint best;
-    for (const tt::RoadNetwork::Boundary& b : roads.boundaries()) {
-        const tt::ClosestPoint cp = tt::closestPointOnPolyline(b.line, p);
-        if (cp.distance < best.distance) {
-            best = cp;
-        }
-    }
-    return best.point;
-}
-
-glm::vec2 onRoadCorner(const tt::RoadNetwork& roads, glm::vec2 p) {
-    glm::vec2 best = p;
-    float bestDist = 1e30f;
-    for (glm::vec2 c : roads.corners()) {
-        if (glm::distance(c, p) < bestDist) {
-            bestDist = glm::distance(c, p);
-            best = c;
-        }
-    }
-    return best;
-}
-
-// Kleine Beispielstadt mit allen Straßen- und Gebäudetypen.
-// Kleines Wäldchen der Teststadt (von Hand gesetzte Natur)
-void plantTestForest(tt::NatureCollection& nature) {
-    const char* forest[] = {"tree_conifer", "tree_fir", "tree_round", "tree_poplar",
-                            "bush",         "tree_conifer", "tree_round_b", "bush_berry"};
-    for (uint32_t i = 0; i < 40; ++i) {
-        const float a = static_cast<float>(i) * 2.39996f;
-        const float r = 2.2f * std::sqrt(static_cast<float>(i));
-        tt::NatureItem item;
-        item.piece = forest[(i * 7u + i / 3u) % 8u];
-        item.position = glm::vec2(-62.0f, 58.0f) + glm::vec2(std::cos(a), std::sin(a)) * r;
-        item.yaw = a * 3.0f;
-        item.scale = 0.8f + 0.4f * static_cast<float>((i * 37u) % 10u) / 10.0f;
-        item.palette = tt::pickNaturePalette(i * 13u);
-        nature.add(item);
-    }
-}
-
-void buildTestScene(tt::RoadNetwork& roads, tt::LotCollection& lots) {
-    using tt::RoadType;
-    roads.addRoad({{-130, 0}, {80, 0}}, RoadType::Street);
-    roads.addRoad({{0, -100}, {0, 50}}, RoadType::Avenue);                         // Kreuzung
-    roads.addRoad({{25, 0}, {42, 14}, {38, 34}, {0, 38}}, RoadType::Alley);         // Gasse als Kurve
-
-    // Einzelhaus/Villa: an Kreuzungsecke und zwei Straßenrändern eingerastet
-    lots.add({onRoadCorner(roads, {-5.5f, 3.5f}), onRoadEdge(roads, {-28, 3.5f}), {-28, 24},
-              onRoadEdge(roads, {-5.5f, 24})},
-             roads, 0); // Hansestadt; die übrigen Grundstücke übernehmen den Stil
-    // Absichtlich schlampig: über die Hauptstraße und über das Einzelhaus-Grundstück gezeichnet
-    lots.add({{-2, 10}, {-45, 10}, {-45, 36}, {-2, 36}}, roads);
-    // Langes Eck-Grundstück an Straße und Hauptstraße: Häuserzeile, Eckladen zur Hauptstraße
-    lots.add({onRoadCorner(roads, {5.5f, -3.5f}), onRoadEdge(roads, {72, -3.5f}), {72, -24},
-              onRoadEdge(roads, {5.5f, -24})},
-             roads);
-    // Tief an der Hauptstraße: Wohnzeile vorne, Gärten, Gasse, dahinter weiter bebaut
-    lots.add({onRoadEdge(roads, {5.5f, -30}), {62, -30}, {62, -92}, onRoadEdge(roads, {5.5f, -92})}, roads);
-    // Groß: Teile mit Gassen -> Wohnblöcke
-    lots.add({onRoadCorner(roads, {-5.5f, -3.5f}), onRoadEdge(roads, {-75, -3.5f}), {-75, -42},
-              onRoadEdge(roads, {-5.5f, -42})},
-             roads);
-    // Lang und flach an der Straße: Reihenhäuser
-    lots.add({onRoadEdge(roads, {-80, -3.5f}), onRoadEdge(roads, {-128, -3.5f}), {-128, -21}, {-80, -21}}, roads);
-    // Außen an der Kurve
-    lots.add({onRoadEdge(roads, {48, 10}), onRoadEdge(roads, {44, 36}), {58, 44}, {62, 6}}, roads);
-    // Innen in der Kurve, fünf Ecken
-    lots.add({onRoadEdge(roads, {29, 4}), onRoadEdge(roads, {35, 15}), onRoadEdge(roads, {31, 30}),
-              onRoadEdge(roads, {7, 34}), onRoadCorner(roads, {5.5f, 3.5f})},
-             roads);
-    // Winzig, ohne Straße: Hütte
-    lots.add({{-90, 20}, {-80, 20}, {-80, 31}, {-90, 31}}, roads);
-    // Frei, L-Form
-    lots.add({{-125, 40}, {-100, 40}, {-100, 52}, {-90, 52}, {-90, 72}, {-125, 72}}, roads);
-
-    // Gasse bündig an der Unterkante der L-Form (Einrasten an Grundstücksecken)
-    const float hw = tt::roadWidth(RoadType::Alley) * 0.5f;
-    const auto a = lots.snapRoadAlong({-125.5f, 39.5f}, 2.0f, hw);
-    const auto b = lots.snapRoadAlong({-99.5f, 39.5f}, 2.0f, hw);
-    if (a && b) {
-        roads.addRoad({a->point, b->point}, RoadType::Alley, {true, true});
-        lots.rebuildOutlines(roads);
-    }
-
-    // Straßen quer durch Grundstücke: Grundstücke werden zerschnitten
-    auto cutRoad = [&](std::vector<glm::vec2> pts, RoadType type) {
-        roads.addRoad(pts, type);
-        lots.cutByRoad(tt::samplePath(pts, {}, 2.0f), tt::roadWidth(type) * 0.5f, roads);
-        lots.rebuildOutlines(roads);
-    };
-    cutRoad({{-40, 0}, {-40, -55}}, RoadType::Alley);                    // gerade durch den großen Block
-    cutRoad({{-132, 56}, {-108, 62}, {-84, 57}}, RoadType::Street);       // Kurve durch die L-Form
-
-    // Selbsttest der Straßenprüfung (nur Ausgabe, nichts wird gebaut)
-    struct Case {
-        const char* name;
-        std::vector<glm::vec2> pts;
-        bool expectOk;
-    };
-    const Case cases[] = {
-        {"parallel zu nah", {{-100, 6}, {-60, 6}}, false},
-        {"saubere Kreuzung", {{-100, -30}, {-100, 30}}, true},
-        {"spitze Kreuzung", {{-120, -10}, {-60, 10}}, false},
-        {"Einmündung (T)", {{-110, 0}, {-110, -30}}, true},
-        {"spitz vom Knoten", {{0, 0}, {40, 8}}, false},
-    };
-    for (const Case& c : cases) {
-        const auto check = roads.checkRoad(c.pts, RoadType::Street);
-        std::printf("[Pruefung] %-18s -> %s %s %s\n", c.name, check.ok ? "ok    " : "NICHT ok",
-                    check.ok == c.expectOk ? "(wie erwartet)" : "(FALSCH!)", check.reason);
-    }
-    std::fflush(stdout);
-}
-
-// Gehwege, Fußwege und Zebrastreifen (--walktest)
-void buildWalkTest(tt::RoadNetwork& roads, tt::LotCollection& lots) {
-    using tt::RoadType;
-    auto check = [&](const char* name, std::vector<glm::vec2> pts, RoadType type, bool walk) {
-        const auto c = roads.checkRoad(pts, type, {}, 1, walk);
-        std::fprintf(stderr, "[Gehwegtest] %-28s %s %s\n", name, c.ok ? "ok" : "NICHT ok", c.reason);
-        if (c.ok) {
-            roads.addRoad(pts, type, {}, 1, walk);
-        }
-    };
-    check("Straße mit Gehweg", {{-70, 0}, {70, 0}}, RoadType::Street, true);
-    check("Hauptstraße mit Gehweg", {{0, -60}, {0, 40}}, RoadType::Avenue, true);
-    check("Straße ohne Gehweg", {{-70, 40}, {70, 40}}, RoadType::Street, false);
-    check("Gehweg neben Straße", {{-65, 35.2f}, {-9, 35.2f}}, RoadType::Footpath, false);
-    check("Gehweg über Straße (Zebra)", {{-30, -25}, {-30, 35.2f}}, RoadType::Footpath, false);
-    check("Gehweg über Hauptstraße", {{-25, -30}, {25, -30}}, RoadType::Footpath, false);
-    check("Gehweg auf der Straße (falsch)", {{-60, 1}, {-40, 1}}, RoadType::Footpath, false);
-    check("Gehweg schräg (falsch)", {{20, -10}, {50, 6}}, RoadType::Footpath, false);
-    std::fprintf(stderr, "[Gehwegtest] %zu Zebrastreifen\n", roads.zebras().size());
-    for (const auto& z : roads.zebras()) {
-        std::fprintf(stderr, "[Gehwegtest]   Zebra bei (%.1f %.1f) Straße %u, halbe Breite %.1f\n", z.pos.x, z.pos.y, z.edge, z.half);
-    }
-    auto edgeAt = [&](glm::vec2 p) { return onRoadEdge(roads, p); };
-    lots.add({onRoadCorner(roads, {-8, 8}), edgeAt({-28, 8}), {-28, 30}, edgeAt({-8, 30})}, roads, 0);
-    lots.add({edgeAt({-33, 8}), edgeAt({-66, 8}), {-66, 32}, {-33, 32}}, roads);
-    lots.add({onRoadCorner(roads, {8, -8}), edgeAt({60, -8}), {60, -26}, edgeAt({8, -26})}, roads);
-    lots.add({onRoadCorner(roads, {-8, -8}), edgeAt({-60, -8}), {-60, -24}, edgeAt({-8, -24})}, roads);
-    lots.add({onRoadCorner(roads, {8, 8}), edgeAt({60, 8}), {60, 30}, edgeAt({8, 30})}, roads);
-    lots.add({edgeAt({-60, 46}), edgeAt({60, 46}), {60, 66}, {-60, 66}}, roads);
-}
-
-// Vier Städte mit eigenem Stil, die zur Mitte hin zusammenwachsen (--cities).
-// Zuerst je ein Grundstück außen (gründet die Stadt), dann wächst jede Stadt nach innen;
-// in der Mitte treffen sie sich und die Stile mischen sich.
-void buildCityTest(tt::RoadNetwork& roads, tt::LotCollection& lots) {
-    using tt::RoadType;
-    roads.addRoad({{-120, 0}, {120, 0}}, RoadType::Avenue);
-    roads.addRoad({{0, -120}, {0, 120}}, RoadType::Street);
-    const glm::vec2 signs[4] = {{1, 1}, {-1, 1}, {-1, -1}, {1, -1}};
-    // Stile der Gründer: London, New York, Moderne Stadt, Bunte Altstadt (Index in builtinCityStyles)
-    const int founders[4] = {1, 2, 4, 5};
-    for (glm::vec2 s : signs) {
-        roads.addRoad({glm::vec2(8, 45) * s, glm::vec2(120, 45) * s}, RoadType::Street);
-        roads.addRoad({glm::vec2(60, 8) * s, glm::vec2(60, 120) * s}, RoadType::Street);
-    }
-    // Rechteck in Quadrant-Koordinaten (|x|, |z|) -> Weltkoordinaten
-    auto block = [&](glm::vec2 s, float x0, float z0, float x1, float z1, int style) {
-        lots.add({glm::vec2(x0, z0) * s, glm::vec2(x1, z0) * s, glm::vec2(x1, z1) * s, glm::vec2(x0, z1) * s}, roads,
-                 style);
-    };
-    for (int q = 0; q < 4; ++q) {
-        block(signs[q], 60, 45, 118, 118, founders[q]); // Gründer außen
-    }
-    for (int q = 0; q < 4; ++q) {
-        block(signs[q], 60, 0, 118, 45, -1); // wächst an der Hauptstraße entlang
-        block(signs[q], 0, 45, 60, 118, -1);
-    }
-    for (int q = 0; q < 4; ++q) {
-        block(signs[q], 30, 0, 60, 45, -1); // zur Mitte hin: hier treffen sich die Städte
-    }
-    for (int q = 0; q < 4; ++q) {
-        block(signs[q], 0, 0, 30, 45, -1);
-    }
-}
-
-// Stil-Test: drei Häuser aus demselben Blender-Kit, mit verschiedenen Stil-Sätzen und Farbvarianten
-void buildStyleTest(const tt::Kit& kit, tt::MeshData& mesh, std::vector<tt::PiecePlacement>& pieces) {
-    const tt::Polyline plate{{-25, -8}, {23, -8}, {23, 9}, {-25, 9}};
-    tt::appendPolygon(mesh, plate, 0.16f, glm::vec3(0.62f, 0.62f, 0.64f));
-    tt::appendPolygonWalls(mesh, plate, 0.0f, 0.16f, glm::vec3(0.57f));
-
-    struct Example {
-        const char* style;
-        const char* palette;
-        glm::vec2 center;
-        glm::vec2 half;
-        int floors;
-    };
-    const Example examples[] = {
-        {"Stadthaus", "Backstein rot", {-15.5f, 0.0f}, {6.0f, 4.5f}, 3},
-        {"Chalet", "Alpen", {0.0f, 0.5f}, {5.0f, 4.5f}, 2},
-        {"Stadthaus", "Putz pfirsich", {13.5f, 0.0f}, {4.5f, 4.0f}, 2},
-    };
-    uint32_t seed = 1;
-    for (const Example& e : examples) {
-        tt::HouseSpec spec;
-        spec.center = e.center;
-        spec.halfSize = e.half;
-        spec.floors = e.floors;
-        spec.baseY = 0.16f;
-        spec.seed = seed++;
-        tt::buildHouse(mesh, pieces, kit, *tt::findStyle(e.style), std::max(0, tt::findPaletteIndex(e.palette)), spec);
-    }
-}
-
-// Straßen-Test: viele Kreuzungsarten nebeneinander (je Feld 90 m Abstand)
-void buildRoadTest(tt::RoadNetwork& realRoads) {
-    using tt::RoadType;
-    auto at = [](float cx, float cz, float a, float d) {
-        return glm::vec2(cx + std::cos(glm::radians(a)) * d, cz + std::sin(glm::radians(a)) * d);
-    };
-    // Alles um (-90, -90) verschieben, damit es in den Kamerabereich (±120 m) passt
-    struct Shifted {
-        tt::RoadNetwork& r;
-        void addRoad(std::vector<glm::vec2> pts, RoadType t) {
-            for (glm::vec2& p : pts) p -= glm::vec2(90.0f, 90.0f);
-            r.addRoad(pts, t);
-        }
-    } roads{realRoads};
-    // 1: T im rechten Winkel
-    roads.addRoad({{-30, 0}, {30, 0}}, RoadType::Street);
-    roads.addRoad({{0, 0}, {0, 30}}, RoadType::Street);
-    // 2: T unter 30°
-    roads.addRoad({{60, 0}, {120, 0}}, RoadType::Street);
-    roads.addRoad({{90, 0}, at(90, 0, 30, 32)}, RoadType::Street);
-    // 3: Kreuzung unter 45°
-    roads.addRoad({{150, 0}, {210, 0}}, RoadType::Street);
-    roads.addRoad({at(180, 0, 225, 25), at(180, 0, 45, 25)}, RoadType::Street);
-    // 4: Y-Kreuzung (drei Straßen vom Mittelpunkt)
-    roads.addRoad({{0, 90}, at(0, 90, 0, 30)}, RoadType::Street);
-    roads.addRoad({{0, 90}, at(0, 90, 140, 30)}, RoadType::Street);
-    roads.addRoad({{0, 90}, at(0, 90, 220, 30)}, RoadType::Street);
-    // 5: Kurve mündet in eine Gerade
-    roads.addRoad({{60, 90}, {120, 90}}, RoadType::Street);
-    roads.addRoad({{90, 90}, {104, 104}, {92, 120}}, RoadType::Street);
-    // 6: Gasse an Hauptstraße, rechtwinklig und schräg
-    roads.addRoad({{150, 90}, {210, 90}}, RoadType::Avenue);
-    roads.addRoad({{165, 90}, {165, 118}}, RoadType::Alley);
-    roads.addRoad({{190, 90}, at(190, 90, 60, 28)}, RoadType::Alley);
-    // 7: enge Kurve (Gasse)
-    roads.addRoad({{-20, 170}, {10, 170}, {18, 180}, {10, 190}, {-20, 190}}, RoadType::Alley);
-    // 8: zwei Kreuzungen dicht hintereinander
-    roads.addRoad({{60, 180}, {120, 180}}, RoadType::Street);
-    roads.addRoad({{84, 160}, {84, 200}}, RoadType::Street);
-    roads.addRoad({{94, 160}, {94, 200}}, RoadType::Street);
-    // 9: Straße endet an einer Straßenecke / Knoten mit vier Ästen, verschiedene Breiten
-    roads.addRoad({{150, 180}, {210, 180}}, RoadType::Avenue);
-    roads.addRoad({{180, 150}, {180, 210}}, RoadType::Alley);
-}
 
 std::string makeTitle(const tt::BuildTools&, bool) {
     return "TinyTown"; // Hinweise stehen in den Tooltips, der Fenstertitel bleibt ruhig
@@ -651,7 +104,10 @@ int peopleRole(const std::string& material) {
     return static_cast<int>(tt::Role::Frame);
 }
 
-int run(bool testScene, bool noInput, bool styleTest) {
+int run(tt::app::LaunchOptions& options) {
+    const bool testScene = options.testScene;
+    const bool noInput = options.noInput;
+    const bool styleTest = options.styleTest;
     // Testläufe (--noinput): Fenster außerhalb des Bildschirms und ohne Fokus, damit es beim Nutzer nicht aufpoppt
     SDL_WindowFlags winFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (noInput) {
@@ -670,15 +126,15 @@ int run(bool testScene, bool noInput, bool styleTest) {
         tt::VulkanContext ctx(window);
         tt::Renderer renderer(ctx);
         tt::Ui ui(window, ctx, tt::Renderer::kDepthFormat);
-        if (g_uiTab >= 0) {
-            ui.openCategory(g_uiTab);
+        if (options.uiTab >= 0) {
+            ui.openCategory(options.uiTab);
         }
 
         tt::RoadNetwork roads;
         tt::LotCollection lots;
         tt::NatureCollection nature;
         tt::BuildTools tools(roads, lots, nature);
-        tt::Terrain terrain(g_terrainSeed); // endloses Gelände in Höhenstufen, mit Flüssen
+        tt::Terrain terrain(options.terrainSeed); // endloses Gelände in Höhenstufen, mit Flüssen
         tools.setTerrain(&terrain);
         lots.setTerrain(&terrain); // Grundstücke am Hang bekommen Terrassen
         tt::CameraController cameraController;
@@ -716,24 +172,24 @@ int run(bool testScene, bool noInput, bool styleTest) {
 
         if (testScene) {
             buildTestScene(roads, lots);
-            if (g_upgradeTest) {
+            if (options.upgradeTest) {
                 applyUpgradeTest(lots);
             }
             plantTestForest(nature);
             cameraController.setView(glm::vec3(-20.0f, 0.0f, -10.0f), 1.2f, glm::radians(55.0f), 190.0f);
         }
-        if (g_roadTest) {
+        if (options.roadTest) {
             buildRoadTest(roads);
         }
-        if (g_walkTest) {
+        if (options.walkTest) {
             buildWalkTest(roads, lots);
             cameraController.setView(glm::vec3(0.0f, 0.0f, 0.0f), 0.8f, glm::radians(50.0f), 120.0f);
         }
-        if (g_cityTest) {
+        if (options.cityTest) {
             buildCityTest(roads, lots);
             cameraController.setView(glm::vec3(0.0f, 0.0f, 0.0f), 0.8f, glm::radians(50.0f), 230.0f);
         }
-        if (g_gardenTest) {
+        if (options.gardenTest) {
             // Jeder Bauplatz bekommt einen der vorgeschlagenen Anbauten, Stufen 1..3 reihum
             uint32_t n = 0;
             for (const tt::LotCollection::SlotRef& ref : lots.allGardenSlots()) {
@@ -752,12 +208,12 @@ int run(bool testScene, bool noInput, bool styleTest) {
             }
             std::printf("[TinyTown] Gartentest: %u Anbauten\n", n);
         }
-        if (g_gardenKind >= 0) {
+        if (options.gardenKind >= 0) {
             const tt::LotCollection::SlotRef* best = nullptr;
             const std::vector<tt::LotCollection::SlotRef> slots = lots.allGardenSlots();
             for (const tt::LotCollection::SlotRef& ref : slots) {
-                if (lots.forceAddon(ref.lot, ref.slot, static_cast<tt::AddonKind>(g_gardenKind), g_gardenLevel)) {
-                    std::printf("[TinyTown] %s bei %.0f %.0f (%.0fx%.0f m)\n", tt::addonInfo(static_cast<tt::AddonKind>(g_gardenKind)).name,
+                if (lots.forceAddon(ref.lot, ref.slot, static_cast<tt::AddonKind>(options.gardenKind), options.gardenLevel)) {
+                    std::printf("[TinyTown] %s bei %.0f %.0f (%.0fx%.0f m)\n", tt::addonInfo(static_cast<tt::AddonKind>(options.gardenKind)).name,
                                 ref.shape.center.x, ref.shape.center.y, 2.0f * ref.shape.halfSize.x, 2.0f * ref.shape.halfSize.y);
                     if (!best || ref.shape.halfSize.x * ref.shape.halfSize.y > best->shape.halfSize.x * best->shape.halfSize.y) {
                         best = &ref;
@@ -770,10 +226,10 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                          glm::radians(40.0f), 10.0f + r * 2.6f);
             }
         }
-        if (g_gardenPanel >= 0) {
+        if (options.gardenPanel >= 0) {
             const std::vector<tt::LotCollection::SlotRef> slots = lots.allGardenSlots();
-            if (static_cast<size_t>(g_gardenPanel) < slots.size()) {
-                const tt::LotCollection::SlotRef& ref = slots[static_cast<size_t>(g_gardenPanel)];
+            if (static_cast<size_t>(options.gardenPanel) < slots.size()) {
+                const tt::LotCollection::SlotRef& ref = slots[static_cast<size_t>(options.gardenPanel)];
                 ui.openGarden(ref.lot, ref.slot);
                 cameraController.setView(glm::vec3(ref.shape.center.x, 0.0f, ref.shape.center.y), 0.6f,
                                          glm::radians(50.0f), 40.0f);
@@ -783,23 +239,23 @@ int run(bool testScene, bool noInput, bool styleTest) {
             roads.addRoad({{-40, -11.5f}, {40, -11.5f}}, tt::RoadType::Street);
             cameraController.setView(glm::vec3(-1.0f, 0.0f, -2.0f), -1.75f, glm::radians(22.0f), 46.0f);
         }
-        if (g_hasView) {
-            cameraController.setView(glm::vec3(g_view[0], 0.0f, g_view[1]), glm::radians(g_view[2]),
-                                     glm::radians(g_view[3]), g_view[4]);
+        if (options.hasView) {
+            cameraController.setView(glm::vec3(options.view[0], 0.0f, options.view[1]), glm::radians(options.view[2]),
+                                     glm::radians(options.view[3]), options.view[4]);
         }
         // Meshes: Boden fest, Straßen/Grundstücke/Vorschau werden bei Änderungen ersetzt
         // Gelände: endlose Welt, unter Straßen und Grundstücken eben
-        for (const auto& [type, pts] : g_testRoads) { // Test: wie mit dem Straßen-Werkzeug gezeichnet
+        for (const auto& [type, pts] : options.testRoads) { // Test: wie mit dem Straßen-Werkzeug gezeichnet
             roads.addRoad(pts, static_cast<tt::RoadType>(std::clamp(type, 0, 2)));
         }
-        for (const glm::vec3& l : g_testLanes) { // Test: Fahrstreifen wie im Straßenfenster eingestellt
+        for (const glm::vec3& l : options.testLanes) { // Test: Fahrstreifen wie im Straßenfenster eingestellt
             if (const uint32_t e = roads.edgeAt(glm::vec2(l.x, l.y))) {
                 roads.setLanes(e, static_cast<int>(l.z));
             } else {
                 std::fprintf(stderr, "[TinyTown] --lanes: keine Straße bei (%.1f, %.1f)\n", l.x, l.y);
             }
         }
-        for (const glm::vec3& o : g_testOneWays) { // Test: Einbahnstraße wie im Straßenfenster eingestellt
+        for (const glm::vec3& o : options.testOneWays) { // Test: Einbahnstraße wie im Straßenfenster eingestellt
             if (const uint32_t e = roads.edgeAt(glm::vec2(o.x, o.y))) {
                 roads.setOneWay(e, true);
                 if (o.z != 0.0f) {
@@ -809,25 +265,39 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 std::fprintf(stderr, "[TinyTown] --oneway: keine Straße bei (%.1f, %.1f)\n", o.x, o.y);
             }
         }
-        for (const glm::vec4& r : g_terrainRaise) { // Test: wie mit dem Werkzeug geklickt
+        for (const tt::app::LaunchOptions::RoadOpt& o : options.roadOpts) {
+            const uint32_t e = roads.edgeAt(o.at);
+            if (e == 0) {
+                std::fprintf(stderr, "[Strasse] keine bei %.1f %.1f\n", o.at.x, o.at.y);
+                continue;
+            }
+            roads.setOneWay(e, o.oneWay != 0);
+            roads.setLanes(e, o.lanes);
+            roads.setSidewalk(e, o.walk != 0);
+            roads.setSpeed(e, o.kmh);
+            const tt::RoadNetwork::Edge& q = *roads.edge(e);
+            lots.cutByRoad(q.path, tt::RoadNetwork::outerWidth(q) * 0.5f, roads);
+            std::fprintf(stderr, "[Strasse] %u Art %d Spuren %d Breite %.1f Gehweg %.1f Einbahn %d Tempo %d\n", e, static_cast<int>(q.type), tt::RoadNetwork::lanesPerDirection(q), q.width, q.sidewalk, q.oneWay ? 1 : 0, tt::RoadNetwork::speedOf(q));
+        }
+        for (const glm::vec4& r : options.terrainRaise) { // Test: wie mit dem Werkzeug geklickt
             for (int k = 0; k < static_cast<int>(std::abs(r.w)); ++k) {
                 terrain.raise(glm::vec2(r.x, r.y), r.z, r.w > 0.0f ? 1 : -1,
                               [&](glm::vec2 p) { return tt::nearBuilt(p, roads, lots, 3.0f); });
             }
         }
-        for (const auto& [halfWidth, pts] : g_testRivers) { // Test: wie mit dem Fluss-Werkzeug gezeichnet
+        for (const auto& [halfWidth, pts] : options.testRivers) { // Test: wie mit dem Fluss-Werkzeug gezeichnet
             terrain.addRiver(tt::samplePath(pts, std::vector<bool>(pts.size(), false), 2.0f), halfWidth);
         }
-        for (const glm::vec3& f : g_testFills) {
+        for (const glm::vec3& f : options.testFills) {
             terrain.fillRiver(glm::vec2(f.x, f.y), f.z);
         }
-        for (const auto& pts : g_testLots) { // Test: wie mit dem Grundstücks-Werkzeug gezeichnet
-            lots.add(pts, roads, g_testLotStyle);
+        for (const auto& pts : options.testLots) { // Test: wie mit dem Grundstücks-Werkzeug gezeichnet
+            lots.add(pts, roads, options.testLotStyle);
         }
-        for (const auto& pts : g_testCurveLots) {
-            lots.add(pts, roads, g_testLotStyle, tt::CivicType::None, std::vector<bool>(pts.size(), true));
+        for (const auto& pts : options.testCurveLots) {
+            lots.add(pts, roads, options.testLotStyle, tt::CivicType::None, std::vector<bool>(pts.size(), true));
         }
-        for (const TestCivic& c : g_testCivics) {
+        for (const tt::app::LaunchOptions::TestCivic& c : options.testCivics) {
             const uint32_t id = lots.add(c.pts, roads, c.style, static_cast<tt::CivicType>(c.type));
             if (c.level > 1) {
                 lots.setCivicLevel(id, c.level, roads);
@@ -840,7 +310,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     }
                 }
             }
-            if (g_civicBump) { // Test: eine Stufe hoch, Anbauten vorher/nachher zählen
+            if (options.civicBump) { // Test: eine Stufe hoch, Anbauten vorher/nachher zählen
                 const tt::Lot* l = lots.lot(id);
                 if (l && l->civicLevel < tt::kCivicMaxLevel) {
                     const int level = l->civicLevel;
@@ -854,23 +324,23 @@ int run(bool testScene, bool noInput, bool styleTest) {
             }
         }
         // Test: Leitungen auf Straßen legen
-        if (g_lineAll != 0) {
+        if (options.lineAll != 0) {
             std::vector<uint32_t> ids;
             for (const auto& [eid, e] : roads.edges()) {
                 ids.push_back(eid);
             }
             for (uint32_t eid : ids) {
-                roads.setUtilities(eid, static_cast<uint8_t>(roads.edge(eid)->utilities | g_lineAll));
+                roads.setUtilities(eid, static_cast<uint8_t>(roads.edge(eid)->utilities | options.lineAll));
             }
         }
-        for (const TestLine& l : g_testLines) {
+        for (const tt::app::LaunchOptions::TestLine& l : options.testLines) {
             if (const uint32_t eid = roads.edgeAt(l.at)) {
                 roads.setUtilities(eid, static_cast<uint8_t>(roads.edge(eid)->utilities | l.bits));
             } else {
                 std::fprintf(stderr, "[TinyTown] --line: keine Straße bei (%.1f, %.1f)\n", l.at.x, l.at.y);
             }
         }
-        if (!g_testLots.empty() || !g_testCurveLots.empty()) { // Test: Aufteilung der Grundstücke ausgeben
+        if (!options.testLots.empty() || !options.testCurveLots.empty()) { // Test: Aufteilung der Grundstücke ausgeben
             for (const auto& [id, l] : lots.lots()) {
                 std::fprintf(stderr, "lot %u: stil %d, umriss %zu punkte, flaeche %.0f, haeuser %zu, bloecke %zu\n", id,
                              l.cityStyle, l.outline.size(), std::abs(tt::signedArea(l.outline)), l.layout.houses.size(),
@@ -881,21 +351,21 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
         }
-        for (const glm::vec4& c : g_testCircles) { // Test: Kreis-Werkzeug
+        for (const glm::vec4& c : options.testCircles) { // Test: Kreis-Werkzeug
             const bool ok = tools.buildCircle(static_cast<tt::CircleKind>(static_cast<int>(c.x)), glm::vec2(c.y, c.z), c.w);
             std::fprintf(stderr, "circle %d bei %.1f %.1f r %.1f: %s\n", static_cast<int>(c.x), c.y, c.z, c.w,
                          ok ? "ok" : "abgelehnt");
         }
-        for (const glm::vec4& d : g_testRoadDrags) { // Test: Straße anfassen und ziehen
+        for (const glm::vec4& d : options.testRoadDrags) { // Test: Straße anfassen und ziehen
             const bool ok = tools.debugRoadDrag(glm::vec2(d.x, d.y), glm::vec2(d.z, d.w));
             std::fprintf(stderr, "roaddrag %.1f %.1f -> %.1f %.1f: %s\n", d.x, d.y, d.z, d.w, ok ? "ok" : "abgelehnt");
         }
-        if (g_selectDemo) {
+        if (options.selectDemo) {
             // Für Screenshots: das Haus, das dem Kameraziel am nächsten ist, auswählen
-            const glm::vec2 target(g_view[0], g_view[1]);
+            const glm::vec2 target(options.view[0], options.view[1]);
             const tt::LotCollection::HouseHit* best = nullptr;
             for (const auto& h : lots.houseHits()) {
-                if (g_selectBlock && !tt::LotCollection::isBlock(h.house)) {
+                if (options.selectBlock && !tt::LotCollection::isBlock(h.house)) {
                     continue;
                 }
                 if (!best || glm::distance(h.center, target) < glm::distance(best->center, target)) {
@@ -911,21 +381,21 @@ int run(bool testScene, bool noInput, bool styleTest) {
                              tt::buildingTypeName(best->type), best->floors, best->center.x, best->center.y);
             }
         }
-        if (const auto sel = tools.selected(); sel && (g_selFloors != 0 || g_selUpgrade >= 0 || g_selRuin)) {
+        if (const auto sel = tools.selected(); sel && (options.selFloors != 0 || options.selUpgrade >= 0 || options.selRuin)) {
             // Test: Ausbau am ausgewählten Haus bzw. Block (wie Knöpfe im Hausfenster)
-            if (g_selUpgrade >= 0) {
-                const bool ok = lots.upgradeTo(sel->lot, sel->house, static_cast<tt::BuildingType>(g_selUpgrade));
+            if (options.selUpgrade >= 0) {
+                const bool ok = lots.upgradeTo(sel->lot, sel->house, static_cast<tt::BuildingType>(options.selUpgrade));
                 std::fprintf(stderr, "Ausbauen zu %s: %s\n",
-                             tt::buildingTypeName(static_cast<tt::BuildingType>(g_selUpgrade)), ok ? "ok" : "geht nicht");
+                             tt::buildingTypeName(static_cast<tt::BuildingType>(options.selUpgrade)), ok ? "ok" : "geht nicht");
             }
-            for (int k = 0; k < std::abs(g_selFloors); ++k) {
-                const bool ok = lots.changeFloors(sel->lot, sel->house, g_selFloors > 0 ? 1 : -1);
+            for (int k = 0; k < std::abs(options.selFloors); ++k) {
+                const bool ok = lots.changeFloors(sel->lot, sel->house, options.selFloors > 0 ? 1 : -1);
                 if (!ok) {
                     std::fprintf(stderr, "Geschosse: Grenze erreicht\n");
                     break;
                 }
             }
-            if (g_selRuin) {
+            if (options.selRuin) {
                 std::fprintf(stderr, "Abbrennen: %s\n", lots.setRuin(sel->lot, sel->house, true) ? "ok" : "geht nicht");
             }
             if (const auto h = lots.houseAt(sel->lot, sel->house)) {
@@ -933,16 +403,16 @@ int run(bool testScene, bool noInput, bool styleTest) {
                              lots.isShop(sel->lot, sel->house) ? "ja" : "nein");
             }
         }
-        if (g_housePage >= 0) {
-            ui.requestHousePage(g_housePage);
+        if (options.housePage >= 0) {
+            ui.requestHousePage(options.housePage);
         }
-        if (const auto sel = tools.selected(); sel && !g_testShapes.empty()) {
+        if (const auto sel = tools.selected(); sel && !options.testShapes.empty()) {
             if (const std::optional<tt::HouseShape> s = lots.currentShape(sel->lot, sel->house)) {
                 std::fprintf(stderr, "Form Haus: Mitte %.1f %.1f, Achse x %.2f %.2f, halbe Größe %.1f %.1f\n", s->center.x,
                              s->center.y, s->axisX.x, s->axisX.y, s->halfSize.x, s->halfSize.y);
             }
             // Test: ausgewähltes Haus mit Kästen und Blöcken formen (lokale Meter), --blockedit als stehende Vorschau
-            for (const TestShape& s : g_testShapes) {
+            for (const tt::app::LaunchOptions::TestShape& s : options.testShapes) {
                 const std::optional<tt::HouseShape> shape = lots.currentShape(sel->lot, sel->house);
                 if (!shape) {
                     break;
@@ -972,8 +442,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
                              r.ok ? r.shape.cuts.size() : size_t{0});
             }
         }
-        if (const auto sel = tools.selected(); sel && !g_testWings.empty()) {
-            for (const TestWing& w : g_testWings) {
+        if (const auto sel = tools.selected(); sel && !options.testWings.empty()) {
+            for (const tt::app::LaunchOptions::TestWing& w : options.testWings) {
                 const std::optional<tt::HouseShape> shape = lots.currentShape(sel->lot, sel->house);
                 if (!shape) {
                     break;
@@ -989,14 +459,14 @@ int run(bool testScene, bool noInput, bool styleTest) {
                              lots.floorsOfWing(sel->lot, sel->house, *wing));
             }
         }
-        if (g_blockSpawn && tools.selected()) {
+        if (options.blockSpawn && tools.selected()) {
             tools.spawnBlock(); // wie der Knopf "Neuer Block"
             std::fprintf(stderr, "Vorschau Block (neu, %s): anbauen %s, wegschneiden %s\n",
                          tools.hasBlock() ? "da" : "fehlt",
                          tools.blockProblem(false).empty() ? "ok" : tools.blockProblem(false).c_str(),
                          tools.blockProblem(true).empty() ? "ok" : tools.blockProblem(true).c_str());
         }
-        if (const auto sel = tools.selected(); sel && g_facadeTest) {
+        if (const auto sel = tools.selected(); sel && options.facadeTest) {
             const std::optional<tt::LotLayout::House> house = lots.houseAt(sel->lot, sel->house);
             const tt::FacadeReport* rep = lots.facadeOf(sel->lot, sel->house);
             if (house && rep) {
@@ -1048,7 +518,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
         }
-        if (const auto sel = tools.selected(); sel && (g_windowSel || g_windowAdd)) {
+        if (const auto sel = tools.selected(); sel && (options.windowSel || options.windowAdd)) {
             if (const tt::FacadeReport* rep = lots.facadeOf(sel->lot, sel->house)) {
                 for (size_t i = 0; i < rep->walls.size(); ++i) {
                     const tt::FacadeWall& w = rep->walls[i];
@@ -1061,16 +531,16 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                  static_cast<int>(o.window.kind), o.window.normal.x, o.window.normal.y, o.window.y, o.edited);
                 }
             }
-            if (g_windowSel) {
-                tools.debugWindow(g_windowSel->x, g_windowSel->y);
+            if (options.windowSel) {
+                tools.debugWindow(options.windowSel->x, options.windowSel->y);
             }
-            if (g_windowAdd) {
-                tools.debugAddGhost(static_cast<tt::OpeningKind>(std::clamp(g_windowAdd->kind, 0, 3)), g_windowAdd->wall,
-                                    g_windowAdd->along, g_windowAdd->height);
+            if (options.windowAdd) {
+                tools.debugAddGhost(static_cast<tt::OpeningKind>(std::clamp(options.windowAdd->kind, 0, 3)), options.windowAdd->wall,
+                                    options.windowAdd->along, options.windowAdd->height);
             }
         }
-        if (tools.selected() && !g_decoTests.empty()) {
-            for (const TestDeco& d : g_decoTests) {
+        if (tools.selected() && !options.decoTests.empty()) {
+            for (const tt::app::LaunchOptions::TestDeco& d : options.decoTests) {
                 tools.debugDeco(static_cast<tt::BuildTools::DecoTool>(std::clamp(d.tool, 0, 4)), d.wall, d.along, d.height,
                                 d.apply, d.height2);
             }
@@ -1078,14 +548,14 @@ int run(bool testScene, bool noInput, bool styleTest) {
             std::fprintf(stderr, "Deko: %zu Teile, %zu radierte Stellen\n", e ? e->deco.size() : size_t{0},
                          e ? e->erased.size() : size_t{0});
         }
-        if (const auto sel = tools.selected(); sel && (g_roofTest || !g_roofItems.empty() || g_roofSel >= -1)) {
+        if (const auto sel = tools.selected(); sel && (options.roofTest || !options.roofItems.empty() || options.roofSel >= -1)) {
             const auto t0 = std::chrono::steady_clock::now();
-            if (g_roofTest) {
-                lots.setRoofSettings(sel->lot, sel->house, -1, *g_roofTest);
+            if (options.roofTest) {
+                lots.setRoofSettings(sel->lot, sel->house, -1, *options.roofTest);
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             const std::optional<tt::LotLayout::House> house = lots.houseAt(sel->lot, sel->house);
-            for (const TestRoofItem& it : g_roofItems) {
+            for (const tt::app::LaunchOptions::TestRoofItem& it : options.roofItems) {
                 if (!house) {
                     break;
                 }
@@ -1093,8 +563,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                      house->axisY * (it.f.y * house->halfSize.y);
                 tools.debugRoof(-1, static_cast<tt::RoofItemKind>(std::clamp(it.kind, 0, 2)), at, it.apply);
             }
-            if (g_roofItems.empty() || g_roofSel >= 0) {
-                tools.debugRoof(g_roofSel, std::nullopt, glm::vec2(0.0f), false);
+            if (options.roofItems.empty() || options.roofSel >= 0) {
+                tools.debugRoof(options.roofSel, std::nullopt, glm::vec2(0.0f), false);
             }
             if (const tt::FacadeReport* rep = lots.facadeOf(sel->lot, sel->house)) {
                 std::fprintf(stderr, "Dach: %zu Flächen, %zu Aufbauten (Dach neu bauen %.1f ms)\n", rep->roofFaces.size(),
@@ -1122,15 +592,16 @@ int run(bool testScene, bool noInput, bool styleTest) {
             terrain.setCovers(std::move(covers));
         };
         syncCovers();
-        if (!g_lotPreview.empty()) { // Test: Grundstück wird gerade gezeichnet (nach den Test-Straßen, damit es einrastet)
-            tools.debugLotPreview(g_lotPreview, g_lotPreviewCurve);
-            if (g_lotSweep.x > 0.0f && g_lotSweep.y > 0.0f) {
-                tools.debugLotSweep(g_lotSweep.x, g_lotSweep.y);
+        if (!options.lotPreview.empty()) { // Test: Grundstück wird gerade gezeichnet (nach den Test-Straßen, damit es einrastet)
+            tools.debugLotPreview(options.lotPreview, options.lotPreviewCurve);
+            if (options.lotSweep.x > 0.0f && options.lotSweep.y > 0.0f) {
+                tools.debugLotSweep(options.lotSweep.x, options.lotSweep.y);
             }
         }
         tt::levelUnderBuildings(terrain, roads, lots, 3.0f);
         roads.updateHeights(&terrain); // Rampen und Brücken
         terrain.setCorridors(roads.corridors());
+        lots.refitGround(); // Schaufenster nur, wo der Boden davor eben ist
         terrain.takeDirtyChunks();
         // Gelände-Meshes: feste Plätze (Chunks à 64 m) rund um die Kamera, die beim Bewegen neu
         // belegt werden. Jeder Platz hat ein Boden- und ein Wasser-Mesh.
@@ -1150,16 +621,44 @@ int run(bool testScene, bool noInput, bool styleTest) {
         // Lädt fehlende Chunks um die Kamera (nächste zuerst), höchstens budget Stück; geänderte sofort
         uint32_t terrainSlotGen = 0; // zählt jede Änderung der geladenen Chunks (für die Fern-Landschaft)
         // Liefert, wie viele Chunks in Reichweite noch fehlen
+        std::map<int64_t, tt::Terrain::ChunkKey> chunksTodo;    // geändert, Mesh noch alt
+        std::map<int64_t, tt::Terrain::ChunkMesh> chunksReady;  // fertig, wartet auf die übrigen
+        int chunksWaited = 0;
         auto streamTerrain = [&](glm::vec2 focus, double budgetMs) -> int { // budgetMs: Rechenzeit je Aufruf (mind. 1 Chunk)
             const auto streamStart = std::chrono::steady_clock::now();
             int built = 0;
+            // Geänderte Chunks: wenige sofort, viele über einige Bilder verteilt und dann alle zusammen getauscht
+            // (sonst klaffen kurz Lücken an den Rändern)
+            constexpr size_t kChunksPerFrame = 3;
+            constexpr int kMaxWait = 20; // ändert sich das Gelände ständig, spätestens nach so vielen Bildern zeigen
             for (const tt::Terrain::ChunkKey& k : terrain.takeDirtyChunks()) {
-                auto it = terrainSlotOf.find(chunkId(k));
-                if (it != terrainSlotOf.end()) {
-                    const tt::Terrain::ChunkMesh cm = terrain.buildChunk(k);
-                    renderer.updateMesh(terrainSlots[it->second].ground, cm.ground);
-                    renderer.updateMesh(terrainSlots[it->second].water, cm.water);
+                chunksReady.erase(chunkId(k));
+                chunksTodo[chunkId(k)] = k;
+            }
+            const auto unused = [&](const auto& entry) { return !terrainSlotOf.count(entry.first); };
+            std::erase_if(chunksTodo, unused);
+            std::erase_if(chunksReady, unused);
+            if (!chunksTodo.empty()) {
+                ++chunksWaited;
+                const size_t limit = budgetMs > 1e6 || chunksWaited > kMaxWait || (chunksWaited == 1 && chunksTodo.size() <= 4) ? chunksTodo.size() : kChunksPerFrame;
+                std::vector<tt::Terrain::ChunkKey> batch;
+                while (!chunksTodo.empty() && batch.size() < limit) {
+                    batch.push_back(chunksTodo.begin()->second);
+                    chunksTodo.erase(chunksTodo.begin());
                 }
+                std::vector<tt::Terrain::ChunkMesh> meshes = terrain.buildChunks(batch);
+                for (size_t i = 0; i < batch.size(); ++i) {
+                    chunksReady[chunkId(batch[i])] = std::move(meshes[i]);
+                }
+            }
+            if (chunksTodo.empty()) {
+                chunksWaited = 0;
+                for (const auto& [id, cm] : chunksReady) {
+                    const TerrainSlot& s = terrainSlots[terrainSlotOf.at(id)];
+                    renderer.updateMesh(s.ground, cm.ground);
+                    renderer.updateMesh(s.water, cm.water);
+                }
+                chunksReady.clear();
             }
             const tt::Terrain::ChunkKey c = tt::Terrain::chunkOf(focus);
             // Plätze außerhalb der Reichweite freigeben
@@ -1220,7 +719,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
         std::optional<tt::Terrain::FarJob> farJob;
         double farJobMs = 0.0;
         auto updateFar = [&](glm::vec2 focus, float distance, int missing, double budgetMs) {
-            if (g_noFar) {
+            if (options.noFar) {
                 return;
             }
             constexpr int kFarCells = 128;
@@ -1266,7 +765,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
             const glm::vec3 t = cameraController.camera().target;
             updateFar(glm::vec2(t.x, t.z), cameraController.distance(), 0, 1e9);
         }
-        uint32_t terrainLevelFor = 0; // für welchen Stand von Straßen/Grundstücken schon eingeebnet wurde
+        uint64_t terrainLevelFor = 0;    // für welchen Stand von Straßen/Grundstücken schon eingeebnet wurde
+        uint32_t terrainLevelGround = ~0u;   // Umrisse/Terrassen ...
+        uint32_t terrainLevelTerrain = ~0u;  // ... und Gelände beim letzten Einebnen: unverändert = nichts zu tun
         uint32_t roadHeightsFor = terrain.version();
         const tt::MeshHandle roadMesh = renderer.createMesh(roads.mesh());
         const tt::MeshHandle lotMesh = renderer.createMesh(lots.mesh());
@@ -1276,6 +777,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
         const tt::MeshHandle bridgeMesh = renderer.createMesh({});
         tt::MeshData bridgeMeshData; // für die Kollision im Ego-Modus
         tt::MeshData utilityMeshData;
+        tt::MeshData pileMeshData; // Müllberge
         auto refreshBridges = [&] {
             tt::BridgeGeometry g = tt::buildBridges(roads, terrain);
             renderer.updateMesh(bridgeMesh, g.mesh);
@@ -1285,6 +787,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
         refreshBridges();
         uint32_t roadVersion = roads.version();
         uint32_t lotVersion = lots.version();
+        uint32_t coversFor = ~0u; // Umrisse, für die das Gelände die Bodenplatten kennt
         uint32_t natureVersion = 0;
 
         std::vector<tt::SceneObject> scene(4);
@@ -1324,7 +827,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
         }
         // Bauanimation: Gerüst (Mesh je Bild neu) und Staub (Partikel)
         tt::Construction construction;
-        construction.setFreeze(g_buildFreeze);
+        construction.setFreeze(options.buildFreeze);
         const tt::MeshHandle scaffoldMesh = renderer.createMesh({});
         {
             tt::SceneObject scaffold;
@@ -1346,11 +849,11 @@ int run(bool testScene, bool noInput, bool styleTest) {
             constexpr float kSnap = 32.0f; // erst nach 32 m Kamerafahrt neu
             const glm::ivec2 center(static_cast<int>(std::floor(target.x / kSnap)),
                                     static_cast<int>(std::floor(target.y / kSnap)));
-            if (center == groundCenter && lots.version() == groundLotVersion && terrain.version() == groundTerrainVersion) {
+            if (center == groundCenter && lots.groundVersion() == groundLotVersion && terrain.version() == groundTerrainVersion) {
                 return;
             }
             groundCenter = center;
-            groundLotVersion = lots.version();
+            groundLotVersion = lots.groundVersion();
             groundTerrainVersion = terrain.version();
             const int n = static_cast<int>(tt::kGroundSide);
             const glm::vec2 origin = (glm::vec2(center) + 0.5f) * kSnap - glm::vec2(static_cast<float>(n) * kCellSize * 0.5f);
@@ -1424,11 +927,11 @@ int run(bool testScene, bool noInput, bool styleTest) {
         // Stadtteile: Umriss, Name, Regeln (wirken auf die Stadtwerte; Verkehr fragt rulesAt)
         tt::Districts districts;
         cityStats.setDistricts(&districts);
-        cityStats.setMoney(tt::kStartBudget + g_startMoney);
-        cityStats.setSandbox(g_sandbox);
-        cityStats.setMoveRate(g_moveRate);
+        cityStats.setMoney(tt::kStartBudget + options.startMoney);
+        cityStats.setSandbox(options.sandbox);
+        cityStats.setMoveRate(options.moveRate);
         uint32_t vacancyFor = 0;
-        utilities.setGarbageRate(g_garbageRate);
+        utilities.setGarbageRate(options.garbageRate);
         tt::Transit transit; // Nahverkehr: Haltestellen, Linien, Linienbusse
         tt::Railway railway; // Eisenbahn: Gleise, Bahnhöfe, Züge, Bahnübergänge
         tt::Trade trade;     // Anschlüsse an Nachbarstädte: Waren, Pendler, Touristen
@@ -1441,7 +944,31 @@ int run(bool testScene, bool noInput, bool styleTest) {
             obj.color = glm::vec3(1.0f);
             scene.push_back(obj);
         }
-        uint32_t railMeshFor = 0;
+        uint64_t railMeshFor = 0;
+        // Schranken und Müllberge ändern sich alle paar Sekunden: eigene kleine Meshes, damit Gleise und Masten stehen bleiben
+        const tt::MeshHandle barrierMesh = renderer.createMesh({});
+        {
+            tt::SceneObject obj;
+            obj.mesh = barrierMesh;
+            obj.color = glm::vec3(1.0f);
+            scene.push_back(obj);
+        }
+        uint64_t barrierMeshFor = 0;
+        const tt::MeshHandle pileMesh = renderer.createMesh({});
+        {
+            tt::SceneObject obj;
+            obj.mesh = pileMesh;
+            obj.color = glm::vec3(1.0f);
+            scene.push_back(obj);
+        }
+        uint64_t pileMeshFor = 0;
+        const auto mixVersions = [](std::initializer_list<uint32_t> versions) {
+            uint64_t h = 1469598103934665603ull;
+            for (const uint32_t v : versions) {
+                h = (h ^ v) * 1099511628211ull;
+            }
+            return h;
+        };
         const tt::MeshHandle jamMesh = renderer.createMesh({}); // Stau-Karte: Spuren eingefärbt
         {
             tt::SceneObject obj;
@@ -1458,7 +985,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             obj.color = glm::vec3(1.0f);
             scene.push_back(obj);
         }
-        uint32_t transitMeshFor = 0;
+        uint64_t transitMeshFor = 0;
         const tt::MeshHandle utilityMesh = renderer.createMesh({});
         {
             tt::SceneObject obj;
@@ -1466,7 +993,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             obj.color = glm::vec3(1.0f);
             scene.push_back(obj);
         }
-        uint32_t utilityMeshFor = 0;
+        uint64_t utilityMeshFor = 0;
         uint32_t utilityStatusFor = 0;
         auto roomParams = [&](size_t pieceIndex) {
             const auto& kitPieces = kit.pieces();
@@ -1519,6 +1046,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
         std::vector<std::vector<tt::InstanceData>> walkPieces;
         uint32_t walkPiecesVersion = 0;
         auto uploadPieces = [&] {
+            tt::hitch::Scope hs("uploadPieces");
             std::vector<std::vector<tt::InstanceData>> perPiece(pieceMeshes.size());
             lampLights.clear();
             glowData.clear();
@@ -1619,8 +1147,23 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
                 return 0.0f;
             };
+            static std::map<int, std::vector<int>> standWheels; // Fahrzeug-Bauteil -> seine Räder (Autos auf Grundstücken)
+            if (standWheels.empty()) {
+                for (const tt::VehicleModel& vm : tt::vehicleModels()) {
+                    for (const std::string& w : tt::vehicleWheelPieces(vm.piece, false)) {
+                        if (const int i = kit.pieceIndex(w); i >= 0) {
+                            standWheels[kit.pieceIndex(vm.piece)].push_back(i);
+                        }
+                    }
+                }
+            }
             auto add = [&](const std::vector<tt::PiecePlacement>& list) {
                 for (const tt::PiecePlacement& p : list) {
+                    if (const auto fw = standWheels.find(p.piece); fw != standWheels.end()) {
+                        for (const int w : fw->second) {
+                            perPiece[static_cast<size_t>(w)].push_back({p.transform, glm::vec4(static_cast<float>(p.palette), 0.0f, 0.0f, 0.0f)});
+                        }
+                    }
                     if (p.piece >= 0 && static_cast<size_t>(p.piece) < perPiece.size()) {
                         const glm::vec2 room = roomParams(static_cast<size_t>(p.piece));
                         // Gemeinsamer Raum: in die leere 4. Matrix-Zeile und als negativer Wind (scene.vert)
@@ -1706,6 +1249,18 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 std::fprintf(stderr, "[TinyTown] Fahrzeugmodell fehlt im Kit: %s\n", name);
             }
         }
+        // Räder: eigene Bauteile, rollen genau nach dem Weg ihrer Radmitte; die vorderen schlagen beim Lenken ein
+        tt::VehicleWheels vehicleWheels(kit);
+        std::vector<tt::InstanceHandle> wheelInstances;
+        for (const int piece : vehicleWheels.pieces()) {
+            wheelInstances.push_back(renderer.createInstances({}));
+            if (static_cast<size_t>(piece) < pieceMeshes.size()) {
+                tt::SceneObject obj;
+                obj.mesh = pieceMeshes[static_cast<size_t>(piece)];
+                obj.instances = wheelInstances.back();
+                scene.push_back(obj);
+            }
+        }
         // Autotüren (car_door_kit.py): je Modell und Seite Tür + dunkle Öffnung, nur bei offener Tür gezeichnet
         struct CarDoorParts {
             int piece[4] = {-1, -1, -1, -1};   // door_p, door_n, doorgap_p, doorgap_n
@@ -1789,12 +1344,12 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     }
                 }
                 people.setPalettes(pals);
-                people.setSceneTest(g_peopleScene);
+                people.setSceneTest(options.peopleScene);
                 people.rebuild(roads, lots, kit);
                 people.setGround(&terrain, [&roads, &lots](glm::vec2 q, float margin) { return tt::nearBuilt(q, roads, lots, margin); });
                 people.setDoorWeight([&cityStats, &weatherOutside](glm::vec2 q) { return cityStats.activityAt(q) * weatherOutside; });
-                if (g_testPeople >= 0) {
-                    people.setFixedCount(g_testPeople);
+                if (options.testPeople >= 0) {
+                    people.setFixedCount(options.testPeople);
                 }
             } else {
                 std::fprintf(stderr, "[TinyTown] Leute nicht geladen: %s\n", err.c_str());
@@ -1829,13 +1384,13 @@ int run(bool testScene, bool noInput, bool styleTest) {
         }
         // Einsätze: Feuer, Notfälle, Polizei
         tt::Emergency emergency;
-        emergency.setRateFactor(g_eventRate);
+        emergency.setRateFactor(options.eventRate);
         ui.setEmergency(&emergency);
         // Versorgung: Anzeige, Wachsen nur mit Strom und Wasser
         ui.setUtilities(&utilities);
         ui.setTransit(&transit);
         ui.setRailway(&railway);
-        ui.setUtilityView(g_utilView);
+        ui.setUtilityView(options.utilView);
         // Wachsen: nur mit Strom und Wasser, und je glücklicher das Haus, desto eher ist es dran
         uint32_t growDice = 0x2545F491u;
         lots.setGrowFilter([&utilities, &cityStats, &growDice, &lots](uint32_t lot, uint32_t house) {
@@ -1853,7 +1408,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
         });
         ui.setCityStats(&cityStats);
         ui.setTrade(&trade);
-        ui.openPanels(g_panels, g_panels);
+        ui.openPanels(options.panels, options.panels);
         // Baukosten (game/Budget.h): Wert der Stadt vor und nach den Eingaben des Spielers vergleichen
         tools.setBudget([&cityStats](double cost) { return cityStats.canAfford(cost); });
         tools.setTransit(&transit);
@@ -1869,18 +1424,18 @@ int run(bool testScene, bool noInput, bool styleTest) {
         ledger.reset(partValues, true);
         uint64_t builtSig = citySig();
         int ledgerReset = 0; // nach dem Laden: 1 = alter Stand (alles gilt als bezahlt), 2 = Bezahltes aus dem Stand
-        ui.setStatMap(static_cast<tt::StatMap>(std::clamp(g_statMap, 0, tt::kStatMaps - 1)));
+        ui.setStatMap(static_cast<tt::StatMap>(std::clamp(options.statMap, 0, tt::kStatMaps - 1)));
         utilities.update(0.0f, roads, lots, traffic);
         cityStats.update(0.0f, roads, lots, nature, utilities, emergency, traffic);
-        if (g_garbageFill >= 0.0f) {
-            utilities.fillAll(g_garbageFill);
+        if (options.garbageFill >= 0.0f) {
+            utilities.fillAll(options.garbageFill);
         }
-        if (g_utilReport) {
+        if (options.utilReport) {
             std::fprintf(stderr, "[Versorgung] %s\n", utilities.report().c_str());
         }
-        bool emergencyTestsDone = g_testEmergencies.empty();
+        bool emergencyTestsDone = options.testEmergencies.empty();
         // Test: Kreuzungen einstellen wie im Kreuzungsfenster
-        for (const TestJunction& j : g_testJunctions) {
+        for (const tt::app::LaunchOptions::TestJunction& j : options.testJunctions) {
             if (const uint32_t node = traffic.junctionAt(j.at, 3.0f)) {
                 tt::JunctionSettings& s = traffic.editJunction(node);
                 s.rule = static_cast<tt::JunctionRule>(std::clamp(j.rule, 0, 3));
@@ -1890,7 +1445,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 std::fprintf(stderr, "[TinyTown] --junction: keine Kreuzung bei (%.1f, %.1f)\n", j.at.x, j.at.y);
             }
         }
-        for (const TestForbid& f : g_testForbids) {
+        for (const tt::app::LaunchOptions::TestForbid& f : options.testForbids) {
             const uint32_t node = traffic.junctionAt(f.node, 3.0f);
             if (!node) {
                 std::fprintf(stderr, "[TinyTown] --jforbid: keine Kreuzung bei (%.1f, %.1f)\n", f.node.x, f.node.y);
@@ -1913,7 +1468,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
         }
-        if (g_openSaves) {
+        if (options.openSaves) {
             ui.openSaves();
         }
         // Kreuzungs-Editor: Kreuzung oder Straße anklicken (Auswählen)
@@ -1922,7 +1477,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
         traffic.setDistricts(&districts);
         {
             std::vector<uint32_t> ids;
-            for (const auto& [rules, pts] : g_testDistricts) {
+            for (const auto& [rules, pts] : options.testDistricts) {
                 const uint32_t id = tools.debugDistrict(pts);
                 districts.setRules(id, static_cast<uint8_t>(rules));
                 ids.push_back(id);
@@ -1930,27 +1485,27 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     std::fprintf(stderr, "[TinyTown] Stadtteil %u: %s, Regeln %d, %.0f m2\n", id, d->name.c_str(), rules, districts.area(id));
                 }
             }
-            if (g_districtClaim > 0 && g_districtClaim <= static_cast<int>(ids.size())) {
-                const uint32_t id = ids[static_cast<size_t>(g_districtClaim - 1)];
+            if (options.districtClaim > 0 && options.districtClaim <= static_cast<int>(ids.size())) {
+                const uint32_t id = ids[static_cast<size_t>(options.districtClaim - 1)];
                 std::fprintf(stderr, "[TinyTown] Zuordnen an %u: %d Überlappungen -> %s\n", id, static_cast<int>(districts.overlaps(id).size()),
                              districts.claimOverlaps(id) ? "zugeordnet" : "nichts");
                 for (const auto& [did, d] : districts.all()) {
                     std::fprintf(stderr, "[TinyTown]   %s: %zu Flächen, %zu Löcher, %.0f m2\n", d.name.c_str(), d.parts.size(), d.holes.size(), districts.area(did));
                 }
             }
-            tools.selectDistrict(g_districtSel > 0 && g_districtSel <= static_cast<int>(ids.size()) ? ids[static_cast<size_t>(g_districtSel - 1)] : 0);
+            tools.selectDistrict(options.districtSel > 0 && options.districtSel <= static_cast<int>(ids.size()) ? ids[static_cast<size_t>(options.districtSel - 1)] : 0);
         }
-        if (g_hasJSelect) {
-            if (const uint32_t node = traffic.junctionAt(glm::vec2(g_jSelect.x, g_jSelect.y), 3.0f)) {
+        if (options.hasJSelect) {
+            if (const uint32_t node = traffic.junctionAt(glm::vec2(options.jSelect.x, options.jSelect.y), 3.0f)) {
                 tools.selectJunction(node);
-                tools.setJunctionPhase(static_cast<int>(g_jSelect.z));
-                if (g_hasJDebug) {
-                    tools.debugJunction(g_jDebug.x, g_jDebug.y, g_jDebug.z);
+                tools.setJunctionPhase(static_cast<int>(options.jSelect.z));
+                if (options.hasJDebug) {
+                    tools.debugJunction(options.jDebug.x, options.jDebug.y, options.jDebug.z);
                 }
             }
         }
-        if (g_hasRoadSel) {
-            if (const uint32_t e = roads.edgeAt(g_roadSel)) {
+        if (options.hasRoadSel) {
+            if (const uint32_t e = roads.edgeAt(options.roadSel)) {
                 tools.selectRoad(e);
             }
         }
@@ -2000,8 +1555,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
             renderer.updateMesh(markingMesh, traffic.markings());
         };
         syncTrafficProps();
-        if (g_testTraffic >= 0) {
-            traffic.setFixedCount(g_testTraffic);
+        if (options.testTraffic >= 0) {
+            traffic.setFixedCount(options.testTraffic);
             traffic.prefill(450); // 45 s vorab fahren: Fahrzeuge sind schon unterwegs
             std::fprintf(stderr, "[TinyTown] Verkehr nach Vorlauf: %s\n", traffic.stats().c_str());
         }
@@ -2043,16 +1598,16 @@ int run(bool testScene, bool noInput, bool styleTest) {
 
         tt::FrameParams params;
         tt::TimeOfDay timeOfDay;
-        timeOfDay.hour = g_startHour;
-        timeOfDay.speed = g_fixedTime ? 0.0f : 1.0f;
+        timeOfDay.hour = options.startHour;
+        timeOfDay.speed = options.fixedTime ? 0.0f : 1.0f;
 
         bool dream = true;
         bool autoGrow = true;     // Häuser stocken mit der Zeit von selbst auf
         float windDrift = 0.0f;   // Wetter: aufsummierter Windweg für die Schneeflocken
-        if (g_weather >= -1) {
-            weather.mode = g_weather;
-            if (g_weather >= 0) {
-                weather.setNow(static_cast<tt::WeatherKind>(g_weather));
+        if (options.weather >= -1) {
+            weather.mode = options.weather;
+            if (options.weather >= 0) {
+                weather.setNow(static_cast<tt::WeatherKind>(options.weather));
             }
         }
         float growHours = 0.0f;   // Spielzeit seit dem letzten Wachsen
@@ -2068,6 +1623,18 @@ int run(bool testScene, bool noInput, bool styleTest) {
         // ---- Ego-Modus: zu Fuß durch die Stadt ----
         tt::FirstPerson walker;
         walker.setInput(!noInput);
+        tt::PlayerCar playerCar; // eigenes Auto (C stellt es hin, E steigt ein/aus)
+        bool carSpawnKey = false;
+        bool carDoorKey = false;
+        std::string carNote;
+        float carNoteT = 0.0f;
+        for (size_t m = 0; m < tt::vehicleModels().size(); ++m) { // Tür-Mitte aus dem Bauteil
+            const int door = kit.pieceIndex(std::string(tt::vehicleModels()[m].piece) + "_door_p");
+            if (door >= 0) {
+                const tt::KitPiece& kp = kit.pieces()[static_cast<size_t>(door)];
+                playerCar.setDoor(static_cast<int>(m), 0.5f * (kp.boundsMin.z + kp.boundsMax.z));
+            }
+        }
         tt::WalkWorld walkWorld;
         tt::WalkWorld walkNext; // wird über mehrere Bilder aufgebaut, dann getauscht
         uint32_t walkWorldFor = 0;
@@ -2076,22 +1643,22 @@ int run(bool testScene, bool noInput, bool styleTest) {
         bool walkKey = false;
         auto walkStamp = [&] {
             return lots.version() * 2654435761u ^ roads.version() * 40503u ^ walkPiecesVersion * 977u ^
-                   terrain.version() * 7u ^ static_cast<uint32_t>(utilityMeshData.indices.size());
+                   terrain.version() * 7u ^ static_cast<uint32_t>(utilityMeshData.indices.size() + pileMeshData.indices.size());
         };
         auto rebuildWalkWorld = [&](glm::vec2 c) {
-            const tt::MeshData* meshes[] = {&lots.mesh(), &roads.mesh(), &bridgeMeshData, &utilityMeshData};
+            const tt::MeshData* meshes[] = {&lots.mesh(), &roads.mesh(), &bridgeMeshData, &utilityMeshData, &pileMeshData};
             walkWorld.rebuild(c, 22.0f, terrain, lots, meshes, kit, walkPieces);
             walkWorldFor = walkStamp();
-            if (g_fpsLog || g_fpView) {
+            if (options.fpsLog || options.fpView) {
                 std::fprintf(stderr, "[Ego] Kollisionswelt um (%.0f, %.0f): %zu Böden, %zu Wände, %.1f ms\n", c.x, c.y,
                              walkWorld.floorCount(), walkWorld.wallCount(), walkWorld.buildMs());
                 std::fprintf(stderr, "[Ego]   davon Meshes %.1f ms\n", walkWorld.meshMs());
             }
         };
         // Neubau im Hintergrund: höchstens budgetMs je Bild, fertig -> tauschen
-        auto startWalkNext = [&](glm::vec2 c) {
-            const tt::MeshData* meshes[] = {&lots.mesh(), &roads.mesh(), &bridgeMeshData, &utilityMeshData};
-            walkNext.begin(c, 22.0f, terrain, lots, meshes, kit, walkPieces);
+        auto startWalkNext = [&](glm::vec2 c, float radius) {
+            const tt::MeshData* meshes[] = {&lots.mesh(), &roads.mesh(), &bridgeMeshData, &utilityMeshData, &pileMeshData};
+            walkNext.begin(c, radius, terrain, lots, meshes, kit, walkPieces);
             walkNextFor = walkStamp();
         };
         auto stepWalkNext = [&](double budgetMs) {
@@ -2099,12 +1666,12 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 return;
             }
             if (walkStamp() != walkNextFor) { // Stadt hat sich geändert: Daten neu, von vorn
-                startWalkNext(walkNext.center());
+                startWalkNext(walkNext.center(), walkNext.radius());
             }
             if (walkNext.step(budgetMs)) {
                 std::swap(walkWorld, walkNext);
                 walkWorldFor = walkNextFor;
-                if (g_fpsLog || g_fpView) {
+                if (options.fpsLog || options.fpView) {
                     std::fprintf(stderr, "[Ego] Kollisionswelt verteilt um (%.0f, %.0f): %zu Böden, %zu Wände, %.1f ms gesamt\n",
                                  walkWorld.center().x, walkWorld.center().y, walkWorld.floorCount(),
                                  walkWorld.wallCount(), walkWorld.buildMs());
@@ -2127,13 +1694,14 @@ int run(bool testScene, bool noInput, bool styleTest) {
         auto exitWalk = [&] {
             const glm::vec3 f = walker.feet();
             walker.exit();
+            playerCar.remove();
             SDL_SetWindowRelativeMouseMode(window, false);
             cameraController.setView(f, walker.yaw(), glm::radians(33.0f), 30.0f);
         };
 
         // ---- Einstellungen, Ton, Hauptmenü ----
         tt::Settings settings = tt::loadSettings();
-        const bool soundOn = g_audioTest || (!g_mute && (g_menu || g_sound));
+        const bool soundOn = options.audioTest || (!options.mute && (options.menu || options.sound));
         std::unique_ptr<tt::Audio> audio;
         if (soundOn) {
             audio = std::make_unique<tt::Audio>();
@@ -2156,11 +1724,11 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 audio->setVolumes(settings.master, settings.music, settings.sfx, settings.ambience);
             }
             ui.setUiScale(settings.uiScale);
-            if (tt::g_presentImmediate == settings.vsync && g_menu) {
+            if (tt::g_presentImmediate == settings.vsync && options.menu) {
                 tt::g_presentImmediate = !settings.vsync;
                 renderer.notifyResized(); // Swapchain neu mit anderem Bild-Takt
             }
-            if (windowToo && g_menu) {
+            if (windowToo && options.menu) {
                 if (settings.fullscreen) {
                     SDL_DisplayMode mode{};
                     if (SDL_GetClosestFullscreenDisplayMode(SDL_GetDisplayForWindow(window), settings.width, settings.height,
@@ -2176,16 +1744,18 @@ int run(bool testScene, bool noInput, bool styleTest) {
             }
         };
         applySettings(true);
-        if (audio && g_audioTest) {
+        if (audio && options.audioTest) {
             audio->setVolumes(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        if (g_menu) {
-            menu.open(g_menuPause ? tt::MainMenu::Mode::Pause : tt::MainMenu::Mode::Main);
-            if (g_menuPage >= 0) {
-                menu.showPage(g_menuPage);
+        if (options.menu) {
+            menu.open(options.menuPause ? tt::MainMenu::Mode::Pause : tt::MainMenu::Mode::Main);
+            if (options.menuPage >= 0) {
+                menu.showPage(options.menuPage);
             }
         }
         tt::MainMenu::Action menuAction;
+        constexpr float kAutoSaveEvery = 300.0f; // Sekunden
+        float autoSaveWait = kAutoSaveEvery;
         bool menuRebuildTestCity = false; // "Hauptmenü": Teststadt als Kulisse neu aufbauen
         // Esc ohne offene Auswahl/Werkzeug: Pause-Menü
         auto toolsIdle = [&]() {
@@ -2243,11 +1813,23 @@ int run(bool testScene, bool noInput, bool styleTest) {
                             walker.toggleLamp(walkNight);
                             continue;
                         }
+                        if (event.key.key == SDLK_C) {
+                            carSpawnKey = true;
+                            continue;
+                        }
+                        if (event.key.key == SDLK_E) {
+                            carDoorKey = true;
+                            continue;
+                        }
                     }
                     if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
                         renderer.notifyResized();
                     }
-                    walker.handleEvent(event);
+                    if (playerCar.inside()) {
+                        playerCar.handleEvent(event);
+                    } else {
+                        walker.handleEvent(event);
+                    }
                     continue;
                 }
                 // Klicks und Mausrad über dem Menü gehören dem Menü, nicht der Spielwelt
@@ -2305,12 +1887,13 @@ int run(bool testScene, bool noInput, bool styleTest) {
             const Uint64 now = SDL_GetTicksNS();
             const float dt = static_cast<float>(now - last) * 1e-9f;
             // Spieltempo (Pause / 1x / 2x / 3x oben an den Stadtwerten): wirkt auf Wachsen, Geld, Verkehr, Uhr
-            const float simSpeed = g_simSpeed * ui.gameSpeed();
-            timeOfDay.speed = g_fixedTime ? 0.0f : ui.gameSpeed();
+            const float simSpeed = options.simSpeed * ui.gameSpeed();
+            timeOfDay.speed = options.fixedTime ? 0.0f : ui.gameSpeed();
             cityStats.ageCharges(std::min(dt, 0.25f));
             cityStats.ageNotes(std::min(dt, 0.25f));
             last = now;
-            if (g_fpsLog) { // Test: Bildrate (Mittel und schlechtestes Bild) alle 2 s
+            tt::hitch::frame(params.time > 25.0f && renderer.roomsReady(), params.time); // --hitchlog (nach der Ladephase)
+            if (options.fpsLog) { // Test: Bildrate (Mittel und schlechtestes Bild) alle 2 s
                 static double fpsAcc = 0.0;
                 static double fpsWorst = 0.0;
                 static int fpsFrames = -30; // Anlauf nicht mitzählen
@@ -2341,25 +1924,25 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                          135.0f + 20.0f * std::sin(a * 0.7f));
             }
             params.camera = cameraController.camera();
-            if (g_noFar) {
+            if (options.noFar) {
                 params.camera.nearZ = 0.5f;
                 params.camera.farZ = 600.0f;
             }
-            params.shadowRadius = std::clamp(cameraController.distance() * 1.1f, 20.0f, g_noFar ? 160.0f : 600.0f);
-            params.viewRadius = g_noFar ? 280.0f : tt::CameraController::viewRadius(cameraController.distance());
+            params.shadowRadius = std::clamp(cameraController.distance() * 1.1f, 20.0f, options.noFar ? 160.0f : 600.0f);
+            params.viewRadius = options.noFar ? 280.0f : tt::CameraController::viewRadius(cameraController.distance());
             params.hazeFocus = 0.0f;
             // Ego-Modus einschalten: Knopf in der Leiste, Taste G oder Test (--fpview)
             {
                 static int fpFrame = 0;
-                const bool testEnter = g_fpView && ++fpFrame == 4;
+                const bool testEnter = options.fpView && ++fpFrame == 4;
                 if (testEnter) {
-                    cameraController.setView(glm::vec3(g_fpViewArgs[0], 0.0f, g_fpViewArgs[1]), glm::radians(g_fpViewArgs[2]),
+                    cameraController.setView(glm::vec3(options.fpViewArgs[0], 0.0f, options.fpViewArgs[1]), glm::radians(options.fpViewArgs[2]),
                                              glm::radians(33.0f), 30.0f);
                 }
                 if (!walker.active() && (ui.takeWalkRequest() || walkKey || testEnter)) {
                     enterWalk();
                     if (testEnter) {
-                        walker.setPitch(glm::radians(g_fpViewArgs[3]));
+                        walker.setPitch(glm::radians(options.fpViewArgs[3]));
                         std::fprintf(stderr, "[Ego] Start bei (%.1f, %.2f, %.1f)\n", walker.feet().x, walker.feet().y,
                                      walker.feet().z);
                     }
@@ -2372,27 +1955,35 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 static float walkRebuildWait = 0.0f;
                 walkRebuildWait -= dt;
                 // Aufbau verteilt auf mehrere Bilder (je 1,5 ms), solange läuft man in der alten Welt
-                const float walkOff = glm::distance(wp, walkWorld.center());
-                if (!walkNext.building() &&
-                    (walkOff > 7.0f || (walkStamp() != walkWorldFor && walkRebuildWait <= 0.0f))) {
+                // im Auto: größerer Umkreis und vorausschauend, weil man schnell weiter ist
+                const bool inCar = playerCar.inside();
+                const float walkR = inCar ? 48.0f : 22.0f;
+                const glm::vec2 wantC = inCar ? wp + playerCar.velocity() * 0.8f : wp;
+                const float walkOff = glm::distance(wantC, walkWorld.center());
+                if (!walkNext.building() && (walkOff > (inCar ? 11.0f : 7.0f) || walkWorld.radius() < walkR ||
+                                             (walkStamp() != walkWorldFor && walkRebuildWait <= 0.0f))) {
                     walkRebuildWait = 3.0f;
-                    startWalkNext(wp);
+                    startWalkNext(wantC, walkR);
                 }
                 // nur im Notfall (schon fast am Rand der alten Welt) in einem Rutsch fertig bauen
-                stepWalkNext(walkOff > 17.0f ? 1e9 : 1.5);
+                stepWalkNext(glm::distance(wp, walkWorld.center()) > walkWorld.radius() - (inCar ? 9.0f : 5.0f) ? 1e9
+                             : inCar                                                                             ? 2.5
+                                                                                                                 : 1.5);
                 // bewegliche Hindernisse: Leute (Kreise) und Fahrzeuge (Kästen) in der Nähe
                 std::vector<tt::FirstPerson::Circle> circles;
                 std::vector<tt::FirstPerson::Box> boxes;
                 {
                     std::vector<glm::vec3> pc;
                     std::vector<float> py;
-                    people.collectNear(wp, 6.0f, pc, py);
+                    people.collectNear(wp, inCar ? 9.0f : 6.0f, pc, py);
                     for (size_t k = 0; k < pc.size(); ++k) {
                         circles.push_back({glm::vec2(pc[k].x, pc[k].y), pc[k].z, py[k], py[k] + 1.75f});
                     }
-                    for (const tt::VehicleView& v : traffic.views()) {
+                    std::vector<tt::VehicleView> near = traffic.views();
+                    railway.appendViews(near);
+                    for (const tt::VehicleView& v : near) {
                         const glm::vec3 vp(v.transform[3]);
-                        if (glm::distance(glm::vec2(vp.x, vp.z), wp) > 12.0f) {
+                        if (glm::distance(glm::vec2(vp.x, vp.z), wp) > 18.0f) {
                             continue;
                         }
                         glm::vec2 axis(v.forward.x, v.forward.z);
@@ -2401,8 +1992,99 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                          vp.y + 1.7f});
                     }
                 }
-                walker.update(dt, walkWorld, circles, boxes);
-                params.camera = walker.camera();
+                // Eigenes Auto: C stellt es hin (dicht daneben: nächstes Modell), E steigt ein bzw. aus
+                tt::PlayerCar::Input carIn;
+                float carDt = dt;
+                if (options.driveTest >= 0.0f) { // Test ohne Eingaben: fester Ablauf, dann steht das Bild
+                    static float t = 0.0f;
+                    static float driveT = 0.0f;
+                    static int spawned = 0;
+                    static bool entered = false;
+                    if (params.time < 6.0f || t >= options.driveTest) {
+                        carDt = 0.0f;
+                    } else {
+                        carDt = std::min(dt, 0.033f);
+                        t += carDt;
+                    }
+                    if (t > 0.3f + 0.2f * static_cast<float>(spawned) && spawned <= options.driveModel) {
+                        ++spawned;
+                        carSpawnKey = true;
+                    }
+                    if (!entered && t > 1.0f + 0.2f * static_cast<float>(options.driveModel)) {
+                        entered = true;
+                        carDoorKey = true;
+                    }
+                    if (playerCar.driving()) {
+                        driveT += carDt;
+                        carIn.throttle = driveT < 5.0f ? 1.0f : (driveT < 6.5f ? 0.0f : -1.0f);
+                        carIn.steer = driveT > 7.5f && driveT < 9.5f ? 1.0f : 0.0f;
+                        if (driveT > 10.0f && carDt > 0.0f) {
+                            playerCar.requestExit();
+                        }
+                    }
+                    static float log = 0.0f;
+                    if (carDt > 0.0f && t > log) {
+                        log += 0.5f;
+                        const glm::vec3 p = playerCar.position();
+                        std::fprintf(stderr, "[Auto] t=%.1f Phase %d bei %.2f %.2f %.2f, %.1f km/h, Welt %.1f ms\n", t,
+                                     static_cast<int>(playerCar.phase()), p.x, p.y, p.z, playerCar.speed() * 3.6f, walkWorld.buildMs());
+                    }
+                } else if (!noInput && playerCar.driving()) {
+                    carIn = tt::PlayerCar::keyboard();
+                }
+                if (carSpawnKey && !playerCar.inside()) {
+                    const bool ok = playerCar.spawn(walker.feet(), walker.yaw(), walkWorld, boxes);
+                    carNote = ok ? playerCar.name() : "Hier ist kein Platz";
+                    carNoteT = 2.5f;
+                    tt::playSfx(tt::Sfx::Open);
+                }
+                if (carDoorKey) {
+                    if (playerCar.driving()) {
+                        playerCar.requestExit();
+                    } else if (playerCar.canEnter(walker.feet())) {
+                        playerCar.enter(walker.feet(), walker.camera(), walkWorld);
+                    }
+                }
+                carSpawnKey = carDoorKey = false;
+                carNoteT = std::max(0.0f, carNoteT - dt);
+                if (playerCar.update(carDt, walkWorld, circles, boxes, carIn)) { // ausgestiegen: wieder zu Fuß
+                    const glm::vec3 f = playerCar.exitFeet();
+                    walker.enter(glm::vec2(f.x, f.z), playerCar.exitYaw(), walkWorld);
+                }
+                // Weit weg stehen gelassen: verschwindet, damit es keine Straße blockiert (C holt es wieder)
+                if (playerCar.phase() == tt::PlayerCar::Phase::Parked && glm::distance(playerCar.position(), walker.feet()) > 120.0f) {
+                    playerCar.remove();
+                }
+                if (options.driveTest >= 0.0f && carDt > 0.0f && playerCar.present()) { // Test: steckt jemand im Auto?
+                    static int inPeople = 0, inCars = 0, frames = 0;
+                    static float next = 0.0f;
+                    const tt::FirstPerson::Box me = playerCar.solid();
+                    for (const auto& c : circles) {
+                        const glm::vec2 d = c.p - me.c;
+                        const float z = std::abs(glm::dot(d, me.axis)), x = std::abs(glm::dot(d, glm::vec2(-me.axis.y, me.axis.x)));
+                        inPeople += z < me.half.x && x < me.half.y && std::abs(c.y0 - me.y0) < 1.5f ? 1 : 0;
+                    }
+                    for (const auto& b : boxes) {
+                        inCars += tt::Traffic::overlap({b.c, b.axis, b.half.x - 0.1f, b.half.y - 0.1f}, playerCar.box()) &&
+                                          std::abs(b.y0 - me.y0) < 1.5f ? 1 : 0;
+                    }
+                    ++frames;
+                    if ((next -= carDt) <= 0.0f) {
+                        next = 2.0f;
+                        std::fprintf(stderr, "[Auto] Bilder %d, Leute im Auto %d, Fahrzeuge im Auto %d\n", frames, inPeople, inCars);
+                    }
+                }
+                people.updatePlayerFigure(carDt, playerCar.figure());
+                if (playerCar.inside()) {
+                    walker.ride(playerCar.position());
+                    params.camera = playerCar.camera();
+                } else {
+                    if (playerCar.present()) {
+                        boxes.push_back(playerCar.solid());
+                    }
+                    walker.update(dt, walkWorld, circles, boxes);
+                    params.camera = walker.camera();
+                }
                 params.shadowRadius = 70.0f;
                 params.viewRadius = tt::CameraController::viewRadius(150.0f);
                 params.hazeFocus = 45.0f;
@@ -2438,77 +2120,141 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 tools.setRay(std::nullopt, glm::vec3(0, -1, 0));
             }
             const float snapRadius = std::max(1.5f, cameraController.distance() * 0.04f);
-            if (g_lotPreview.empty()) // Test-Vorschau behält ihren Mauszeiger
+            if (options.lotPreview.empty()) // Test-Vorschau behält ihren Mauszeiger
                 tools.setCursor(noInput || ui.wantsMouse() || walker.active() ? std::nullopt : ground, snapRadius);
 
             {
                 static int lateFrame = 0; // Test: Grundstücke wie mit dem Werkzeug während des Spiels
                 if (++lateFrame == 30) {
-                    for (const auto& pts : g_testLotsLate) {
-                        lots.add(pts, roads, g_testLotStyle);
+                    for (const auto& pts : options.testLotsLate) {
+                        lots.add(pts, roads, options.testLotStyle);
                     }
                 }
             }
             tt::g_watchStage = 7;
-            // Geänderte Meshes hochladen
+            const auto rebuildStart = std::chrono::steady_clock::now();
+            // Größere Neubauten auf mehrere Bilder verteilen: nur anfangen, solange dieses Bild noch Zeit hat. Nach acht
+            // Bildern ist jeder auf jeden Fall dran
+            const auto mayBuild = [&](int& waited) {
+                if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rebuildStart).count() < 5.0 || waited >= 8) {
+                    waited = 0;
+                    return true;
+                }
+                ++waited;
+                return false;
+            };
+            static int levelWait = 0, heightWait = 0, chunkWait = 0, transitWait = 0, railWait = 0, poleWait = 0;
+            // Geänderte Meshes hochladen (Bauteile und Lichter höchstens einmal je Bild, siehe unten)
+            bool piecesDirty = false;
             if (roads.version() != roadVersion) {
                 roadVersion = roads.version();
                 renderer.updateMesh(roadMesh, roads.mesh());
                 refreshBridges();
-                uploadPieces(); // Straßenlaternen
+                piecesDirty = true; // Straßenlaternen
                 terrain.setCorridors(roads.corridors());
-                traffic.rebuild(roads); // neues Spurnetz (Fahrzeuge auf unveränderten Straßen bleiben)
+                {
+                    tt::hitch::Scope hs("traffic.rebuild");
+                    traffic.rebuild(roads); // neues Spurnetz (Fahrzeuge auf unveränderten Straßen bleiben)
+                }
                 traffic.updatePlaces(lots, roads);
-                people.rebuild(roads, lots, kit);
+                {
+                    tt::hitch::Scope hs("people.rebuild");
+                    people.rebuild(roads, lots, kit);
+                }
             }
             if (lots.version() != lotVersion) {
                 lotVersion = lots.version();
-                syncCovers();
-                renderer.updateMesh(lotMesh, lots.mesh());
-                uploadPieces();
-                traffic.updatePlaces(lots, roads);
-                people.rebuild(roads, lots, kit);
+                if (coversFor != lots.groundVersion()) {
+                    coversFor = lots.groundVersion();
+                    tt::hitch::Scope hs("syncCovers");
+                    syncCovers();
+                }
+                {
+                    tt::hitch::Scope hs("lotMesh hochladen");
+                    renderer.updateMesh(lotMesh, lots.mesh());
+                }
+                piecesDirty = true;
+                {
+                    tt::hitch::Scope hs("traffic.updatePlaces");
+                    traffic.updatePlaces(lots, roads);
+                }
+                {
+                    tt::hitch::Scope hs("people.rebuild");
+                    people.rebuild(roads, lots, kit);
+                }
             } else if (nature.version() != natureVersion) {
-                uploadPieces();
+                piecesDirty = true;
             }
             if (nature.version() != natureVersion) {
                 natureVersion = nature.version();
             }
             tt::g_watchStage = 8;
             // Gelände: unter neuen Straßen/Grundstücken einebnen (vorläufig), Mesh bei Änderung neu bauen
-            if (terrainLevelFor != roadVersion * 7919u + lotVersion) {
-                terrainLevelFor = roadVersion * 7919u + lotVersion;
-                tt::levelUnderBuildings(terrain, roads, lots, 3.0f);
+            if (const uint64_t want = mixVersions({roadVersion, lotVersion}); terrainLevelFor != want && mayBuild(levelWait)) {
+                terrainLevelFor = want;
+                // Ist nur ein Haus gewachsen, liegt das Gelände schon richtig (sonst würde die ganze Stadt neu gebaut)
+                if (terrainLevelGround != lots.groundVersion() || terrainLevelTerrain != terrain.version()) {
+                    tt::hitch::Scope hs("levelUnderBuildings");
+                    tt::levelUnderBuildings(terrain, roads, lots, 3.0f);
+                    terrainLevelGround = lots.groundVersion();
+                    terrainLevelTerrain = terrain.version();
+                }
             }
             tt::g_watchStage = 9;
             // Straßen folgen dem Gelände (Rampen, Brücken): nach jeder Geländeänderung neu
-            if (roadHeightsFor != terrain.version()) {
+            if (roadHeightsFor != terrain.version() && mayBuild(heightWait)) {
                 roadHeightsFor = terrain.version();
+                tt::hitch::Scope hs("Strassenhoehen");
                 roads.updateHeights(&terrain);
                 terrain.setCorridors(roads.corridors());
+                lots.refitGround(); // Schaufenster nur, wo der Boden davor eben ist
                 renderer.updateMesh(roadMesh, roads.mesh());
                 refreshBridges();
-                uploadPieces();
+                piecesDirty = true;
                 traffic.refreshHeights(roads); // Fahrzeuge folgen Rampen und Brücken
+                people.refreshHeights();
             }
-            {
+            // Chunks erst, wenn die Straßenhöhen dazu stimmen (sonst würden sie doppelt gebaut)
+            if (roadHeightsFor == terrain.version() && mayBuild(chunkWait)) {
                 const glm::vec3 t = walker.active() ? walker.feet() : cameraController.camera().target;
+                tt::hitch::Scope hs("terrainStream");
                 const int missing = streamTerrain(glm::vec2(t.x, t.z), 4.0); // höchstens ~4 ms je Bild für neue Chunks, damit nichts ruckelt
                 updateFar(glm::vec2(t.x, t.z), (walker.active() ? 150.0f : cameraController.distance()), missing, 2.0); // höchstens ~2 ms je Bild
             }
             tt::g_watchStage = 10;
             // Versorgung: Masten/Kanaldeckel/Müllberge neu, Lichter neu, wenn sich Strom ändert
-            if (transit.version() + roadHeightsFor * 131u + lots.version() * 7u + roads.utilityVersion() * 977u != transitMeshFor) {
-                transitMeshFor = transit.version() + roadHeightsFor * 131u + lots.version() * 7u + roads.utilityVersion() * 977u;
+            if (const uint64_t want = mixVersions({transit.version(), roadHeightsFor, lots.groundVersion(), roads.version(), roads.utilityVersion()});
+                transitMeshFor != want && mayBuild(transitWait)) {
+                transitMeshFor = want;
+                tt::hitch::Scope hs("transitMesh");
                 renderer.updateMesh(transitMesh, transit.buildMesh(roads, lots));
             }
-            if (railway.version() * 131u + railway.barrierVersion() * 7u + roadHeightsFor * 977u != railMeshFor) {
-                railMeshFor = railway.version() * 131u + railway.barrierVersion() * 7u + roadHeightsFor * 977u;
-                renderer.updateMesh(railMesh, railway.buildMesh(roads));
+            if (const uint64_t want = mixVersions({railway.version(), railway.crossingsVersion(), roadHeightsFor}); railMeshFor != want && mayBuild(railWait)) {
+                railMeshFor = want;
+                tt::hitch::Scope hs("railMesh");
+                renderer.updateMesh(railMesh, railway.buildMesh());
             }
-            if (utilities.meshVersion() + roadHeightsFor * 131u != utilityMeshFor) {
-                utilityMeshFor = utilities.meshVersion() + roadHeightsFor * 131u;
-                utilityMeshData = utilities.buildMesh(roads, lots);
+            if (const uint64_t want = mixVersions({railway.version(), railway.barrierVersion(), roadHeightsFor}); barrierMeshFor != want) {
+                barrierMeshFor = want;
+                tt::hitch::Scope hs("barrierMesh");
+                renderer.updateMesh(barrierMesh, railway.buildBarriers(roads));
+            }
+            if (const uint64_t want = mixVersions({utilities.meshVersion(), roadHeightsFor, lots.groundVersion()}); pileMeshFor != want) {
+                pileMeshFor = want;
+                tt::hitch::Scope hs("pileMesh");
+                pileMeshData = utilities.buildPiles(lots);
+                renderer.updateMesh(pileMesh, pileMeshData);
+            }
+            if (const uint64_t want = mixVersions({transit.version(), roadHeightsFor, lots.groundVersion(), roads.version(), roads.utilityVersion()});
+                utilityMeshFor != want && mayBuild(poleWait)) {
+                utilityMeshFor = want;
+                std::vector<glm::vec2> shelters;
+                for (const auto& [sid, st] : transit.stops()) {
+                    const glm::vec3 c = tt::Transit::shelterSpot(roads, lots, st);
+                    shelters.emplace_back(c.x, c.z);
+                }
+                tt::hitch::Scope hs("utilityMesh");
+                utilityMeshData = utilities.buildMesh(roads, lots, shelters);
                 renderer.updateMesh(utilityMesh, utilityMeshData);
             }
             // Lichter: Strom, Einwohner (höchstens alle 1,5 s) oder ausgewähltes Haus geändert
@@ -2522,6 +2268,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 lightSelFor = selKey;
                 lightWait = 1.5f;
                 utilityStatusFor = utilities.statusVersion();
+                piecesDirty = true;
+            }
+            if (piecesDirty) {
                 uploadPieces();
             }
             renderer.updateMesh(previewMesh, tools.buildPreview());
@@ -2551,13 +2300,21 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
                 skipSong = false;
             } else if (walker.active()) { // Ego-Modus: kein Baumenü, nur Fadenkreuz und Tastenhinweise
-                ui.drawWalkHud(walker.lampOn(walkNight), walker.running(), windowSize.x, windowSize.y);
+                tt::Ui::CarHud hud;
+                hud.present = playerCar.present();
+                hud.inside = playerCar.inside();
+                hud.driving = playerCar.driving();
+                hud.canEnter = playerCar.canEnter(walker.feet());
+                hud.kmh = std::abs(playerCar.speed()) * 3.6f;
+                hud.note = carNote.c_str();
+                hud.noteAlpha = carNoteT * 2.0f;
+                ui.drawWalkHud(walker.lampOn(walkNight), walker.running(), hud, windowSize.x, windowSize.y);
             } else {
                 ui.buildMenu(tools, lots, dream, timeOfDay, autoGrow, weather.mode, static_cast<int>(weather.current()));
                 ui.buildGardenMarkers(tools, lots, params.camera, windowSize.x, windowSize.y);
                 ui.drawEmergencies(tools, lots, params.camera, windowSize.x, windowSize.y);
                 ui.drawUtilities(tools, roads, params.camera, windowSize.x, windowSize.y);
-                ui.setPlanCost(tools.planCost(), tools.planTooExpensive());
+                ui.setPlanCost(tools.planCost() * tt::buildPriceFactor(), tools.planTooExpensive());
                 ui.drawCityStats(params.camera, windowSize.x, windowSize.y);
                 ui.drawDistricts(tools, districts, params.camera, windowSize.x, windowSize.y, cameraController.distance(),
                                  [&](glm::vec2 p) {
@@ -2566,7 +2323,32 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                  });
             }
 
-            if (g_costTest) { // Test: wie eine Eingabe des Spielers (wird gleich unten abgerechnet)
+            tt::setBuildPriceFactor(cityStats.priceFactor()); // Starthilfe für kleine Städte
+            if (options.starterTest && options.saveTestFrame > 5) { // Test: neue Stadt mit dem Startbudget aufbauen, wie ein Spieler
+                static float starterWait = 0.0f;
+                static int starterStep = 0;
+                static float starterTime = 0.0f;
+                starterWait -= dt * options.simSpeed;
+                starterTime += dt * options.simSpeed;
+                if (starterWait <= 0.0f) {
+                    starterWait = 3.0f;
+                    if (options.starterLoan > 0.0 && starterStep == 1) {
+                        cityStats.takeLoan(std::exchange(options.starterLoan, 0.0));
+                    }
+                    if (tt::buildStarterStep(starterStep, roads, lots, cityStats)) {
+                        ++starterStep;
+                    }
+                }
+                static float starterLog = 0.0f;
+                if (starterTime >= starterLog) {
+                    starterLog += 60.0f;
+                    const auto& b = cityStats.budget();
+                    std::fprintf(stderr, "[Start] min %.0f Schritt %d Kasse %.0f Einwohner %d/%d ein %.0f aus %.0f (Zuschuss %.0f, Raten %.0f) zufrieden %.0f %% Preis x%.2f\n",
+                                 starterTime / 60.0f, starterStep, cityStats.money(), cityStats.population(), cityStats.capacity(), b.income(), b.expenses(),
+                                 b.aid, b.loans, cityStats.happiness() * 100.0f, cityStats.priceFactor());
+                }
+            }
+            if (options.costTest) { // Test: wie eine Eingabe des Spielers (wird gleich unten abgerechnet)
                 static int costFrame = 0;
                 ++costFrame;
                 if (costFrame == 40) {
@@ -2578,25 +2360,26 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     if (lot != 0) {
                         lots.remove(lot);
                     }
-                } else if (costFrame == 320 && g_costLot != 0) {
+                } else if (costFrame == 320 && options.costLot != 0) {
                     // Spieler reißt das Grundstück ab, dessen Haus vorher von selbst gewachsen ist
                     tt::PartValues pv;
                     tt::cityValues(roads, lots, nature, pv);
-                    std::fprintf(stderr, "[Kosten-Test] Abriss Grundstueck %u: Haus-Wert %.0f, bezahlt %.0f\n", g_costLot,
-                                 pv[tt::partKey(tt::PartKind::House, g_costLot, 0)],
-                                 ledger.paid().count(tt::partKey(tt::PartKind::House, g_costLot, 0))
-                                     ? ledger.paid().at(tt::partKey(tt::PartKind::House, g_costLot, 0))
+                    std::fprintf(stderr, "[Kosten-Test] Abriss Grundstueck %u: Haus-Wert %.0f, bezahlt %.0f\n", options.costLot,
+                                 pv[tt::partKey(tt::PartKind::House, options.costLot, 0)],
+                                 ledger.paid().count(tt::partKey(tt::PartKind::House, options.costLot, 0))
+                                     ? ledger.paid().at(tt::partKey(tt::PartKind::House, options.costLot, 0))
                                      : 0.0);
-                    lots.remove(g_costLot);
+                    lots.remove(options.costLot);
                 }
             }
             // Baukosten: alles, was der Spieler in diesem Bild gebaut oder abgerissen hat
             {
-                double cost = tools.takeExtraCost();
+                tt::hitch::Scope hs("Baukosten");
+                double cost = tools.takeExtraCost() * tt::buildPriceFactor();
                 if (citySig() != builtSig) {
                     tt::cityValues(roads, lots, nature, partValues);
                     double refund = 0.0;
-                    const double c = ledger.settle(partValues, refund); // Abriss: nur die Hälfte vom Bezahlten zurück
+                    const double c = ledger.settle(partValues, refund, tt::buildPriceFactor()); // Abriss: nur die Hälfte vom Bezahlten zurück
                     if (std::abs(c) > 0.5) {
                         cost += c;
                         if (buildSoundWait <= 0.0f) { // Bau-/Abriss-Geräusch (höchstens alle 0,2 s, z. B. beim Pinseln)
@@ -2609,18 +2392,18 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
                 if (cost != 0.0) {
                     cityStats.spend(cost);
-                    if (g_statsReport) {
+                    if (options.statsReport) {
                         std::fprintf(stderr, "[Kosten] %.0f (Kasse %.0f, bezahlt %.0f)\n", cost, cityStats.money(), ledger.paidTotal());
                     }
                 }
             }
 
-            if (g_costTest) { // Test: Haus wächst von selbst (nach der Abrechnung = wie die Simulation)
+            if (options.costTest) { // Test: Haus wächst von selbst (nach der Abrechnung = wie die Simulation)
                 static int growFrame = 0;
                 if (++growFrame == 260 && !lots.houseHits().empty()) {
                     for (const tt::LotCollection::HouseHit& h : lots.houseHits()) {
                         if (h.house == 0 && lots.lot(h.lot)->civic == tt::CivicType::None && lots.changeFloors(h.lot, 0, 2)) {
-                            g_costLot = h.lot;
+                            options.costLot = h.lot;
                             std::fprintf(stderr, "[Kosten-Test] Haus %u/0 von selbst +2 Geschosse\n", h.lot);
                             break;
                         }
@@ -2629,6 +2412,12 @@ int run(bool testScene, bool noInput, bool styleTest) {
             }
 
             tt::g_watchStage = 12;
+            if (options.autoSaveTest) {
+                static float testT = 0.0f;
+                if ((testT += dt) > 13.0f) {
+                    running = false;
+                }
+            }
             // Spielstände: Anfrage aus dem Fenster ausführen
             tt::Ui::SaveRequest saveReq = ui.takeSaveRequest();
             bool menuRequest = false; // Anfrage kommt aus dem Hauptmenü: danach Menü schließen
@@ -2664,13 +2453,20 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
                 menuAction = {};
             }
-            ++g_saveTestFrame; // Test: --saveas / --loadsave nach ein paar Bildern wie aus dem Fenster
-            if (g_saveTestFrame == 3 && !g_loadSave.empty()) {
-                saveReq = {tt::Ui::SaveRequest::Kind::Load, g_loadSave};
-            } else if (g_saveTestFrame == 60 && !g_saveAs.empty()) {
-                saveReq = {tt::Ui::SaveRequest::Kind::Save, g_saveAs};
+            ++options.saveTestFrame; // Test: --saveas / --loadsave nach ein paar Bildern wie aus dem Fenster
+            if (options.saveTestFrame == 3 && !options.loadSave.empty()) {
+                saveReq = {tt::Ui::SaveRequest::Kind::Load, options.loadSave};
+            } else if (options.saveTestFrame == 3 && options.starterTest) {
+                saveReq = {tt::Ui::SaveRequest::Kind::NewCity, {}};
+            } else if (options.saveTestFrame == 3 && options.demoCity) {
+                tt::buildDemoCity(terrain, roads, lots, nature, transit, railway, trade, districts, cityStats);
+                lots.takeFresh(); // ohne Bauanimation
+                ledgerReset = 1;
+            } else if (options.saveTestFrame >= 60 && !options.saveAs.empty() && params.time >= options.saveAfter) {
+                saveReq = {tt::Ui::SaveRequest::Kind::Save, std::exchange(options.saveAs, {})};
+                std::fprintf(stderr, "[Demo] gespeichert\n");
             }
-            if (!g_transitSaveTest.empty() && g_saveTestFrame >= 150 && g_saveTestFrame <= 170) {
+            if (!options.transitSaveTest.empty() && options.saveTestFrame >= 150 && options.saveTestFrame <= 170) {
                 // Test: Nahverkehr speichern (150), Stand merken + laden (155), nach dem Laden vergleichen (170)
                 const auto signature = [&]() {
                     std::string s;
@@ -2710,22 +2506,22 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     }
                     return s;
                 };
-                if (g_saveTestFrame == 150) {
-                    saveReq = {tt::Ui::SaveRequest::Kind::Save, g_transitSaveTest};
-                } else if (g_saveTestFrame == 155) {
-                    g_transitSigBefore = signature();
-                    std::fprintf(stderr, "[Speichertest] vorher:\n%s", g_transitSigBefore.c_str());
-                    saveReq = {tt::Ui::SaveRequest::Kind::Load, g_transitSaveTest};
-                } else if (g_saveTestFrame == 170) {
+                if (options.saveTestFrame == 150) {
+                    saveReq = {tt::Ui::SaveRequest::Kind::Save, options.transitSaveTest};
+                } else if (options.saveTestFrame == 155) {
+                    options.transitSigBefore = signature();
+                    std::fprintf(stderr, "[Speichertest] vorher:\n%s", options.transitSigBefore.c_str());
+                    saveReq = {tt::Ui::SaveRequest::Kind::Load, options.transitSaveTest};
+                } else if (options.saveTestFrame == 170) {
                     const std::string after = signature();
-                    if (after == g_transitSigBefore) {
+                    if (after == options.transitSigBefore) {
                         std::fprintf(stderr, "[Speichertest] OK: Nahverkehr nach dem Laden gleich (%zu Zeichen)\n", after.size());
                     } else {
                         std::fprintf(stderr, "[Speichertest] FEHLER: nach dem Laden anders:\n%s", after.c_str());
                     }
                 }
             }
-            if (g_dumpRoads && g_saveTestFrame == 120) {
+            if (options.dumpRoads && options.saveTestFrame == 120) {
                 for (const auto& [nid, nd] : roads.nodes()) {
                     if (nd.edges.size() < 3) {
                         continue;
@@ -2746,7 +2542,20 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
             tt::g_watchStage = 13;
-            if (const tt::Ui::SaveRequest req = saveReq; req.kind != tt::Ui::SaveRequest::Kind::None) {
+            // Automatisch speichern: alle paar Minuten, beim Beenden und bevor die Stadt ersetzt wird
+            bool autoSaveNow = false;
+            const bool inCity = (!noInput || options.autoSaveTest) && menu.mode() != tt::MainMenu::Mode::Main &&
+                                (!lots.lots().empty() || !roads.edges().empty());
+            if (inCity) {
+                if (!menu.active()) {
+                    autoSaveWait -= dt;
+                }
+                const bool replaces = saveReq.kind == tt::Ui::SaveRequest::Kind::NewCity ||
+                                      (saveReq.kind == tt::Ui::SaveRequest::Kind::Load &&
+                                       saveReq.name != tt::autoSaveName(ui.currentSave()));
+                autoSaveNow = autoSaveWait <= 0.0f || !running || (replaces && options.loadSave.empty());
+            }
+            if (const tt::Ui::SaveRequest req = saveReq; autoSaveNow || req.kind != tt::Ui::SaveRequest::Kind::None) {
                 tt::CityRefs city{roads, lots, nature, terrain, traffic};
                 std::string error;
                 const auto cityReplaced = [&]() {
@@ -2763,8 +2572,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     trade.clear();
                     tools.selectDistrict(0);
                 };
-                switch (req.kind) {
-                case tt::Ui::SaveRequest::Kind::Save: {
+                const auto writeCity = [&](const std::string& name) {
                     tt::ViewState v;
                     cameraController.view(v.target, v.yaw, v.pitch, v.distance);
                     v.hour = timeOfDay.hour;
@@ -2794,8 +2602,28 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         for (const auto& [k, p] : ledger.paid()) {
                             v.paid[k] = static_cast<float>(p);
                         }
+                        v.hasWeather = true;
+                        v.weatherMode = weather.mode;
+                        v.weatherKind = static_cast<int32_t>(weather.target());
+                        v.weatherLeft = weather.hoursLeft();
                     }
-                    if (tt::saveCity(tt::savePath(req.name), city, v, error)) {
+                    return tt::saveCity(tt::savePath(name), city, v, error);
+                };
+                if (autoSaveNow) {
+                    autoSaveWait = options.autoSaveTest ? 5.0f : kAutoSaveEvery;
+                    const std::string name = tt::autoSaveName(ui.currentSave());
+                    if (writeCity(name)) {
+                        settings.lastSave = tt::withoutAuto(name); // "Weiterspielen" findet auch unbenannte Städte
+                        if (!noInput) { tt::saveSettings(settings); }
+                    } else {
+                        ui.setSaveResult("Automatisches Speichern fehlgeschlagen: " + error, true);
+                    }
+                    std::fprintf(stderr, "[Autospeichern] %s %s\n", name.c_str(), error.c_str());
+                }
+                switch (req.kind) {
+                case tt::Ui::SaveRequest::Kind::Save: {
+                    if (writeCity(req.name)) {
+                        autoSaveWait = kAutoSaveEvery;
                         ui.setCurrentSave(req.name);
                         ui.setSaveResult("Gespeichert: " + req.name, false);
                     } else {
@@ -2807,9 +2635,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     tt::ViewState v;
                     if (tt::loadCity(tt::savePath(req.name), city, v, error)) {
                         cameraController.setView(v.target, v.yaw, v.pitch, v.distance);
-                        if (g_hasView && !g_loadSave.empty() && g_saveTestFrame <= 3) { // Test: Ansicht aus --view
-                            cameraController.setView(glm::vec3(g_view[0], 0.0f, g_view[1]), glm::radians(g_view[2]),
-                                                     glm::radians(g_view[3]), g_view[4]);
+                        if (options.hasView && !options.loadSave.empty() && options.saveTestFrame <= 3) { // Test: Ansicht aus --view
+                            cameraController.setView(glm::vec3(options.view[0], 0.0f, options.view[1]), glm::radians(options.view[2]),
+                                                     glm::radians(options.view[3]), options.view[4]);
                         }
                         timeOfDay.hour = v.hour;
                         cityReplaced();
@@ -2823,6 +2651,10 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         if (v.hasTrade) {
                             trade.set(v.connections);
                         }
+                        if (v.hasWeather && options.weather < -1) { // --weather im Test geht vor
+                            weather.restore(v.weatherMode, v.weatherKind, v.weatherLeft);
+                        }
+                        autoSaveWait = options.autoSaveTest ? 5.0f : kAutoSaveEvery;
                         if (v.hasEconomy) {
                             cityStats.restore({v.money, v.earned, v.occupancy, v.occupancyIsFraction, v.sandbox, v.hasBudget, v.taxes, v.loans,
                                               v.ages, v.graves});
@@ -2837,7 +2669,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         } else {
                             ledgerReset = 1; // alter Stand: alles Vorhandene gilt als bezahlt
                         }
-                        ui.setCurrentSave(req.name);
+                        ui.setCurrentSave(tt::withoutAuto(req.name)); // "(Auto)" gehört zur normalen Stadt
                         ui.setSaveResult("Geladen: " + req.name, false);
                         for (const auto& [node, js] : traffic.junctions()) {
                             std::fprintf(stderr, "[TinyTown] Geladen: Kreuzung %u Regel %s, %zu gesperrt, %zu eigene Phasen\n", node,
@@ -2859,7 +2691,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     }
                     break;
                 case tt::Ui::SaveRequest::Kind::NewCity:
-                    tt::newCity(city, g_terrainSeed);
+                    tt::newCity(city, options.terrainSeed);
                     transit.clear();
                     railway.clear();
                     cityReplaced();
@@ -2892,7 +2724,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             }
             if (audio) {
                 buildSoundWait -= dt;
-                if (g_audioTest) { // stumm: nur prüfen, dass Musik dekodiert wird
+                if (options.audioTest) { // stumm: nur prüfen, dass Musik dekodiert wird
                     audio->setVolumes(0.0f, 0.0f, 0.0f, 0.0f);
                     static float at = 0.0f;
                     static int report = 0;
@@ -2915,7 +2747,8 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 if (zoneTimer >= 6.0f) {
                     zoneTimer = 0.0f;
                     growRandom = growRandom * 1664525u + 1013904223u;
-                    if (lots.developZone(growRandom, cityStats.zoneDemand(), roads, nullptr) && g_statsReport) {
+                    tt::hitch::Scope hs("developZone");
+                    if (lots.developZone(growRandom, cityStats.zoneDemand(), roads, nullptr) && options.statsReport) {
                         const auto d = cityStats.zoneDemand();
                         std::fprintf(stderr, "[Zonen] gebaut (Nachfrage W %.2f G %.2f I %.2f, Waren %.0f %%, Lieferungen %d)\n", d[0], d[1],
                                      d[2], cityStats.goodsSupply() * 100.0f, cityStats.deliveriesDone());
@@ -2954,7 +2787,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                        zc.level > 1 ? name + " w\xc3\xa4" "chst: Stufe " + std::to_string(zc.level) + "!"
                                                     : "Neu er\xc3\xb6" "ffnet: " + name + "!");
             }
-            if (g_longTest) { // Test: Langzeit-Wirtschaft im Zeitraffer, ein Log je Spielminute
+            if (options.longTest) { // Test: Langzeit-Wirtschaft im Zeitraffer, ein Log je Spielminute
                 static int ltFrame = 0;
                 static float ltClock = 0.0f, ltNext = 0.0f;
                 if (++ltFrame == 240) { // nach dem Laden (--loadsave)
@@ -2993,10 +2826,10 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         }
                     }
                     ltClock = 0.0f;
-                    std::fprintf(stderr, "[Langzeit] Start: %zu Grundstuecke, Tempo %.0fx\n", ids.size(), g_simSpeed * 3.0f);
+                    std::fprintf(stderr, "[Langzeit] Start: %zu Grundstuecke, Tempo %.0fx\n", ids.size(), options.simSpeed * 3.0f);
                 }
                 ltClock += std::min(dt, 0.1f) * simSpeed;
-                if (g_longTestGrow && ltFrame > 240) { // Stufen-Test: Gewerbe/Industrie mit Nachfrage ausbauen
+                if (options.longTestGrow && ltFrame > 240) { // Stufen-Test: Gewerbe/Industrie mit Nachfrage ausbauen
                     static float growClock = 0.0f;
                     growClock += std::min(dt, 0.1f) * simSpeed;
                     if (growClock >= 6.0f) {
@@ -3019,7 +2852,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                  b.industrial, b.expenses(), cityStats.report().c_str());
                 }
             }
-            if (g_zoneTest) { // Test: drei vorhandene Grundstücke werden Zonen (W, G, I)
+            if (options.zoneTest) { // Test: drei vorhandene Grundstücke werden Zonen (W, G, I)
                 static int zoneFrame = 0;
                 if (++zoneFrame == 30) {
                     int n = 0;
@@ -3039,10 +2872,11 @@ int run(bool testScene, bool noInput, bool styleTest) {
             }
             tt::g_watchStage = 14;
             // Wachsen von selbst: pro halber Spielstunde stockt ein zufälliges Haus auf
-            if (autoGrow && !g_fixedTime) {
+            if (autoGrow && !options.fixedTime) {
                 growHours += timeOfDay.speed * std::min(dt, 0.1f) / 60.0f;
                 if (growHours >= 0.5f) {
                     growHours = 0.0f;
+                    tt::hitch::Scope hs("growRandom");
                     lots.growRandom(growRandom = growRandom * 1664525u + 1013904223u);
                 }
             }
@@ -3113,7 +2947,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             // Straßenverkehr: fahren, zeichnen, nachts Scheinwerfer/Rücklichter, Blinker
             // Kamera für den Verkehr: Fahrzeuge tauchen nur außer Sicht auf bzw. verschwinden nur ungesehen
             tt::g_watchStage = 4;
-            if (!g_vehicleShow) {
+            if (!options.vehicleShow) {
                 int vw = 0;
                 int vh = 0;
                 SDL_GetWindowSize(window, &vw, &vh);
@@ -3122,12 +2956,35 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                   params.camera.eye);
             }
             // Ego-Modus: Autos halten vor dem Spieler
-            traffic.setWalker(walker.active() ? std::optional<glm::vec2>(glm::vec2(walker.feet().x, walker.feet().z)) : std::nullopt);
+            traffic.setWalker(walker.active() && !playerCar.inside() ? std::optional<glm::vec2>(glm::vec2(walker.feet().x, walker.feet().z)) : std::nullopt);
+            traffic.setPlayerCar(playerCar.present() ? std::optional<tt::Traffic::Box>(playerCar.box()) : std::nullopt, playerCar.speed());
             traffic.update(dt * simSpeed, timeOfDay.hour);
-            if (!g_lateRoads.empty()) { // Test: Straße während der Fahrt umbauen
+            if (options.steerWatch > 0) { // Test: Kamera bleibt 14 s über dem Ort des Manövers
+                static float watchUntil = 0.0f;
+                glm::vec3 wp;
+                if (params.time > watchUntil && params.time > 12.0f) {
+                    if (const uint32_t id = traffic.findManoeuvre(options.steerWatch, wp)) {
+                        watchUntil = params.time + 14.0f;
+                        cameraController.setView(wp, glm::radians(options.view[2]), glm::radians(options.view[3]), options.view[4]);
+                        std::fprintf(stderr, "[Kamera] Fahrzeug %u bei %.1f, %.1f\n", id, wp.x, wp.z);
+                    }
+                }
+            }
+            if (options.steerCheck == 0) { // Test: Lenkung im laufenden Spiel mitmessen
+                static tt::SteerCheck steer;
+                static float steerT = 0.0f;
+                steer.verbose = options.steerVerbose;
+                steer.add(traffic.views(), std::min(dt * simSpeed, 0.1f));
+                steerT += dt;
+                if (steerT > 15.0f) {
+                    steerT = 0.0f;
+                    steer.report("Zwischenstand");
+                }
+            }
+            if (!options.lateRoads.empty()) { // Test: Straße während der Fahrt umbauen
                 static float lateT = 0.0f;
                 lateT += dt * simSpeed;
-                for (LateRoad& r : g_lateRoads) {
+                for (tt::app::LaunchOptions::LateRoad& r : options.lateRoads) {
                     if (!r.done && lateT >= r.t) {
                         r.done = true;
                         const bool ok = r.remove ? roads.removeRoadAt(r.pts.front())
@@ -3136,7 +2993,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     }
                 }
             }
-            if (g_overlapCheck) {
+            if (options.overlapCheck) {
                 static float olT = 0.0f;
                 olT += dt;
                 if (olT > 1.0f) {
@@ -3151,9 +3008,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
             // Einsätze: Test-Ereignisse kurz nach dem Start auslösen, dann laufen lassen
-            if (!emergencyTestsDone && params.time > 1.0f && !g_vehicleShow) {
+            if (!emergencyTestsDone && params.time > 1.0f && !options.vehicleShow) {
                 emergencyTestsDone = true;
-                for (const TestEmergency& t : g_testEmergencies) {
+                for (const tt::app::LaunchOptions::TestEmergency& t : options.testEmergencies) {
                     const auto kind = static_cast<tt::EventKind>(std::clamp(t.kind, 0, static_cast<int>(tt::EventKind::Count) - 1));
                     const bool ok = emergency.trigger(kind, t.at, lots, traffic);
                     std::fprintf(stderr, "[TinyTown] Einsatz %s bei (%.0f, %.0f): %s\n", tt::eventName(kind), t.at.x, t.at.y,
@@ -3164,26 +3021,59 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                  m.position.x, m.position.y, m.position.z);
                 }
             }
+            if (options.steerCheck > 0 && emergencyTestsDone) { // Test: Verkehr im Schnelllauf mit festem Bildtakt messen, dann beenden
+                tt::SteerCheck steer;
+                steer.verbose = options.steerVerbose;
+                constexpr float kFrame = 1.0f / 60.0f;
+                int overlaps = 0;
+                int arrivals = 0;
+                for (int k = 0; k < options.steerCheck * 60; ++k) {
+                    traffic.update(kFrame, timeOfDay.hour);
+                    emergency.update(kFrame, params.time + static_cast<float>(k) * kFrame, lots, traffic);
+                    for (const auto& e : traffic.takeDoorEvents()) { // ohne Leute: Fahrer steigen sofort ein
+                        arrivals += e.arrive ? 1 : 0;
+                        if (!e.arrive) {
+                            traffic.driverBoarded(e.car);
+                        }
+                    }
+                    steer.add(traffic.views(), kFrame);
+                    if (k % 60 == 59) {
+                        overlaps += reportOverlaps(traffic, traffic.views(), static_cast<float>(k) * kFrame);
+                    }
+                    if (k % 3600 == 3599) {
+                        std::fprintf(stderr, "[Stau] t=%d %s\n%s", (k + 1) / 60, traffic.stats().c_str(), traffic.debugStuck(8.0f).c_str());
+                    }
+                    g_watchBeat.fetch_add(1);
+                }
+                steer.report("Schnelllauf");
+                std::fprintf(stderr, "[Lenkung]   Ueberlappungen (Summe der Sekunden): %d, Ankuenfte: %d\n", overlaps, arrivals);
+                const auto& m = traffic.steerStats();
+                std::fprintf(stderr,
+                             "[Lenkung]   Eingeparkt: %d vorwaerts, %d rueckwaerts, %d flach, %d zweite Reihe; ausgeparkt %d (%d erst zurueck, %d ohne Plan)\n"
+                             "[Lenkung]   Gewendet %d, umgezogen %d, abgebrochen %d, festgefahren %d\n",
+                             m.forwardIn, m.reverseIn, m.flatIn, m.laneStop, m.out, m.outBack, m.outFree, m.turns, m.moved, m.aborted, m.backOff);
+                running = false;
+            }
             tt::g_watchStage = 5;
-            if (!g_vehicleShow) {
+            if (!options.vehicleShow) {
                 tt::g_watchStage = 300; // Einsätze
                 emergency.update(std::min(dt * simSpeed, 0.1f * simSpeed), params.time, lots, traffic);
                 tt::g_watchStage = 301; // Versorgung (Netze, Müllwagen)
                 utilities.update(std::min(dt * simSpeed, 0.1f * simSpeed), roads, lots, traffic);
                 tt::g_watchStage = 303; // Nahverkehr
-                for (glm::vec2 p : g_testTramTracks) { // Test: Gleise
+                for (glm::vec2 p : options.testTramTracks) { // Test: Gleise
                     if (const uint32_t eid = roads.edgeAt(p)) {
                         roads.setUtilities(eid, static_cast<uint8_t>(roads.edge(eid)->utilities | tt::RoadNetwork::kUtilityTram));
                     }
                 }
-                g_testTramTracks.clear();
-                for (const auto& pts : g_testRails) {
+                options.testTramTracks.clear();
+                for (const auto& pts : options.testRails) {
                     if (railway.addTrack(pts, std::vector<bool>(pts.size(), true)) == 0) {
                         std::fprintf(stderr, "[Zug] Gleis nicht gebaut\n");
                     }
                 }
-                g_testRails.clear();
-                for (const auto& pts : g_testTrainLines) {
+                options.testRails.clear();
+                for (const auto& pts : options.testTrainLines) {
                     std::vector<uint32_t> st;
                     for (glm::vec2 p : pts) {
                         if (const uint32_t s = tt::Railway::stationAt(lots, p)) {
@@ -3192,14 +3082,14 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     }
                     std::fprintf(stderr, "[Zug] Linie %u (%zu Bahnhöfe)\n", railway.addLine(st), st.size());
                 }
-                g_testTrainLines.clear();
-                if (!g_testBusStops.empty() || !g_testBusLines.empty()) { // Test: Haltestellen + Linien einmal anlegen
-                    for (glm::vec2 p : g_testBusStops) {
+                options.testTrainLines.clear();
+                if (!options.testBusStops.empty() || !options.testBusLines.empty()) { // Test: Haltestellen + Linien einmal anlegen
+                    for (glm::vec2 p : options.testBusStops) {
                         if (transit.addStop(roads, p) == 0) {
                             std::fprintf(stderr, "[Bus] keine Haltestelle bei (%.1f, %.1f) möglich\n", p.x, p.y);
                         }
                     }
-                    for (const auto& pts : g_testBusLines) {
+                    for (const auto& pts : options.testBusLines) {
                         const uint32_t depot = tt::Transit::depotAt(lots, pts.front());
                         std::vector<uint32_t> ids;
                         for (size_t k = 1; k < pts.size(); ++k) {
@@ -3210,12 +3100,18 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         const uint32_t line = transit.addLine(depot, ids);
                         std::fprintf(stderr, "[Bus] Linie %u: Busbahnhof %u, %zu Haltestellen\n", line, depot, ids.size());
                     }
-                    g_testBusStops.clear();
-                    g_testBusLines.clear();
+                    options.testBusStops.clear();
+                    options.testBusLines.clear();
                 }
-                transit.update(std::min(dt * simSpeed, 0.1f * simSpeed), traffic, lots);
+                {
+                    tt::hitch::Scope hs("transit.update");
+                    transit.update(std::min(dt * simSpeed, 0.1f * simSpeed), traffic, lots);
+                }
                 cityStats.addMoney(transit.takeIncome());
-                railway.update(std::min(dt * simSpeed, 0.1f * simSpeed), lots, roads, traffic);
+                {
+                    tt::hitch::Scope hs("railway.update");
+                    railway.update(std::min(dt * simSpeed, 0.1f * simSpeed), lots, roads, traffic);
+                }
                 cityStats.addMoney(railway.takeIncome());
                 {   // Nahverkehr wirkt auf die Stadt: Wert Nahverkehr, weniger Autos, Stau-Karte (alle 2 s)
                     static float transitFx = 0.0f;
@@ -3242,7 +3138,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         traffic.setTransitShare(cityStats.transitShare());
                     }
                 }
-                if (g_statsReport && !transit.lines().empty()) {
+                if (options.statsReport && !transit.lines().empty()) {
                     static float nextBusReport = 0.0f;
                     if (params.time >= nextBusReport) {
                         nextBusReport = params.time + 10.0f;
@@ -3260,14 +3156,14 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 tt::g_watchStage = 302; // Stadtwerte
                 cityStats.setViewer(params.camera.eye);
                 cityStats.update(std::min(dt * simSpeed, 0.1f * simSpeed), roads, lots, nature, utilities, emergency, traffic);
-                if (g_statsReport) {
+                if (options.statsReport) {
                     static float nextStatsReport = 0.0f;
                     if (params.time >= nextStatsReport) {
                         nextStatsReport = params.time + 10.0f;
                         std::fprintf(stderr, "[Stadt] t=%.0f s %s\n", params.time, cityStats.report().c_str());
                     }
                 }
-                if (g_utilReport) {
+                if (options.utilReport) {
                     static float nextUtilReport = 10.0f;
                     if (params.time > nextUtilReport) {
                         nextUtilReport += 10.0f;
@@ -3279,7 +3175,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     frameLights.push_back(l);
                 }
                 tt::g_watchStage = 27;
-                if (!g_testEmergencies.empty()) {
+                if (!options.testEmergencies.empty()) {
                     static float nextEmergencyReport = 5.0f;
                     if (params.time > nextEmergencyReport) {
                         nextEmergencyReport += 5.0f;
@@ -3293,6 +3189,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
             }
             {
+                vehicleWheels.beginFrame();
                 for (auto& list : vehicleData) {
                     list.clear();
                 }
@@ -3307,6 +3204,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 tt::g_watchStage = 21;
                 std::vector<tt::VehicleView> allViews = traffic.views();
                 railway.appendViews(allViews);
+                if (playerCar.present()) {
+                    allViews.push_back(playerCar.view());
+                }
                 if (audio) { // Stadtgeräusche je nach Kamera
                     tt::Soundscape::Input si;
                     si.eye = params.camera.eye;
@@ -3318,6 +3218,14 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     const glm::vec3 feet = walker.feet();
                     si.walkSpeed = dt > 0.0f ? glm::length(glm::vec2(feet.x - lastFeet.x, feet.z - lastFeet.z)) / dt : 0.0f;
                     lastFeet = feet;
+                    if (playerCar.inside()) {
+                        si.walkSpeed = 0.0f;
+                    }
+                    { // Motor: Drehzahl steigt je Gang, beim Schalten fällt sie
+                        const float v = std::abs(playerCar.speed());
+                        const float gear = v < 5.0f ? v / 5.0f : 0.45f + 0.55f * std::fmod((v - 5.0f) / 7.5f, 1.0f);
+                        audio->setLayer(tt::Layer::Engine, playerCar.driving() ? 0.32f + 0.25f * gear : 0.0f, 0.0f, 0.9f + 1.5f * gear);
+                    }
                     static std::vector<glm::vec3> nearPeople;
                     static std::vector<float> nearFeet;
                     nearPeople.clear();
@@ -3339,6 +3247,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     const int model = std::clamp(v.model, 0, static_cast<int>(vehicleData.size()) - 1);
                     vehicleData[static_cast<size_t>(model)].push_back(
                         {v.transform, glm::vec4(static_cast<float>(v.palette), 0.0f, 0.0f, 0.0f)});
+                    vehicleWheels.add(v.id, model, v.transform, v.steer, v.palette);
                     if (v.siren) {
                         // Blaulicht: linke und rechte Haube blinken abwechselnd (Doppelblitz), Schein auf die Umgebung
                         const float ph = std::fmod(params.time * 1.6f + static_cast<float>(v.id % 7) * 0.13f, 1.0f);
@@ -3406,7 +3315,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         glow(pos - f * (halfL - 0.05f) + side + up * (lightY + 0.08f), 0.5f, amber, -(0.01f + seed));
                     }
                 }
-                if (g_vehicleShow) {
+                if (options.vehicleShow) {
                     // Ausstellung: alle Modelle im Raster (5 Spalten), Front schräg zur Kamera, Farbe nach Katalog
                     for (size_t k = 0; k < vehicleData.size(); ++k) {
                         const float col = static_cast<float>(k % 5);
@@ -3416,11 +3325,18 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         const float pick = std::fmod(static_cast<float>(k) * 0.618f + 0.13f, 1.0f);
                         const int pal = tt::pickVehiclePalette(tt::vehicleModels()[k], pick);
                         vehicleData[k].push_back({m, glm::vec4(static_cast<float>(pal), 0, 0, 0)});
+                        vehicleWheels.add(0, static_cast<int>(k), m, options.showSteer, pal, options.showRoll);
                     }
                 }
                 tt::g_watchStage = 23;
                 for (size_t k = 0; k < vehicleInstances.size(); ++k) {
                     renderer.updateInstances(vehicleInstances[k], vehicleData[k]);
+                }
+                for (size_t k = 0; k < wheelInstances.size(); ++k) {
+                    renderer.updateInstances(wheelInstances[k], vehicleWheels.instances(k));
+                }
+                if (options.wheelCheck) {
+                    vehicleWheels.report(dt);
                 }
                 // Schiebetüren an Haltestellen und Bahnhöfen: Flügel treten heraus und schieben auseinander
                 {
@@ -3428,7 +3344,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         list.clear();
                     }
                     std::vector<tt::VehicleView> doorViews = allViews;
-                    if (g_vehicleShow && g_doorShow >= 0.0f) { // Ausstellung: Türen beider Seiten offen
+                    if (options.vehicleShow && options.doorShow >= 0.0f) { // Ausstellung: Türen beider Seiten offen
                         doorViews.clear();
                         for (size_t k = 0; k < vehicleData.size(); ++k) {
                             for (const tt::InstanceData& d : vehicleData[k]) {
@@ -3437,7 +3353,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                                     q.model = static_cast<int>(k);
                                     q.transform = d.model;
                                     q.palette = static_cast<int>(d.color.x);
-                                    q.doorsOpen = g_doorShow;
+                                    q.doorsOpen = options.doorShow;
                                     q.doorSide = sd;
                                     doorViews.push_back(q);
                                 }
@@ -3498,14 +3414,14 @@ int run(bool testScene, bool noInput, bool styleTest) {
                             carDoorData[model * 4 + static_cast<size_t>(k + 2)].push_back({car, glm::vec4(pal, 0, 0, 0)});
                         }
                     };
-                    if (g_vehicleShow && g_doorShow >= 0.0f) {
+                    if (options.vehicleShow && options.doorShow >= 0.0f) {
                         for (size_t k = 0; k < vehicleData.size(); ++k) {
                             for (const tt::InstanceData& d : vehicleData[k]) {
-                                addDoor(k, d.model, 1.0f, g_doorShow, d.color.x);
-                                addDoor(k, d.model, -1.0f, g_doorShow * 0.5f, d.color.x);
+                                addDoor(k, d.model, 1.0f, options.doorShow, d.color.x);
+                                addDoor(k, d.model, -1.0f, options.doorShow * 0.5f, d.color.x);
                             }
                         }
-                    } else if (!g_vehicleShow && people.hasModels()) {
+                    } else if (!options.vehicleShow && people.hasModels()) {
                         for (const tt::People::DoorState& ds : people.doorStates()) {
                             for (const tt::VehicleView& v : allViews) {
                                 if (v.id != ds.car) {
@@ -3527,7 +3443,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     }
                 }
                 // Leute: gehen, schauen, plaudern ... (Gaffer bei Einsätzen)
-                if (!people.hasModels() || g_peopleShow) { // ohne Leute: Autos fahren ohne Fahrer-Figur los
+                if (!people.hasModels() || options.peopleShow) { // ohne Leute: Autos fahren ohne Fahrer-Figur los
                     for (const tt::Traffic::DoorEvent& e : traffic.takeDoorEvents()) {
                         if (!e.arrive) {
                             traffic.driverBoarded(e.car);
@@ -3538,9 +3454,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     static bool peopleStarted = false;
                     if (!peopleStarted) {
                         peopleStarted = true;
-                        if (g_peopleShow) {
-                            people.showcase(g_peopleShowAt);
-                        } else if (g_testPeople >= 0) {
+                        if (options.peopleShow) {
+                            people.showcase(options.peopleShowAt);
+                        } else if (options.testPeople >= 0) {
                             people.prefill(300, timeOfDay.hour);
                         }
                     }
@@ -3554,7 +3470,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                     for (const tt::EventMarker& m : emergency.markers()) {
                         spots.push_back(m.position);
                     }
-                    if (!g_peopleShow) {
+                    if (!options.peopleShow) {
                         // Ein-/Aussteigen: Verkehr meldet Autotüren, Leute melden eingestiegene Fahrer
                         {
                             std::vector<tt::People::CarDoor> doors;
@@ -3579,22 +3495,53 @@ int run(bool testScene, bool noInput, bool styleTest) {
                             }
                             people.emergencies(infos, dt * simSpeed);
                         }
-                        people.setPlayer(walker.active() ? std::optional<glm::vec2>(glm::vec2(walker.feet().x, walker.feet().z)) : std::nullopt,
+                        if (playerCar.present()) {
+                            const tt::Traffic::Box b = playerCar.box();
+                            people.setPlayerCar(tt::People::PlayerCarBox{b.c, b.f, b.hl, b.hw, playerCar.position().y, playerCar.speed()});
+                        } else {
+                            people.setPlayerCar(std::nullopt);
+                        }
+                        people.setPlayer(walker.active() && !playerCar.inside() ? std::optional<glm::vec2>(glm::vec2(walker.feet().x, walker.feet().z)) : std::nullopt,
                                          walker.velocity());
-                        people.update(dt * simSpeed, timeOfDay.hour, allViews, spots);
+                        { // Fahrgäste: Haltestellen und Bahnsteige (nur ab und zu neu bestimmen)
+                            static std::vector<tt::People::Platform> platforms;
+                            static float platformTimer = 0.0f;
+                            platformTimer -= dt;
+                            if (platformTimer <= 0.0f) {
+                                platformTimer = 0.5f;
+                                tt::hitch::Scope hs("passengerPlatforms");
+                                platforms = tt::passengerPlatforms(roads, lots, transit, railway);
+                            }
+                            people.setPlatforms(platforms, [&transit, &railway](uint32_t id) {
+                                return id >= tt::Railway::kCoachId ? railway.exiting(id) : transit.exiting(id);
+                            });
+                        }
+                        {
+                            tt::hitch::Scope hs("people.update");
+                            people.update(dt * simSpeed, timeOfDay.hour, allViews, spots);
+                        }
+                        if (options.rideWatch > 0) { // Test: Bild anhalten, Kamera auf die Tür
+                            glm::vec3 wp;
+                            if (people.rideProbe(options.rideWatch % 10, options.rideWatch >= 10, wp)) {
+                                options.simSpeed = 0.0f;
+                                options.rideWatch = 0;
+                                cameraController.setView(wp, glm::radians(options.view[2]), glm::radians(options.view[3]), options.view[4]);
+                                std::fprintf(stderr, "[Fahrgast] in der Tuer bei %.1f, %.1f (t=%.0f s)\n", wp.x, wp.z, params.time);
+                            }
+                        }
                         for (uint32_t car : people.takeBoarded()) {
                             traffic.driverBoarded(car);
                         }
-                        if (g_watchAct >= 0) { // Test: Kamera folgt
+                        if (options.watchAct >= 0) { // Test: Kamera folgt
                             static uint32_t watchId = 0;
                             glm::vec3 wp;
-                            if (people.watchPos(static_cast<tt::Activity>(g_watchAct), watchId, wp)) {
+                            if (people.watchPos(static_cast<tt::Activity>(options.watchAct), watchId, wp)) {
                                 static uint32_t lastId = 0;
                                 if (watchId != lastId) {
                                     lastId = watchId;
                                     std::fprintf(stderr, "[Leute] Kamera folgt Person %u bei %.1f, %.1f (t=%.0f s)\n", watchId, wp.x, wp.z, params.time);
                                 }
-                                cameraController.setView(wp, glm::radians(g_view[2]), glm::radians(g_view[3]), g_view[4]);
+                                cameraController.setView(wp, glm::radians(options.view[2]), glm::radians(options.view[3]), options.view[4]);
                             }
                         }
                         traffic.setZebraBusy(people.zebraBusy());
@@ -3605,12 +3552,13 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         list.clear();
                     }
                     peopleBones.clear();
+                    tt::hitch::Scope hs("people.buildDraw");
                     people.buildDraw(peopleData, peopleBones, peopleSkinBase, 220.0f);
                     for (size_t k = 0; k < peopleInstances.size() && k < peopleData.size(); ++k) {
                         renderer.updateInstances(peopleInstances[k], peopleData[k]);
                     }
                     static float peopleReport = 5.0f;
-                    if ((g_testPeople >= 0 || g_peopleShow || g_peopleLog) && params.time > peopleReport) {
+                    if ((options.testPeople >= 0 || options.peopleShow || options.peopleLog) && params.time > peopleReport) {
                         peopleReport += 5.0f;
                         std::fprintf(stderr, "[Leute] t=%.0f %s\n", params.time, people.stats().c_str());
                     }
@@ -3632,7 +3580,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                 }
                 tt::g_watchStage = 26;
                 renderer.updateInstances(vehicleGlowInstances, vehicleGlow);
-                if (g_testTraffic >= 0) {
+                if (options.testTraffic >= 0) {
                     static float nextReport = 5.0f;
                     if (params.time > nextReport) {
                         nextReport += 5.0f;
@@ -3642,7 +3590,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
             }
             // Taschenlampe im Ego-Modus (vorne einsortiert, damit sie im Lichtraster immer Platz hat)
             walkNight = day.lamps;
-            if (walker.active() && walker.lampOn(day.lamps)) {
+            if (walker.active() && !playerCar.inside() && walker.lampOn(day.lamps)) {
                 const glm::vec3 f = walker.forward();
                 const glm::vec3 r = glm::normalize(glm::cross(f, glm::vec3(0.0f, 1.0f, 0.0f)));
                 tt::PointLight lamp;
@@ -3687,7 +3635,10 @@ int run(bool testScene, bool noInput, bool styleTest) {
             buildSites = construction.shaderSites(params.time);
             params.buildSites = buildSites;
             params.bones = peopleBones;
-            updateGround(glm::vec2(params.camera.target.x, params.camera.target.z));
+            {
+                tt::hitch::Scope hs("Bodenkarte");
+                updateGround(glm::vec2(params.camera.target.x, params.camera.target.z));
+            }
             params.ground = groundMap;
             params.groundInfo = groundInfo;
             // Übersichtskarte (Zufriedenheit usw.): neu bei anderer Karte, neuen Werten (alle ~2 s) oder 24 m Kamerafahrt
@@ -3775,7 +3726,7 @@ int run(bool testScene, bool noInput, bool styleTest) {
                         cityStats.buildMap(map, (glm::vec2(pendingCenter) + 0.5f) * pendingCell * 4.0f, side, pendingCell, pendingMap,
                                            pendingOrigin, pendingRow, pendingRow + rows);
                         pendingRow += rows;
-                        if (g_statsReport) {
+                        if (options.statsReport) {
                             std::fprintf(stderr, "[Stadt] Karte %s Zeilen bis %d: %.1f ms\n", tt::statMapName(map), pendingRow,
                                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mapT0).count());
                         }
@@ -3802,400 +3753,9 @@ int run(bool testScene, bool noInput, bool styleTest) {
 } // namespace
 
 int main(int argc, char* argv[]) {
-    bool testScene = false;
-    bool noInput = false; // für automatische Screenshots: Maus/Tastatur ignorieren
-    bool styleTest = false; // Stil-Test: Häuser aus dem Blender-Kit
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--skeltest") == 0) {
-            // Test: gerades Skelett eines Vielecks (x y x y ...) ausgeben und beenden
-            tt::Polyline poly;
-            for (int k = i + 1; k + 1 < argc; k += 2) {
-                poly.emplace_back(std::strtof(argv[k], nullptr), std::strtof(argv[k + 1], nullptr));
-            }
-            std::vector<std::vector<glm::vec3>> faces;
-            const bool ok = tt::straightSkeleton(poly, faces);
-            std::fprintf(stderr, "Skelett %s, %zu Flächen\n", ok ? "ok" : "fehlgeschlagen", faces.size());
-            for (size_t f = 0; f < faces.size(); ++f) {
-                std::fprintf(stderr, "Fläche %zu:", f);
-                for (const glm::vec3& p : faces[f]) {
-                    std::fprintf(stderr, " (%.2f %.2f h%.2f)", p.x, p.z, p.y);
-                }
-                std::fprintf(stderr, "\n");
-            }
-            return 0;
-        }
-        if (std::strcmp(argv[i], "--testscene") == 0) {
-            testScene = true;
-        } else if (std::strcmp(argv[i], "--menu") == 0) { // Hauptmenü wie beim normalen Start (Test)
-            g_menu = true;
-        } else if (std::strcmp(argv[i], "--menupage") == 0 && i + 1 < argc) { // Test: Seite (1 Neu, 2 Laden, 3-5 Einstellungen)
-            g_menu = true;
-            g_menuPage = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--menupause") == 0) { // Test: Pause-Menü statt Startbildschirm
-            g_menu = true;
-            g_menuPause = true;
-        } else if (std::strcmp(argv[i], "--mute") == 0) { // ohne Ton (Tests)
-            g_mute = true;
-        } else if (std::strcmp(argv[i], "--sound") == 0) { // Ton auch bei Test-Starts
-            g_sound = true;
-        } else if (std::strcmp(argv[i], "--audiotest") == 0) { // stumm: Musik-Dekoder prüfen
-            g_audioTest = true;
-        } else if (std::strcmp(argv[i], "--noinput") == 0) {
-            noInput = true;
-        } else if (std::strcmp(argv[i], "--styletest") == 0) {
-            styleTest = true;
-        } else if (std::strcmp(argv[i], "--selectdemo") == 0) {
-            g_selectDemo = true;
-        } else if (std::strcmp(argv[i], "--selectblock") == 0) {
-            g_selectDemo = true;
-            g_selectBlock = true;
-        } else if (std::strcmp(argv[i], "--selfloors") == 0 && i + 1 < argc) {
-            g_selFloors = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--selupgrade") == 0 && i + 1 < argc) {
-            g_selUpgrade = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--selruin") == 0) {
-            g_selRuin = true;
-        } else if (std::strcmp(argv[i], "--housepage") == 0 && i + 1 < argc) {
-            g_housePage = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--walktest") == 0) {
-            g_walkTest = true;
-        } else if (std::strcmp(argv[i], "--roadtest") == 0) {
-            g_roadTest = true;
-        } else if (std::strcmp(argv[i], "--cities") == 0) {
-            g_cityTest = true;
-        } else if (std::strcmp(argv[i], "--gardenkind") == 0 && i + 2 < argc) {
-            g_gardenKind = std::atoi(argv[++i]);
-            g_gardenLevel = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--terrainraise") == 0 && i + 4 < argc) {
-            g_terrainRaise.emplace_back(std::atof(argv[i + 1]), std::atof(argv[i + 2]), std::atof(argv[i + 3]), std::atof(argv[i + 4]));
-            i += 4;
-        } else if (std::strcmp(argv[i], "--terrainseed") == 0 && i + 1 < argc) {
-            g_terrainSeed = static_cast<uint32_t>(std::atoi(argv[++i]));
-        } else if (std::strcmp(argv[i], "--lotcurve") == 0) {
-            g_lotPreviewCurve = true;
-        } else if (std::strcmp(argv[i], "--lotsweep") == 0 && i + 2 < argc) {
-            g_lotSweep.x = static_cast<float>(std::atof(argv[++i]));
-            g_lotSweep.y = static_cast<float>(std::atof(argv[++i]));
-        } else if (std::strcmp(argv[i], "--lotpreview") == 0) {
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                g_lotPreview.emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
-                i += 2;
-            }
-        } else if (std::strcmp(argv[i], "--fill") == 0 && i + 3 < argc) {
-            g_testFills.emplace_back(std::atof(argv[i + 1]), std::atof(argv[i + 2]), std::atof(argv[i + 3]));
-            i += 3;
-        } else if (std::strcmp(argv[i], "--road") == 0 && i + 1 < argc) {
-            g_testRoads.push_back({std::atoi(argv[++i]), {}});
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                g_testRoads.back().second.emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
-                i += 2;
-            }
-        } else if ((std::strcmp(argv[i], "--roadat") == 0 || std::strcmp(argv[i], "--removeat") == 0) && i + 1 < argc) {
-            const bool rem = std::strcmp(argv[i], "--removeat") == 0;
-            LateRoad r{static_cast<float>(std::atof(argv[++i])), 1, {}, rem, false};
-            if (!rem && i + 1 < argc) {
-                r.type = std::atoi(argv[++i]);
-            }
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                r.pts.emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
-                i += 2;
-            }
-            if (!r.pts.empty()) {
-                g_lateRoads.push_back(r);
-            }
-        } else if (std::strcmp(argv[i], "--latelot") == 0) {
-            g_testLotsLate.emplace_back();
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                g_testLotsLate.back().emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
-                i += 2;
-            }
-        } else if (std::strcmp(argv[i], "--line") == 0 && i + 3 < argc) {
-            TestLine l;
-            l.bits = std::atoi(argv[++i]);
-            l.at.x = std::strtof(argv[++i], nullptr);
-            l.at.y = std::strtof(argv[++i], nullptr);
-            g_testLines.push_back(l);
-        } else if (std::strcmp(argv[i], "--rail") == 0 || std::strcmp(argv[i], "--trainline") == 0) {
-            auto& list = std::strcmp(argv[i], "--rail") == 0 ? g_testRails : g_testTrainLines;
-            list.emplace_back();
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                const float x = std::strtof(argv[++i], nullptr);
-                const float z = std::strtof(argv[++i], nullptr);
-                list.back().emplace_back(x, z);
-            }
-        } else if (std::strcmp(argv[i], "--tramtrack") == 0 && i + 2 < argc) {
-            const float x = std::strtof(argv[++i], nullptr);
-            const float z = std::strtof(argv[++i], nullptr);
-            g_testTramTracks.emplace_back(x, z);
-        } else if (std::strcmp(argv[i], "--busstop") == 0 && i + 2 < argc) {
-            const float x = std::strtof(argv[++i], nullptr);
-            const float z = std::strtof(argv[++i], nullptr);
-            g_testBusStops.emplace_back(x, z);
-        } else if (std::strcmp(argv[i], "--busline") == 0) {
-            g_testBusLines.emplace_back();
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                g_testBusLines.back().emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr));
-                i += 2;
-            }
-        } else if (std::strcmp(argv[i], "--lineall") == 0 && i + 1 < argc) {
-            g_lineAll = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--utilreport") == 0) {
-            g_utilReport = true;
-        } else if (std::strcmp(argv[i], "--statmap") == 0 && i + 1 < argc) {
-            g_statMap = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--statsreport") == 0) {
-            g_statsReport = true;
-        } else if (std::strcmp(argv[i], "--costtest") == 0) {
-            g_costTest = true;
-        } else if (std::strcmp(argv[i], "--longtest") == 0) {
-            g_longTest = true;
-            g_simSpeed = 8.0f;
-            if (i + 1 < argc && std::strcmp(argv[i + 1], "grow") == 0) {
-                g_longTestGrow = true;
-                ++i;
-            }
-        } else if (std::strcmp(argv[i], "--zonetest") == 0) {
-            g_zoneTest = true;
-        } else if (std::strcmp(argv[i], "--panels") == 0) {
-            g_panels = true; // Test: Haushalt und Statistik offen
-        } else if (std::strcmp(argv[i], "--sandbox") == 0) {
-            g_sandbox = true;
-        } else if (std::strcmp(argv[i], "--moverate") == 0 && i + 1 < argc) {
-            g_moveRate = static_cast<float>(std::strtod(argv[++i], nullptr));
-        } else if (std::strcmp(argv[i], "--money") == 0 && i + 1 < argc) {
-            g_startMoney = std::strtod(argv[++i], nullptr);
-        } else if (std::strcmp(argv[i], "--utilview") == 0) {
-            g_utilView = true;
-        } else if (std::strcmp(argv[i], "--garbagerate") == 0 && i + 1 < argc) {
-            g_garbageRate = std::strtof(argv[++i], nullptr);
-        } else if (std::strcmp(argv[i], "--garbagefill") == 0 && i + 1 < argc) {
-            g_garbageFill = std::strtof(argv[++i], nullptr);
-        } else if (std::strcmp(argv[i], "--civic") == 0 && i + 4 < argc) {
-            TestCivic c;
-            c.type = std::atoi(argv[++i]);
-            c.level = std::atoi(argv[++i]);
-            c.style = std::atoi(argv[++i]);
-            c.addons = std::atoi(argv[++i]);
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                c.pts.emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
-                i += 2;
-            }
-            g_testCivics.push_back(c);
-        } else if (std::strcmp(argv[i], "--district") == 0 && i + 1 < argc) {
-            std::pair<int, std::vector<glm::vec2>> d;
-            d.first = std::atoi(argv[++i]);
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                d.second.emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
-                i += 2;
-            }
-            g_testDistricts.push_back(d);
-        } else if (std::strcmp(argv[i], "--districtclaim") == 0 && i + 1 < argc) {
-            g_districtClaim = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--districtsel") == 0 && i + 1 < argc) {
-            g_districtSel = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--roaddrag") == 0 && i + 4 < argc) {
-            glm::vec4 d;
-            for (int k = 0; k < 4; ++k) {
-                d[k] = static_cast<float>(std::atof(argv[++i]));
-            }
-            g_testRoadDrags.push_back(d);
-        } else if (std::strcmp(argv[i], "--circle") == 0 && i + 4 < argc) {
-            g_testCircles.emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr),
-                                       std::strtof(argv[i + 3], nullptr), std::strtof(argv[i + 4], nullptr));
-            i += 4;
-        } else if (std::strcmp(argv[i], "--peoplelog") == 0) {
-            g_peopleLog = true;
-        } else if (std::strcmp(argv[i], "--people") == 0 && i + 1 < argc) {
-            g_testPeople = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--peoplescene") == 0 && i + 1 < argc) {
-            g_peopleScene = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--peopleshow") == 0 && i + 2 < argc) {
-            g_peopleShow = true;
-            g_peopleShowAt = glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr));
-            i += 2;
-        } else if (std::strcmp(argv[i], "--vehicleshow") == 0) {
-            g_vehicleShow = true;
-        } else if (std::strcmp(argv[i], "--watchact") == 0 && i + 1 < argc) {
-            g_watchAct = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--doorshow") == 0 && i + 1 < argc) {
-            g_vehicleShow = true;
-            g_doorShow = std::strtof(argv[i + 1], nullptr);
-            ++i;
-        } else if (std::strcmp(argv[i], "--lanes") == 0 && i + 3 < argc) {
-            g_testLanes.emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr));
-            i += 3;
-        } else if (std::strcmp(argv[i], "--oneway") == 0 && i + 3 < argc) {
-            g_testOneWays.emplace_back(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr));
-            i += 3;
-        } else if (std::strcmp(argv[i], "--junction") == 0 && i + 4 < argc) {
-            g_testJunctions.push_back({glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr)), std::atoi(argv[i + 3]), std::atoi(argv[i + 4])});
-            i += 4;
-        } else if (std::strcmp(argv[i], "--jforbid") == 0 && i + 5 < argc) {
-            g_testForbids.push_back({glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr)), glm::vec2(std::strtof(argv[i + 3], nullptr), std::strtof(argv[i + 4], nullptr)), argv[i + 5][0]});
-            i += 5;
-        } else if (std::strcmp(argv[i], "--jselect") == 0 && i + 3 < argc) {
-            g_jSelect = glm::vec3(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr));
-            g_hasJSelect = true;
-            i += 3;
-        } else if (std::strcmp(argv[i], "--transitsavetest") == 0 && i + 1 < argc) {
-            g_transitSaveTest = argv[++i];
-        } else if (std::strcmp(argv[i], "--saveas") == 0 && i + 1 < argc) {
-            g_saveAs = argv[++i];
-        } else if (std::strcmp(argv[i], "--dumproads") == 0) {
-            g_dumpRoads = true;
-        } else if (std::strcmp(argv[i], "--saves") == 0) {
-            g_openSaves = true;
-        } else if (std::strcmp(argv[i], "--loadsave") == 0 && i + 1 < argc) {
-            g_loadSave = argv[++i];
-        } else if (std::strcmp(argv[i], "--jdebug") == 0 && i + 3 < argc) {
-            g_jDebug = glm::ivec3(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]));
-            g_hasJDebug = true;
-            i += 3;
-        } else if (std::strcmp(argv[i], "--roadsel") == 0 && i + 2 < argc) {
-            g_roadSel = glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr));
-            g_hasRoadSel = true;
-            i += 2;
-        } else if (std::strcmp(argv[i], "--emergency") == 0 && i + 3 < argc) {
-            g_testEmergencies.push_back({std::atoi(argv[i + 1]), glm::vec2(std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr))});
-            i += 3;
-        } else if (std::strcmp(argv[i], "--novsync") == 0) {
-            tt::g_presentImmediate = true; // Bildrate messen ohne Bildschirm-Takt
-        } else if (std::strcmp(argv[i], "--fpview") == 0 && i + 4 < argc) {
-            for (int k = 0; k < 4; ++k) {
-                g_fpViewArgs[k] = std::strtof(argv[i + 1 + k], nullptr);
-            }
-            g_fpView = true;
-            i += 4;
-        } else if (std::strcmp(argv[i], "--weather") == 0 && i + 1 < argc) {
-            g_weather = std::clamp(std::atoi(argv[++i]), -1, 3);
-        } else if (std::strcmp(argv[i], "--nofar") == 0) {
-            g_noFar = true;
-        } else if (std::strcmp(argv[i], "--fpslog") == 0) {
-            g_fpsLog = true;
-        } else if (std::strcmp(argv[i], "--overlapcheck") == 0) {
-            g_overlapCheck = true;
-            startWatchdog();
-        } else if (std::strcmp(argv[i], "--simspeed") == 0 && i + 1 < argc) {
-            g_simSpeed = std::clamp(std::strtof(argv[++i], nullptr), 0.1f, 8.0f);
-        } else if (std::strcmp(argv[i], "--eventrate") == 0 && i + 1 < argc) {
-            g_eventRate = std::strtof(argv[++i], nullptr);
-        } else if (std::strcmp(argv[i], "--traffic") == 0 && i + 1 < argc) {
-            g_testTraffic = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--lotstyle") == 0 && i + 1 < argc) {
-            g_testLotStyle = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--curvelot") == 0) {
-            g_testCurveLots.emplace_back();
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                g_testCurveLots.back().emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
-                i += 2;
-            }
-        } else if (std::strcmp(argv[i], "--lot") == 0) {
-            g_testLots.emplace_back();
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                g_testLots.back().emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
-                i += 2;
-            }
-        } else if (std::strcmp(argv[i], "--river") == 0 && i + 1 < argc) {
-            g_testRivers.push_back({static_cast<float>(std::atof(argv[++i])), {}});
-            while (i + 2 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 && std::strncmp(argv[i + 2], "--", 2) != 0) {
-                g_testRivers.back().second.emplace_back(static_cast<float>(std::atof(argv[i + 1])), static_cast<float>(std::atof(argv[i + 2])));
-                i += 2;
-            }
-        } else if (std::strcmp(argv[i], "--shape") == 0 && i + 5 < argc) {
-            TestShape s;
-            s.cut = std::atoi(argv[i + 1]) != 0;
-            s.a = glm::vec2(std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr));
-            s.b = glm::vec2(std::strtof(argv[i + 4], nullptr), std::strtof(argv[i + 5], nullptr));
-            g_testShapes.push_back(s);
-            i += 5;
-        } else if ((std::strcmp(argv[i], "--block") == 0 || std::strcmp(argv[i], "--blockedit") == 0) && i + 10 < argc) {
-            TestShape s;
-            s.kind = std::strcmp(argv[i], "--block") == 0 ? 1 : 2;
-            for (int k = 0; k < 4; ++k) {
-                s.q[static_cast<size_t>(k)] = glm::vec2(std::strtof(argv[i + 1 + 2 * k], nullptr),
-                                                        std::strtof(argv[i + 2 + 2 * k], nullptr));
-            }
-            s.floors = std::atoi(argv[i + 9]);
-            if (s.kind == 1) {
-                s.cut = std::atoi(argv[i + 10]) != 0;
-            } else {
-                s.sel = std::atoi(argv[i + 10]);
-                s.hover = i + 11 < argc ? std::atoi(argv[i + 11]) : -1;
-                ++i;
-            }
-            g_testShapes.push_back(s);
-            i += 10;
-        } else if (std::strcmp(argv[i], "--blockspawn") == 0) {
-            g_blockSpawn = true;
-        } else if (std::strcmp(argv[i], "--facadetest") == 0) {
-            g_facadeTest = true;
-        } else if (std::strcmp(argv[i], "--deco") == 0 && i + 6 < argc) {
-            g_decoTests.push_back(TestDeco{std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::strtof(argv[i + 3], nullptr),
-                                           std::strtof(argv[i + 4], nullptr), std::strtof(argv[i + 5], nullptr),
-                                           std::atoi(argv[i + 6]) != 0});
-            i += 6;
-        } else if (std::strcmp(argv[i], "--roof") == 0 && i + 5 < argc) {
-            tt::RoofSettings r;
-            r.kind = std::atoi(argv[i + 1]);
-            r.pitchDeg = std::strtof(argv[i + 2], nullptr);
-            r.overhang = std::strtof(argv[i + 3], nullptr);
-            r.ridge = std::atoi(argv[i + 4]);
-            r.material = static_cast<tt::RoofMaterial>(std::clamp(std::atoi(argv[i + 5]), 0, 6));
-            g_roofTest = r;
-            i += 5;
-        } else if (std::strcmp(argv[i], "--roofitem") == 0 && i + 4 < argc) {
-            g_roofItems.push_back(TestRoofItem{std::atoi(argv[i + 1]),
-                                               glm::vec2(std::strtof(argv[i + 2], nullptr), std::strtof(argv[i + 3], nullptr)),
-                                               std::atoi(argv[i + 4]) != 0});
-            i += 4;
-        } else if (std::strcmp(argv[i], "--uitab") == 0 && i + 1 < argc) {
-            g_uiTab = std::atoi(argv[i + 1]);
-            i += 1;
-        } else if (std::strcmp(argv[i], "--buildfreeze") == 0 && i + 1 < argc) {
-            g_buildFreeze = std::strtof(argv[i + 1], nullptr);
-            i += 1;
-        } else if (std::strcmp(argv[i], "--roofsel") == 0 && i + 1 < argc) {
-            g_roofSel = std::atoi(argv[i + 1]);
-            i += 1;
-        } else if (std::strcmp(argv[i], "--windowsel") == 0 && i + 2 < argc) {
-            g_windowSel = glm::ivec2(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]));
-            i += 2;
-        } else if (std::strcmp(argv[i], "--windowadd") == 0 && i + 4 < argc) {
-            g_windowAdd = TestWindowAdd{std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::strtof(argv[i + 3], nullptr),
-                                        std::strtof(argv[i + 4], nullptr)};
-            i += 4;
-        } else if (std::strcmp(argv[i], "--wing") == 0 && i + 3 < argc) {
-            TestWing w;
-            w.p = glm::vec2(std::strtof(argv[i + 1], nullptr), std::strtof(argv[i + 2], nullptr));
-            w.delta = std::atoi(argv[i + 3]);
-            g_testWings.push_back(w);
-            i += 3;
-        } else if (std::strcmp(argv[i], "--gardenpanel") == 0 && i + 1 < argc) {
-            g_gardenPanel = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--civicbump") == 0) {
-            g_civicBump = true;
-        } else if (std::strcmp(argv[i], "--gardentest") == 0) {
-            g_gardenTest = true;
-        } else if (std::strcmp(argv[i], "--upgradetest") == 0) {
-            g_upgradeTest = true;
-        } else if (std::strcmp(argv[i], "--view") == 0 && i + 5 < argc) {
-            // --view x z drehungGrad neigungGrad entfernung (für Screenshots)
-            for (int k = 0; k < 5; ++k) {
-                g_view[k] = std::strtof(argv[i + 1 + k], nullptr);
-            }
-            g_hasView = true;
-            i += 5;
-        } else if (std::strcmp(argv[i], "--time") == 0 && i + 1 < argc) {
-            g_startHour = std::strtof(argv[++i], nullptr);
-            g_fixedTime = true;
-        }
-    }
-
-    if (argc == 1) {
-        g_menu = true; // normaler Start: Hauptmenü mit Kamerafahrt über die Teststadt
-    }
-    if (g_menu) {
-        testScene = true;
+    tt::app::LaunchOptions options{};
+    if (!options.parse(argc, argv)) {
+        return 0;
     }
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -4204,7 +3764,7 @@ int main(int argc, char* argv[]) {
 
     int result = 1;
     try {
-        result = run(testScene, noInput, styleTest);
+        result = run(options);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[TinyTown] Fehler: %s\n", e.what());
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "TinyTown", e.what(), nullptr);

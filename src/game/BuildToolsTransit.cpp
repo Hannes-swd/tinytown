@@ -174,13 +174,13 @@ bool BuildTools::finishTransit() {
 
 std::string BuildTools::transitStatus() const {
     switch (m_transitMode) {
-    case TransitMode::Stop: return "Bushaltestelle: an den Straßenrand klicken (Seite = Fahrtrichtung)  |  " + euro(kStopPrice);
+    case TransitMode::Stop: return "Bushaltestelle: an den Straßenrand klicken (Seite = Fahrtrichtung)  |  " + euro(kStopPrice * buildPriceFactor());
     case TransitMode::Erase: return "Haltestelle anklicken = entfernen";
     case TransitMode::RailErase: return "Bahngleis anklicken = entfernen";
     case TransitMode::Rail: {
         if (m_points.empty()) {
             return "Bahngleis: Punkte setzen (fängt an Gleisenden), Doppelklick/Enter = bauen  |  " +
-                   euro(kRailPricePerMeter) + "/m  |  quer über Straßen = Bahnübergang mit Schranke";
+                   euro(kRailPricePerMeter * buildPriceFactor()) + "/m  |  quer über Straßen = Bahnübergang mit Schranke";
         }
         std::vector<glm::vec2> pts = m_points;
         if (m_cursor) {
@@ -188,7 +188,7 @@ std::string BuildTools::transitStatus() const {
         }
         const Railway::Check c = m_railway ? m_railway->checkTrack(pts, std::vector<bool>(pts.size(), !m_curveMode), m_roads)
                                            : Railway::Check{};
-        return std::string(c.ok ? "Gleis " : "Geht nicht: ") + (c.ok ? euro(c.length * kRailPricePerMeter) : c.reason) +
+        return std::string(c.ok ? "Gleis " : "Geht nicht: ") + (c.ok ? euro(c.length * kRailPricePerMeter * buildPriceFactor()) : c.reason) +
                "  |  Doppelklick/Enter = bauen  |  Rücktaste = zurück  |  Esc = abbrechen";
     }
     case TransitMode::Line:
@@ -196,10 +196,10 @@ std::string BuildTools::transitStatus() const {
             return "Neue Linie: zuerst Busbahnhof, Straßenbahn-Betriebshof oder Bahnhof anklicken";
         }
         if (m_lineTrain) {
-            return "Zuglinie: weitere Bahnhöfe der Reihe nach anklicken, Enter = fertig (" + euro(kTrainLinePrice) +
+            return "Zuglinie: weitere Bahnhöfe der Reihe nach anklicken, Enter = fertig (" + euro(kTrainLinePrice * buildPriceFactor()) +
                    ")  |  Der Zug pendelt hin und zurück";
         }
-        return "Haltestellen der Reihe nach anklicken  |  erste nochmal / Enter = Ring schließen (" + euro(kLinePrice) +
+        return "Haltestellen der Reihe nach anklicken  |  erste nochmal / Enter = Ring schließen (" + euro(kLinePrice * buildPriceFactor()) +
                ")  |  Rücktaste = zurück  |  Esc = abbrechen";
     }
     return {};

@@ -73,6 +73,11 @@ struct ViewState {
     std::map<uint32_t, TrainLine> trainLines;
     bool hasTrade = false;
     std::vector<Connection> connections; // Anschlüsse an Nachbarstädte
+    // Wetter, ab Version 19
+    bool hasWeather = false;
+    int32_t weatherMode = -1;
+    int32_t weatherKind = 1;
+    float weatherLeft = 3.0f; // Spielstunden bis zum nächsten Wechsel
 };
 
 struct SaveInfo {
@@ -88,6 +93,10 @@ std::filesystem::path saveDirectory();
 // Ungültige Zeichen für Dateinamen entfernen; leer = "Stadt"
 std::string sanitizeSaveName(const std::string& name);
 std::filesystem::path savePath(const std::string& name);
+// Automatisch gespeichert wird in eine eigene Datei "Name (Auto)", nie über den Spielstand des Spielers
+std::string autoSaveName(const std::string& name);
+bool isAutoSave(const std::string& name);
+std::string withoutAuto(const std::string& name); // "Name (Auto)" -> "Name"
 // Alle Spielstände, der neueste zuerst
 std::vector<SaveInfo> listSaves();
 // "08.12.2026 14:05"

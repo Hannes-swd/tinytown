@@ -6,9 +6,11 @@
 #include "render/Materials.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <thread>
 
 namespace tt {
 
@@ -186,8 +188,18 @@ int Terrain::level(glm::ivec2 c) const {
 
 void Terrain::setLevel(glm::ivec2 c, int l) {
     int idx = 0;
-    chunkOfCell(c, idx).levels[static_cast<size_t>(idx)] = static_cast<int8_t>(l);
-    markDirty(c, c);
+    int8_t& cell = chunkOfCell(c, idx).levels[static_cast<size_t>(idx)];
+    m_before.try_emplace(key64(c.x, c.y), cell);
+    cell = static_cast<int8_t>(l);
+}
+
+bool Terrain::hasPendingChange() const {
+    if (m_dirty.z >= m_dirty.x) {
+        return true;
+    }
+    return std::any_of(m_before.begin(), m_before.end(), [&](const auto& b) {
+        return level({static_cast<int>(b.first >> 32), static_cast<int>(static_cast<uint32_t>(b.first))}) != b.second;
+    });
 }
 
 float Terrain::riverEdge(glm::ivec2 c) const {
@@ -562,10 +574,8 @@ bool Terrain::fillRiver(glm::vec2 center, float radius) {
 
 void Terrain::commit() {
     m_anchors.clear();
-    if (m_dirty.z >= m_dirty.x) {
-        // Glätten wirkt 4 Zellen, die Interpolation 2 weitere über die geänderten Zellen hinaus
-        const glm::ivec2 lo(m_dirty.x, m_dirty.y);
-        const glm::ivec2 hi(m_dirty.z, m_dirty.w);
+    // Glätten wirkt 4 Zellen, die Interpolation 2 weitere über die geänderten Zellen hinaus
+    const auto invalidate = [&](glm::ivec2 lo, glm::ivec2 hi) {
         for (int cz = floorDiv(lo.y - 4, kChunkCells); cz <= floorDiv(hi.y + 4, kChunkCells); ++cz) {
             for (int cx = floorDiv(lo.x - 4, kChunkCells); cx <= floorDiv(hi.x + 4, kChunkCells); ++cx) {
                 auto it = m_chunks.find(key64(cx, cz));
@@ -579,8 +589,19 @@ void Terrain::commit() {
                 m_meshDirty.insert(key64(cx, cz));
             }
         }
+    };
+    if (m_dirty.z >= m_dirty.x) {
+        invalidate({m_dirty.x, m_dirty.y}, {m_dirty.z, m_dirty.w});
         m_dirty = glm::ivec4(0, 0, -1, -1);
     }
+    // Einzelne Zellen: nur die Chunks darum, nicht alles zwischen zwei weit entfernten Änderungen
+    for (const auto& [k, before] : m_before) {
+        const glm::ivec2 c(static_cast<int>(k >> 32), static_cast<int>(static_cast<uint32_t>(k)));
+        if (level(c) != before) {
+            invalidate(c, c);
+        }
+    }
+    m_before.clear();
     ++m_version;
 }
 
@@ -601,7 +622,8 @@ std::vector<Terrain::ChunkKey> Terrain::takeDirtyChunks() {
 float Terrain::corridorBlend(glm::vec2 p, float& height) const {
     float best = 0.0f;
     float bestDist = 1e30f;
-    for (const CorridorData& cd : m_corridors) {
+    for (const uint32_t i : itemsAt(m_corridorsAt, p)) {
+        const CorridorData& cd = m_corridors[i];
         if (p.x < cd.lo.x || p.y < cd.lo.y || p.x > cd.hi.x || p.y > cd.hi.y) {
             continue;
         }
@@ -628,7 +650,8 @@ float Terrain::corridorBlend(glm::vec2 p, float& height) const {
 }
 
 std::optional<float> Terrain::coverCap(glm::vec2 p) const {
-    for (const CoverData& cd : m_covers) {
+    for (const uint32_t n : itemsAt(m_coversAt, p)) {
+        const CoverData& cd = m_covers[n];
         if (p.x < cd.lo.x || p.y < cd.lo.y || p.x > cd.hi.x || p.y > cd.hi.y || !pointInPolygon(cd.c.outline, p)) {
             continue;
         }
@@ -678,6 +701,7 @@ void Terrain::setCovers(std::vector<Cover> covers) {
         }
     }
     m_covers = std::move(next);
+    indexByChunk(m_covers, m_coversAt);
 }
 
 void Terrain::markChunksDirty(glm::vec2 lo, glm::vec2 hi) {
@@ -744,6 +768,7 @@ void Terrain::setCorridors(std::vector<Corridor> corridors) {
         }
     }
     m_corridors = std::move(next);
+    indexByChunk(m_corridors, m_corridorsAt);
 }
 
 std::vector<Polyline> Terrain::riverPaths() const {
@@ -757,6 +782,41 @@ std::vector<Polyline> Terrain::riverPaths() const {
 // ---------------------------------------------------------------------------
 // Mesh
 // ---------------------------------------------------------------------------
+
+std::vector<Terrain::ChunkMesh> Terrain::buildChunks(const std::vector<ChunkKey>& keys) const {
+    std::vector<ChunkMesh> out(keys.size());
+    const size_t workers = std::min<size_t>({keys.size(), 6, std::max(1u, std::thread::hardware_concurrency() / 2)});
+    if (workers < 2) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            out[i] = buildChunk(keys[i]);
+        }
+        return out;
+    }
+    // Stufenfelder entstehen erst bei Bedarf: hier vorab (auch die der Nachbarn), danach lesen die Threads nur noch
+    for (const ChunkKey& k : keys) {
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                Chunk& ch = chunk(k.x + dx, k.z + dz);
+                if (!ch.fieldValid) {
+                    computeField(ch, k.x + dx, k.z + dz);
+                }
+            }
+        }
+    }
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+        for (size_t i = next++; i < keys.size(); i = next++) {
+            out[i] = buildChunk(keys[i]);
+        }
+    };
+    std::vector<std::jthread> threads;
+    for (size_t t = 1; t < workers; ++t) {
+        threads.emplace_back(work);
+    }
+    work();
+    threads.clear(); // wartet auf alle
+    return out;
+}
 
 Terrain::ChunkMesh Terrain::buildChunk(ChunkKey key) const {
     ChunkMesh out;
@@ -1169,6 +1229,10 @@ bool levelUnderBuildings(Terrain& terrain, const RoadNetwork& roads, const LotCo
         return false;
     }
     terrain.limitSlopes(3.5f); // Hänge um die Bauten zu breiten Terrassen abflachen
+    if (!terrain.hasPendingChange()) { // Einebnen und Abflachen haben sich aufgehoben: nichts neu bauen
+        terrain.discardPending();
+        return false;
+    }
     terrain.commit();
     return true;
 }
@@ -1220,6 +1284,7 @@ void Terrain::loadState(const SavedState& state) {
     m_chunks.clear();
     m_rivers.clear();
     m_anchors.clear();
+    m_before.clear();
     m_dirty = glm::ivec4(0, 0, -1, -1);
     m_seed = state.seed;
     for (const SavedRiver& sr : state.rivers) {

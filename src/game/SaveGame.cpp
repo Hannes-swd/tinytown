@@ -23,19 +23,20 @@ namespace tt {
 namespace {
 
 constexpr uint32_t kMagic = 0x56535454u; // "TTSV"
-constexpr uint32_t kVersion = 17;   // 2: Ruinen (Lot::ruins), 3: Gehwege an Straßen, 4: Einbahnstraßen, 5: Kreisverkehr,
+constexpr uint32_t kVersion = 19;   // 2: Ruinen (Lot::ruins), 3: Gehwege an Straßen, 4: Einbahnstraßen, 5: Kreisverkehr,
                                     // 6: Leitungen (Strom/Wasser) an Straßen,
                                     // 7: Blöcke des Blockrands in upgrades/facades/ruins (Schlüssel kBlockFlag | Nr.;
                                     //    Format gleich, ältere Programme sollen solche Stände aber nicht laden),
                                     // 8: Stadtwerte (Geld, Belegung der Häuser), 9: Einwohner je Haus statt Belegung,
                                     // 10: Sandkasten (unbegrenztes Geld), 11: was je Teil bezahlt wurde (Abriss),
-                                    // 12: Haushalt (Steuersätze, Kredite),
+                                    // 19: Wetter, 12: Haushalt (Steuersätze, Kredite),
                                     // 13: Stadtteile (Umriss, Name, Regeln); Parks und Plätze als öffentliche Bauten,
                                     // 14: Zonen (Wohnen/Gewerbe/Industrie) und unbebaute Plätze je Grundstück,
                                     //     Alter je Haus (Kinder, Senioren), belegte Gräber
                                     // 15: Nahverkehr (Haltestellen, Buslinien)
                                     // 16: Eisenbahn (Gleise, Zuglinien)
                                     // 17: Anschlüsse an Nachbarstädte (Handel)
+                                    // 18: Tempo und genaue Spurzahl (Einbahn) je Straße
 constexpr uint32_t kOldestVersion = 1; // ältere Stände lassen sich noch laden
 const char* const kExtension = ".ttsave";
 
@@ -191,6 +192,10 @@ void io(Archive& a, RoadNetwork::Edge& e) {
     }
     if (a.version >= 6) {
         io(a, e.utilities);
+    }
+    if (a.version >= 18) {
+        io(a, e.exactLanes);
+        io(a, e.speed);
     }
 }
 
@@ -449,6 +454,12 @@ void io(Archive& a, CityData& c) {
         io(a, c.view.connections);
         c.view.hasTrade = a.ok();
     }
+    if (a.version >= 19) {
+        io(a, c.view.weatherMode);
+        io(a, c.view.weatherKind);
+        io(a, c.view.weatherLeft);
+        c.view.hasWeather = a.ok();
+    }
     uint32_t end = 0x444E45u; // "END": Datei vollständig
     io(a, end);
     if (end != 0x444E45u) {
@@ -519,6 +530,28 @@ std::string sanitizeSaveName(const std::string& name) {
 
 std::filesystem::path savePath(const std::string& name) {
     return saveDirectory() / fromUtf8(sanitizeSaveName(name) + kExtension);
+}
+
+namespace {
+constexpr std::string_view kAutoSuffix = " (Auto)";
+}
+bool isAutoSave(const std::string& name) { return name.size() > kAutoSuffix.size() && name.ends_with(kAutoSuffix); }
+std::string withoutAuto(const std::string& name) {
+    return isAutoSave(name) ? name.substr(0, name.size() - kAutoSuffix.size()) : name;
+}
+std::string autoSaveName(const std::string& name) {
+    std::string base = name.empty() ? "Unbenannte Stadt" : withoutAuto(name);
+    // Namen werden auf 60 Zeichen gekürzt: Platz für den Zusatz lassen
+    while (base.size() > 48) {
+        base.pop_back();
+        while (!base.empty() && (static_cast<unsigned char>(base.back()) & 0xC0) == 0x80) {
+            base.pop_back();
+        }
+        if (!base.empty() && static_cast<unsigned char>(base.back()) >= 0xC0) {
+            base.pop_back();
+        }
+    }
+    return base + std::string(kAutoSuffix);
 }
 
 std::vector<SaveInfo> listSaves() {

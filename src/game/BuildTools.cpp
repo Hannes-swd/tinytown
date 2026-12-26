@@ -2282,7 +2282,7 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
                                          : 0.0;
         } else if (pts.size() >= 2) {
             const float len = polylineLength(samplePath(pts, sharp, 2.0f));
-            m_planCost = m_tool == Tool::Road ? len * roadPricePerMeter(m_roadType, roadLanes(), m_roadSidewalk)
+            m_planCost = m_tool == Tool::Road ? len * roadPlanPrice()
                                               : riverPrice(len, m_riverHalfWidth);
         }
     }
@@ -2294,7 +2294,7 @@ void BuildTools::setCursor(std::optional<glm::vec2> ground, float snapRadius) {
         std::vector<bool> sharp = m_sharp;
         pts.push_back(m_snap.point);
         sharp.push_back(false);
-        m_roadCheck = m_roads.checkRoad(pts, m_roadType, sharp, roadLanes(), m_roadSidewalk);
+        m_roadCheck = m_roads.checkRoad(pts, m_roadType, sharp, roadLanes(), roadSidewalk(), roadOneWay());
     }
     m_riverProblem.reset();
     if (m_tool == Tool::River && drawing()) {
@@ -2363,23 +2363,8 @@ void BuildTools::handleEvent(const SDL_Event& event) {
         switch (event.key.key) {
         case SDLK_1:
             if (m_tool == Tool::Road) {
-                // nochmal 1: Typ wechseln: Gasse, Straße, Hauptstraße, Straße/Hauptstraße mit Gehweg, Gehweg
-                {
-                    struct Kind {
-                        RoadType type;
-                        bool walk;
-                    };
-                    const Kind kinds[] = {{RoadType::Alley, false},  {RoadType::Street, false}, {RoadType::Avenue, false},
-                                          {RoadType::Street, true},  {RoadType::Avenue, true},  {RoadType::Footpath, false}};
-                    int cur = 0;
-                    for (int k = 0; k < 6; ++k) {
-                        if (kinds[k].type == m_roadType && kinds[k].walk == m_roadSidewalk) {
-                            cur = k;
-                        }
-                    }
-                    const Kind& nk = kinds[(cur + 1) % 6];
-                    setRoadType(nk.type, nk.walk);
-                }
+                // nochmal 1: Typ wechseln: Gasse, Straße, Hauptstraße, Gehweg
+                setRoadType(static_cast<RoadType>((static_cast<int>(m_roadType) + 1) % 4));
             } else {
                 setTool(Tool::Road);
             }
@@ -2826,12 +2811,12 @@ bool BuildTools::finish() {
     }
     if (m_tool == Tool::Road && m_points.size() >= 2) {
         // Nur gültige Straßen bauen (keine Überlagerung ohne Kreuzung)
-        const RoadNetwork::RoadCheck check = m_roads.checkRoad(m_points, m_roadType, m_sharp, roadLanes(), m_roadSidewalk);
+        const RoadNetwork::RoadCheck check = m_roads.checkRoad(m_points, m_roadType, m_sharp, roadLanes(), roadSidewalk(), roadOneWay());
         if (!check.ok) {
             m_roadCheck = check;
             return false;
         }
-        m_roads.addRoad(m_points, m_roadType, m_sharp, roadLanes(), m_roadSidewalk, roadOneWay());
+        m_roads.addRoad(m_points, m_roadType, m_sharp, roadLanes(), roadSidewalk(), roadOneWay(), true, m_roadSpeed);
         // Grundstücke, durch die die Straße läuft, in Teile schneiden
         m_lots.cutByRoad(samplePath(m_points, m_sharp, 2.0f), roadBuildWidth() * 0.5f, m_roads);
         m_lots.rebuildOutlines(m_roads);
@@ -2890,7 +2875,7 @@ bool BuildTools::afford(double cost, std::string* problem) {
         m_moneyProblem.clear();
         return true;
     }
-    m_moneyProblem = "Nicht genug Geld (kostet " + euro(cost) + ")";
+    m_moneyProblem = "Nicht genug Geld (kostet " + euro(cost * buildPriceFactor()) + ")";
     if (problem) {
         *problem = m_moneyProblem;
     }
@@ -2899,7 +2884,7 @@ bool BuildTools::afford(double cost, std::string* problem) {
 
 std::string BuildTools::problemText() const {
     if (drawing() && planTooExpensive()) {
-        return "Nicht genug Geld (kostet etwa " + euro(m_planCost) + ")";
+        return "Nicht genug Geld (kostet etwa " + euro(m_planCost * buildPriceFactor()) + ")";
     }
     if (m_tool == Tool::Road && drawing() && !m_roadCheck.ok) {
         return m_roadCheck.reason;
@@ -2935,9 +2920,13 @@ std::string BuildTools::statusText() const {
     return text;
 }
 
+double BuildTools::roadPlanPrice() const {
+    return roadPricePerMeter(m_roadType, roadLanes() * (roadOneWay() ? 0.5 : 1.0), roadSidewalk());
+}
+
 std::string BuildTools::roadKindName() const {
     std::string n = roadTypeName(m_roadType);
-    if (m_roadSidewalk) {
+    if (roadSidewalk()) {
         n += " mit Gehweg";
     }
     if (roadOneWay()) {
@@ -4043,7 +4032,7 @@ BuildTools::CirclePlan BuildTools::planCircle(CircleKind kind, glm::vec2 center,
         // Prüfen wie beim Straßen-Werkzeug: jeder Teil für sich gegen das bestehende Netz
         for (const std::vector<glm::vec2>& part : plan.roads) {
             const std::vector<bool> sharp(part.size(), false);
-            const RoadNetwork::RoadCheck check = m_roads.checkRoad(part, m_roadType, sharp, roadLanes(), m_roadSidewalk);
+            const RoadNetwork::RoadCheck check = m_roads.checkRoad(part, m_roadType, sharp, roadLanes(), roadSidewalk());
             if (!check.ok) {
                 plan.ok = false;
                 plan.problem = check.problem;
@@ -4073,7 +4062,7 @@ bool BuildTools::buildCircle(CircleKind kind, glm::vec2 center, float radius) {
         double cost = 0.0;
         for (const std::vector<glm::vec2>& part : plan.roads) {
             cost += polylineLength(samplePath(part, std::vector<bool>(part.size(), false), 2.0f)) *
-                    roadPricePerMeter(m_roadType, roadLanes(), m_roadSidewalk);
+                    roadPlanPrice();
         }
         if (!plan.plaza.empty()) {
             cost += estimateLot(plan.plaza, CivicType::None);
@@ -4086,7 +4075,7 @@ bool BuildTools::buildCircle(CircleKind kind, glm::vec2 center, float radius) {
         const std::vector<glm::vec2>& part = plan.roads[i];
         const std::vector<bool> sharp(part.size(), false);
         const bool ring = i < plan.ringParts && m_roadType != RoadType::Footpath; // Ring: Einbahn gegen den Uhrzeigersinn
-        m_roads.addRoad(part, m_roadType, sharp, roadLanes(), m_roadSidewalk, ring);
+        m_roads.addRoad(part, m_roadType, sharp, roadLanes(), roadSidewalk(), ring, false, m_roadSpeed);
         m_lots.cutByRoad(samplePath(part, sharp, 2.0f), roadBuildWidth() * 0.5f, m_roads);
     }
     if (plan.ringParts > 0) {
@@ -4135,9 +4124,33 @@ void BuildTools::clearTrafficSelection() {
     m_junctionDebug = false;
 }
 
-bool BuildTools::setSelectedRoadOneWay(bool oneWay) {
-    return m_roadSel != 0 && m_roads.setOneWay(m_roadSel, oneWay);
+void BuildTools::fitLotsToRoad(uint32_t edge) {
+    if (const RoadNetwork::Edge* e = m_roads.edge(edge)) {
+        const Polyline path = e->path;
+        m_lots.cutByRoad(path, RoadNetwork::outerWidth(*e) * 0.5f, m_roads);
+        m_lots.rebuildOutlines(m_roads);
+    }
 }
+
+bool BuildTools::setSelectedRoadOneWay(bool oneWay) {
+    if (m_roadSel == 0 || !m_roads.setOneWay(m_roadSel, oneWay)) {
+        return false;
+    }
+    fitLotsToRoad(m_roadSel);
+    return true;
+}
+
+bool BuildTools::setSelectedRoadSidewalk(bool on) {
+    const RoadNetwork::Edge* e = m_roadSel != 0 ? m_roads.edge(m_roadSel) : nullptr;
+    if (e == nullptr || (on && !afford(polylineLength(e->path) * (roadPricePerMeter(e->type, 1.0, true) - roadPricePerMeter(e->type, 1.0, false)))) ||
+        !m_roads.setSidewalk(m_roadSel, on)) {
+        return false;
+    }
+    fitLotsToRoad(m_roadSel);
+    return true;
+}
+
+bool BuildTools::setSelectedRoadSpeed(int kmh) { return m_roadSel != 0 && m_roads.setSpeed(m_roadSel, kmh); }
 
 bool BuildTools::setSelectedRoadUtility(uint8_t bit, bool on) {
     const RoadNetwork::Edge* e = m_roadSel != 0 ? m_roads.edge(m_roadSel) : nullptr;
@@ -4176,10 +4189,7 @@ bool BuildTools::setSelectedRoadLanes(int lanes) {
     if (m_roadSel == 0 || !m_roads.setLanes(m_roadSel, lanes)) {
         return false;
     }
-    // Breitere Straße: Grundstücke daneben zurückschneiden
-    if (const RoadNetwork::Edge* e = m_roads.edge(m_roadSel)) {
-        m_lots.cutByRoad(e->path, e->width * 0.5f, m_roads);
-    }
+    fitLotsToRoad(m_roadSel); // breiter: Grundstücke daneben zurückschneiden
     return true;
 }
 

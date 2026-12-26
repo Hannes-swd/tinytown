@@ -50,6 +50,7 @@ constexpr int kLineColors = 8;
 
 class Transit {
 public:
+    static inline float testDemand = 1.0f; // Test: so viel mal mehr Fahrgäste (auch Railway)
     // --- Haltestellen ---
     // Haltestelle an der Straße nahe p (Seite nach p). 0 = keine Autostraße in der Nähe / zu nah an einer anderen
     uint32_t addStop(const RoadNetwork& roads, glm::vec2 p);
@@ -71,6 +72,9 @@ public:
     // Busbahnhof in der Nähe von p (Grundstück), 0 = keiner
     static uint32_t depotAt(const LotCollection& lots, glm::vec2 p);
 
+    // Bewohner in Gehweite von p (grob aus Grundfläche x Geschosse, nach außen abnehmend); auch für Railway
+    static float residentsNear(const LotCollection& lots, glm::vec2 p, float radius);
+
     // --- Simulation ---
     void update(float dt, Traffic& traffic, const LotCollection& lots);
     // Einnahmen aus Fahrkarten seit dem letzten Abholen
@@ -79,6 +83,13 @@ public:
         m_income = 0.0;
         return v;
     }
+    // So viele steigen beim aktuellen Halt aus
+    float exiting(uint32_t bus) const {
+        const auto it = m_exiting.find(bus);
+        return it == m_exiting.end() ? 0.0f : it->second;
+    }
+    // Mitte des Wartehäuschens und Höhe der Wartefläche
+    static glm::vec3 shelterSpot(const RoadNetwork& roads, const LotCollection& lots, const TransitStop& s);
     double incomePerMinute() const { return m_incomePerMin; }
 
     // --- Anzeige ---
@@ -93,6 +104,7 @@ private:
     std::map<uint32_t, TransitStop> m_stops;
     std::map<uint32_t, TransitLine> m_lines;
     std::map<uint32_t, float> m_onboard; // Bus -> Fahrgäste an Bord
+    std::map<uint32_t, float> m_exiting; // Bus -> Aussteiger beim letzten Halt
     uint32_t m_nextId = 1;
     uint32_t m_version = 1;
     double m_income = 0.0;

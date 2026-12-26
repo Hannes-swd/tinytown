@@ -233,7 +233,7 @@ bool pay(double cost) {
     if (!g_budget || g_budget->canAfford(cost)) {
         return true;
     }
-    g_moneyFlash = "Nicht genug Geld: kostet " + euro(cost);
+    g_moneyFlash = "Nicht genug Geld: kostet " + euro(cost * buildPriceFactor());
     g_moneyFlashTime = ImGui::GetTime();
     return false;
 }
@@ -242,7 +242,7 @@ std::string costSuffix(double cost, bool approx = false) {
     if (!g_budget || g_budget->sandbox() || cost < 0.5) {
         return {};
     }
-    return std::string("  \xc2\xb7  ") + (approx ? "ca. " : "") + euro(cost);
+    return std::string("  \xc2\xb7  ") + (approx ? "ca. " : "") + euro(cost * buildPriceFactor());
 }
 
 // Farbe eines Werts 0..1: rot - gelb - grün (wie die Karte im Shader)
@@ -1497,7 +1497,152 @@ bool pillButton(const char* id, const char* text, bool on, float w, float h, con
     return pressed;
 }
 
+// Häkchen mit Beschriftung (abgerundete Fläche). true = angeklickt
+bool checkPill(const char* id, const char* text, bool on, float h, const char* tip, const char* detail, bool enabled = true) {
+    const float box = 18.0f;
+    const ImVec2 ts = ImGui::CalcTextSize(text);
+    const float w = 12.0f + box + 8.0f + ts.x + 14.0f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(w, h)) && enabled;
+    const bool hov = ImGui::IsItemHovered() && enabled;
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    d->AddRectFilled(p, ImVec2(p.x + w, p.y + h), ImGui::GetColorU32(hov ? kHover : kPaperDark), h * 0.3f);
+    const ImVec2 b(p.x + 12.0f, p.y + (h - box) * 0.5f);
+    const ImVec2 b2(b.x + box, b.y + box);
+    if (on && enabled) {
+        d->AddRectFilled(b, b2, ImGui::GetColorU32(kAccent), 5.0f);
+        const ImVec2 tick[3] = {{b.x + 4.0f, b.y + 9.5f}, {b.x + 7.6f, b.y + 13.0f}, {b.x + 14.0f, b.y + 5.5f}};
+        d->AddPolyline(tick, 3, IM_COL32(255, 255, 255, 255), 0, 2.2f);
+    } else {
+        d->AddRectFilled(b, b2, ImGui::GetColorU32(kPaper), 5.0f);
+        d->AddRect(b, b2, ImGui::GetColorU32(rgb(0.70f, 0.70f, 0.73f)), 5.0f, 0, 1.5f);
+    }
+    d->AddText(ImVec2(b2.x + 8.0f, p.y + (h - ts.y) * 0.5f),
+               ImGui::GetColorU32(enabled ? kInk : rgb(0.70f, 0.70f, 0.73f)), text);
+    if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+        tooltip(tip, detail);
+    }
+    if (pressed) {
+        playSfx(Sfx::Click);
+    }
+    return pressed;
+}
+
+struct DropItem {
+    int value;
+    std::string text;
+    const char* note = nullptr; // klein und grau rechts daneben
+};
+int g_openDrop = 0; // Test: diese Auswahlliste offen zeigen (1 = Spuren, 2 = Tempo)
+
+// Auswahlliste: "Name  Wert v", öffnet sich nach oben bzw. unten, je nach Platz. true = neuer Wert gewählt
+bool dropPill(const char* id, const char* name, const std::string& shown, const std::vector<DropItem>& items, int& value,
+              float h, const char* tip, const char* detail, bool enabled = true, int testId = -1) {
+    ImGui::PushID(id);
+    const ImVec2 ns = ImGui::CalcTextSize(name);
+    float widest = ImGui::CalcTextSize(shown.c_str()).x;
+    const float vw = widest;
+    const float w = 14.0f + ns.x + 8.0f + vw + 10.0f + 10.0f + 13.0f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool open = ImGui::IsPopupOpen("##list");
+    const bool pressed = ImGui::InvisibleButton("##drop", ImVec2(w, h)) && enabled;
+    const bool hov = ImGui::IsItemHovered() && enabled;
+    if (tip && !open && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+        tooltip(tip, detail);
+    }
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    d->AddRectFilled(p, ImVec2(p.x + w, p.y + h), ImGui::GetColorU32(open ? kAccentSoft : hov ? kHover : kPaperDark), h * 0.3f);
+    const float ty = p.y + (h - ns.y) * 0.5f;
+    d->AddText(ImVec2(p.x + 14.0f, ty), ImGui::GetColorU32(kMuted), name);
+    d->AddText(ImVec2(p.x + 14.0f + ns.x + 8.0f, ty), ImGui::GetColorU32(enabled ? kInk : kMuted), shown.c_str());
+    if (enabled) {
+        const ImVec2 c(p.x + w - 18.0f, p.y + h * 0.5f);
+        const float up = open ? -1.0f : 1.0f;
+        const ImVec2 arrow[3] = {{c.x - 4.5f, c.y - 2.2f * up}, {c.x, c.y + 2.6f * up}, {c.x + 4.5f, c.y - 2.2f * up}};
+        d->AddPolyline(arrow, 3, ImGui::GetColorU32(kInk), 0, 1.8f);
+    }
+    if (pressed || (testId > 0 && g_openDrop == testId && !open)) {
+        playSfx(Sfx::Click);
+        ImGui::OpenPopup("##list");
+    }
+    bool changed = false;
+    const float rowH = 34.0f;
+    const float listH = rowH * static_cast<float>(items.size()) + 12.0f;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const bool above = p.y + h + 6.0f + listH > vp->WorkPos.y + vp->WorkSize.y;
+    ImGui::SetNextWindowPos(ImVec2(p.x, above ? p.y - 6.0f : p.y + h + 6.0f), ImGuiCond_Always, ImVec2(0.0f, above ? 1.0f : 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 14.0f);
+    if (ImGui::BeginPopup("##list", ImGuiWindowFlags_NoMove)) {
+        float rowW = w - 12.0f;
+        for (const DropItem& it : items) {
+            const float note = it.note ? ImGui::CalcTextSize(it.note).x + 18.0f : 0.0f;
+            rowW = std::max(rowW, 12.0f + ImGui::CalcTextSize(it.text.c_str()).x + note + 40.0f);
+        }
+        ImDrawList* pd = ImGui::GetWindowDrawList();
+        for (size_t i = 0; i < items.size(); ++i) {
+            const DropItem& it = items[i];
+            const ImVec2 q = ImGui::GetCursorScreenPos();
+            ImGui::PushID(static_cast<int>(i));
+            const bool pick = ImGui::InvisibleButton("##row", ImVec2(rowW, rowH));
+            const bool over = ImGui::IsItemHovered();
+            ImGui::PopID();
+            const bool sel = it.value == value;
+            if (over || sel) {
+                pd->AddRectFilled(q, ImVec2(q.x + rowW, q.y + rowH), ImGui::GetColorU32(sel ? kAccentSoft : kPaperDark), 9.0f);
+            }
+            const float y = q.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f;
+            pd->AddText(ImVec2(q.x + 12.0f, y), ImGui::GetColorU32(kInk), it.text.c_str());
+            if (it.note) {
+                pd->AddText(ImVec2(q.x + 12.0f + ImGui::CalcTextSize(it.text.c_str()).x + 12.0f, y), ImGui::GetColorU32(kMuted), it.note);
+            }
+            if (sel) {
+                const ImVec2 c(q.x + rowW - 20.0f, q.y + rowH * 0.5f);
+                const ImVec2 tick[3] = {{c.x - 5.0f, c.y}, {c.x - 1.4f, c.y + 3.6f}, {c.x + 5.0f, c.y - 4.0f}};
+                pd->AddPolyline(tick, 3, ImGui::GetColorU32(kAccent), 0, 2.2f);
+            }
+            if (pick) {
+                changed = value != it.value;
+                value = it.value;
+                playSfx(Sfx::Click);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(3);
+    ImGui::PopID();
+    return changed;
+}
+
+// Spuren: je Richtung bzw. bei Einbahnstraßen alle zusammen
+bool laneDrop(RoadType type, bool oneWay, int& lanes, float h) {
+    std::vector<DropItem> items;
+    for (int n = 1; n <= maxLanes(type); ++n) {
+        items.push_back({n, std::to_string(n), oneWay ? "in Fahrtrichtung" : "je Richtung"});
+    }
+    return dropPill("lanes", "Spuren", std::to_string(lanes), items, lanes, h, oneWay ? "Spuren in Fahrtrichtung" : "Spuren je Richtung",
+                    maxLanes(type) > 1 ? "Mehr Spuren machen die Straße breiter und teurer" : "Gassen haben nur eine Spur",
+                    maxLanes(type) > 1, 1);
+}
+
+// Tempo: automatisch nach Art der Straße oder fest
+bool speedDrop(RoadType type, int& kmh, float h) {
+    static std::string autoNote;
+    autoNote = std::to_string(autoSpeed(type)) + " km/h";
+    std::vector<DropItem> items = {{0, "Automatisch", autoNote.c_str()}};
+    for (const int v : {20, 30, 40, 50, 70}) {
+        items.push_back({v, std::to_string(v) + " km/h"});
+    }
+    const std::string shown = kmh == 0 ? "Auto (" + std::to_string(autoSpeed(type)) + ")" : std::to_string(kmh);
+    return dropPill("speed", "Tempo", shown, items, kmh, h, "Höchstgeschwindigkeit",
+                    "Automatisch: Gasse 20, Straße 40, Hauptstraße 50 km/h\nIn Stadtteilen mit Tempo 30 gilt höchstens 30", true, 2);
+}
+
 } // namespace
+
+void Ui::debugOpenDrop(int which) { g_openDrop = which; }
 
 void Ui::buildTrafficPanel(BuildTools& tools) {
     Traffic* traffic = tools.traffic();
@@ -1542,40 +1687,47 @@ void Ui::buildTrafficPanel(BuildTools& tools) {
         std::snprintf(buf, sizeof(buf), "%.1f m breit", edge->width);
         hint(buf);
         ImGui::Spacing();
-        // Spuren als Symbole (1/2/3 je Richtung), daneben Einbahn an/aus und umdrehen
-        Row row;
-        row.gap = 6.0f;
-        const Icon laneIcons[3] = {Icon::Lanes1, Icon::Lanes2, Icon::Lanes3};
-        const char* laneTips[3] = {"1 Spur je Richtung", "2 Spuren je Richtung", "3 Spuren je Richtung"};
-        const int most = maxLanes(edge->type);
-        for (int n = 1; n <= 3; ++n) {
+        if (isCarRoad(edge->type)) {
+            constexpr float kPill = 38.0f;
+            Row row;
+            row.gap = 6.0f;
+            int lanes = RoadNetwork::lanesPerDirection(*edge);
+            int kmh = edge->speed;
+            const RoadType type = edge->type;
+            const bool walk = edge->sidewalk > 0.0f;
+            const bool oneWay = edge->oneWay;
             row.next();
-            ImGui::PushID(n);
-            if (panelButton("##lanes", laneIcons[n - 1], edge->lanes == n,
-                            edge->oneWay ? (n == 1 ? "2 Spuren in Fahrtrichtung"
-                                            : n == 2 ? "4 Spuren in Fahrtrichtung" : "6 Spuren in Fahrtrichtung")
-                                         : laneTips[n - 1],
-                            n <= most ? "Mehr Spuren machen die Straße breiter; Grundstücke daneben werden "
-                                        "zurückgeschnitten. Langsame Fahrzeuge werden links überholt."
-                                      : "Gassen haben nur eine Spur je Richtung",
-                            n <= most) &&
-                edge->lanes != n) {
-                tools.setSelectedRoadLanes(n);
+            const bool newLanes = laneDrop(type, oneWay, lanes, kPill);
+            row.next();
+            const bool newSpeed = speedDrop(type, kmh, kPill);
+            ImGui::Spacing();
+            Row checks;
+            checks.gap = 6.0f;
+            checks.next();
+            const bool flipWalk = checkPill("##walk", "Gehweg", walk, kPill, "Gehweg an beiden Seiten",
+                                            "Die Straße wird breiter; Grundstücke daneben werden zurückgeschnitten");
+            checks.next();
+            const bool flipOneWay = checkPill("##oneway", "Einbahn", oneWay, kPill, "Einbahnstraße", "Autos fahren nur noch in eine Richtung");
+            checks.next();
+            const bool flipDir = panelButton("##reverse", Icon::Reverse, false, "Richtung umdrehen",
+                                             "Autos fahren danach andersherum", oneWay, kPill);
+            // Erst am Ende ändern: edge zeigt danach evtl. auf eine andere Breite
+            if (newLanes) {
+                tools.setSelectedRoadLanes(lanes);
+            } else if (newSpeed) {
+                tools.setSelectedRoadSpeed(kmh);
+            } else if (flipWalk) {
+                tools.setSelectedRoadSidewalk(!walk);
+            } else if (flipOneWay) {
+                tools.setSelectedRoadOneWay(!oneWay);
+            } else if (flipDir) {
+                tools.reverseSelectedRoad();
             }
-            ImGui::PopID();
-        }
-        row.next();
-        vSeparator(kPanelBtn);
-        row.next();
-        if (panelButton("##oneway", Icon::OneWay, edge->oneWay, "Einbahnstraße",
-                        edge->oneWay ? "An: Pfeile auf der Fahrbahn zeigen die Richtung. Klick = wieder beide Richtungen"
-                                     : "Nur noch in eine Richtung befahrbar, alle Spuren zeigen in eine Richtung")) {
-            tools.setSelectedRoadOneWay(!edge->oneWay);
-        }
-        row.next();
-        if (panelButton("##reverse", Icon::Reverse, false, "Richtung umdrehen", "Autos fahren danach andersherum",
-                        edge->oneWay)) {
-            tools.reverseSelectedRoad();
+            edge = tools.roads().edge(road);
+            if (edge == nullptr) {
+                ImGui::End();
+                return;
+            }
         }
         // Leitungen entlang der Straße (Versorgung)
         ImGui::Spacing();
@@ -2368,49 +2520,49 @@ void Ui::buildMenu(BuildTools& tools, LotCollection& lots, bool& dreamStyle, Tim
     switch (m_tab) {
     case Tab::Transport: {
         const bool roadTool = tools.tool() == Tool::Road;
-        const RoadType types[] = {RoadType::Alley,  RoadType::Street, RoadType::Avenue,
-                                  RoadType::Street, RoadType::Avenue, RoadType::Footpath};
-        const bool walks[] = {false, false, false, true, true, false};
-        const Icon icons[] = {Icon::Alley, Icon::Street, Icon::Avenue, Icon::StreetWalk, Icon::AvenueWalk, Icon::Footpath};
-        const char* names[] = {"Gasse", "Straße", "Hauptstraße", "Straße mit Gehweg", "Hauptstraße mit Gehweg", "Gehweg"};
-        for (int i = 0; i < 6; ++i) {
+        // Vier Arten; alles Weitere (Gehweg, Tempo, Spuren, Einbahn) wird daneben eingestellt
+        const RoadType types[] = {RoadType::Alley, RoadType::Street, RoadType::Avenue, RoadType::Footpath};
+        const Icon icons[] = {Icon::Alley, Icon::Street, Icon::Avenue, Icon::Footpath};
+        const char* names[] = {"Gasse", "Straße", "Hauptstraße", "Fußweg"};
+        for (int i = 0; i < 4; ++i) {
             ImGui::PushID(i);
-            const char* help = i == 5 ? "Nur für Fußgänger, z. B. neben Straßen ohne Gehweg\nQuer über eine Straße "
+            const char* help = i == 3 ? "Nur für Fußgänger, z. B. neben Straßen ohne Gehweg\nQuer über eine Straße "
                                         "gezogen wird er zum Zebrastreifen (Autos warten)"
                                       : "Linksklick setzt Punkte\nEnter / Rechtsklick = fertig  ·  rastet an Straßen und "
                                         "Grundstücken ein";
-            if (tool("##road", icons[i], roadTool && tools.roadType() == types[i] && tools.roadSidewalk() == walks[i],
-                     names[i], help)) {
+            if (tool("##road", icons[i], roadTool && tools.roadType() == types[i], names[i], help)) {
                 use(Tool::Road);
-                tools.setRoadType(types[i], walks[i]);
+                tools.setRoadType(types[i]);
             }
             ImGui::PopID();
         }
-        // Spuren je Richtung für neue Straßen (Gasse immer eine)
-        if (roadTool && maxLanes(tools.roadType()) > 1) {
+        const bool circleTool = tools.tool() == Tool::Circle;
+        if (isCarRoad(tools.roadType())) {
             next();
             vSeparator(kToolSize);
             firstTool = true;
-            const char* laneNames[3] = {"1 Spur je Richtung", "2 Spuren je Richtung", "3 Spuren je Richtung"};
-            const Icon laneIcons[3] = {Icon::Lanes1, Icon::Lanes2, Icon::Lanes3};
-            for (int n = 1; n <= 3; ++n) {
-                ImGui::PushID(20 + n);
-                if (tool("##lanes", laneIcons[n - 1], tools.roadLanes() == n, laneNames[n - 1],
-                         "Für neue Straßen. Später ändern: Straße anklicken")) {
-                    tools.setRoadLanes(n);
-                }
-                ImGui::PopID();
+            next();
+            if (checkPill("##walk", "Gehweg", tools.roadSidewalk(), kToolSize, "Gehweg an beiden Seiten",
+                          "Für neue Straßen. Später ändern: Straße anklicken")) {
+                tools.setRoadSidewalk(!tools.roadSidewalk());
             }
-        }
-        // Einbahnstraße: Fahrtrichtung = Zeichenrichtung (Gasse, Straße, Hauptstraße, auch mit Gehweg)
-        if (roadTool && isCarRoad(tools.roadType())) {
+            if (!circleTool) { // Kreisverkehr ist immer Einbahn
+                next();
+                if (checkPill("##oneway", "Einbahn", tools.roadOneWay(), kToolSize, "Einbahnstraße",
+                              "Autos fahren nur in Zeichenrichtung (vom ersten zum letzten Punkt)\nSpäter: Straße anklicken = "
+                              "umdrehen oder ausschalten")) {
+                    tools.setRoadOneWay(!tools.roadOneWay());
+                }
+            }
             next();
-            vSeparator(kToolSize);
-            firstTool = true;
-            if (tool("##oneway", Icon::OneWay, tools.roadOneWay(), "Einbahnstraße",
-                     "Autos fahren nur in Zeichenrichtung (vom ersten zum letzten Punkt). Alle Spuren zeigen in eine "
-                     "Richtung. Später: Straße anklicken = umdrehen oder ausschalten")) {
-                tools.setRoadOneWay(!tools.roadOneWay());
+            int lanes = tools.roadLanes();
+            if (laneDrop(tools.roadType(), tools.roadOneWay(), lanes, kToolSize)) {
+                tools.setRoadLanes(lanes);
+            }
+            next();
+            int kmh = tools.roadSpeed();
+            if (speedDrop(tools.roadType(), kmh, kToolSize)) {
+                tools.setRoadSpeed(kmh);
             }
         }
         curveToggle();
@@ -3501,27 +3653,53 @@ void Ui::drawUtilities(const BuildTools& tools, const RoadNetwork& roads, const 
 // ---------------------------------------------------------------------------
 // Stadtwerte: Anzeige oben, Legende der Karte, Gesichter über Häusern
 // ---------------------------------------------------------------------------
-void Ui::drawWalkHud(bool lampOn, bool running, float windowW, float windowH) {
+void Ui::drawWalkHud(bool lampOn, bool running, const CarHud& car, float windowW, float windowH) {
     windowW /= m_uiScale; // vergrößerte Oberfläche: in logischen Punkten rechnen
     windowH /= m_uiScale;
     ImDrawList* draw = ImGui::GetForegroundDrawList();
     // Fadenkreuz: kleiner Punkt mit Ring
     const ImVec2 c(windowW * 0.5f, windowH * 0.5f);
-    draw->AddCircleFilled(c, 2.5f, IM_COL32(255, 255, 255, 220));
-    draw->AddCircle(c, 6.0f, IM_COL32(0, 0, 0, 90), 0, 1.5f);
+    if (!car.inside) {
+        draw->AddCircleFilled(c, 2.5f, IM_COL32(255, 255, 255, 220));
+        draw->AddCircle(c, 6.0f, IM_COL32(0, 0, 0, 90), 0, 1.5f);
+    }
+    // Kleine Karte mit Text (Meldung, Einsteigen, Tacho)
+    auto pill = [&](ImVec2 mid, Icon icon, const char* text, float alpha, bool strong) {
+        const ImVec2 ts = ImGui::CalcTextSize(text);
+        const float w = ts.x + 22.0f + 8.0f + 32.0f;
+        const ImVec2 a(mid.x - w * 0.5f, mid.y - 19.0f), b(mid.x + w * 0.5f, mid.y + 19.0f);
+        const int al = static_cast<int>(alpha * 235.0f);
+        draw->AddRectFilled(ImVec2(a.x, a.y + 3.0f), ImVec2(b.x, b.y + 3.0f), IM_COL32(0, 0, 0, static_cast<int>(alpha * 30.0f)), 19.0f);
+        draw->AddRectFilled(a, b, strong ? IM_COL32(240, 120, 90, al) : IM_COL32(255, 255, 255, al), 19.0f);
+        const ImU32 col = strong ? IM_COL32(255, 255, 255, static_cast<int>(alpha * 255.0f)) : IM_COL32(60, 60, 70, static_cast<int>(alpha * 255.0f));
+        drawIcon(draw, icon, ImVec2(a.x + 16.0f + 11.0f, mid.y), 22.0f, col);
+        draw->AddText(ImVec2(a.x + 16.0f + 30.0f, mid.y - ts.y * 0.5f), col, text);
+    };
+    if (car.canEnter) {
+        pill(ImVec2(c.x, windowH - 92.0f), Icon::CarDoor, "E", 1.0f, true);
+    }
+    if (car.driving) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%.0f km/h", car.kmh);
+        pill(ImVec2(c.x, windowH - 92.0f), Icon::Fast, buf, 1.0f, false);
+    }
+    if (car.note && car.noteAlpha > 0.01f) {
+        pill(ImVec2(c.x, 60.0f), Icon::Car, car.note, std::min(1.0f, car.noteAlpha), false);
+    }
     // Tastenhinweise unten: Symbol + Taste
     struct Hint {
         Icon icon;
         const char* key;
         bool on;
     };
-    const Hint hints[] = {
-        {Icon::Walk, "W A S D", false},
-        {Icon::Fast, "Shift", running},
-        {Icon::Up, "Leertaste", false},
-        {Icon::Lamp, "L", lampOn},
-        {Icon::Close, "G / Esc", false},
-    };
+    std::vector<Hint> hints;
+    if (car.inside) {
+        hints = {{Icon::SteeringWheel, "W A S D", false}, {Icon::Pause, "Leertaste", false}, {Icon::Mouse, "Maus", false},
+                 {Icon::CarDoor, "E", false}, {Icon::Close, "G / Esc", false}};
+    } else {
+        hints = {{Icon::Walk, "W A S D", false}, {Icon::Fast, "Shift", running}, {Icon::Up, "Leertaste", false},
+                 {Icon::Lamp, "L", lampOn}, {Icon::Car, "C", false}, {Icon::Close, "G / Esc", false}};
+    }
     const float iconSize = 22.0f;
     const float gap = 18.0f;
     float width = 0.0f;
@@ -3665,6 +3843,11 @@ void Ui::drawCityStats(const Camera& camera, float windowW, float windowH) {
         } else {
             tip += "\n\nBauen kostet Geld: Straßen, Grundstücke, Häuser, Ausbau,\nöffentliche Gebäude, Leitungen, Anbauten, Bäume ...\n"
                    "Abreißen: die Hälfte kommt zurück, der Bagger kostet " + euro(kDemolishFee) + ".";
+            if (s.startHelp() > 0.01f) {
+                tip += "\n\nStarthilfe: Bauen ist gerade " + std::to_string(static_cast<int>(std::lround((1.0 - s.priceFactor()) * 100.0))) +
+                       " % günstiger, und das Land zahlt\neinen Teil des Unterhalts. Sie läuft bis " +
+                       std::to_string(static_cast<int>(CityStats::kHelpEnd)) + " Einwohner langsam aus.";
+            }
             tip += "\n\nFürs Bauen ausgegeben: " + euro(s.spent());
         }
         tip += "\nInsgesamt an Steuern eingenommen: " + euro(s.earned());
@@ -4110,6 +4293,9 @@ void Ui::drawBudgetWindow() {
     row("Steuern Einwohner", b.residential, false);
     row("Steuern Läden und Büros", b.commercial, false);
     row("Steuern Industrie", b.industrial, false);
+    if (b.aid > 0.5) {
+        row("Starthilfe", b.aid, false);
+    }
     if (b.trade > 0.5) {
         row("Handel und Touristen", b.trade, false);
     }
@@ -4149,11 +4335,12 @@ void Ui::drawBudgetWindow() {
     }
     hint("Über 9 % bringt mehr Geld, macht die Leute aber unzufrieden.");
     ImGui::Spacing();
-    label("Kredite (10 % Zinsen, Raten über 40 Spielminuten)");
+    label("Kredite (10 % Zinsen)");
+    hint("Die Raten sind nie höher als ein Viertel der Einnahmen.");
     const std::vector<CityStats::Loan>& loans = s.loans();
     for (size_t i = 0; i < loans.size(); ++i) {
         ImGui::PushID(static_cast<int>(i));
-        const std::string txt = euro(loans[i].amount) + ": noch " + euro(loans[i].remaining) + " (" + euro(loans[i].perMinute) + "/min)";
+        const std::string txt = euro(loans[i].amount) + ": noch " + euro(loans[i].remaining) + " (" + euro(loans[i].perMinute * s.loanScale()) + "/min)";
         ImGui::TextUnformatted(txt.c_str());
         ImGui::SameLine(right - 110.0f);
         if (ImGui::SmallButton("Zurückzahlen") && !s.repayLoan(i)) {

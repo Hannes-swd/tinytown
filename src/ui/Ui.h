@@ -38,6 +38,7 @@ ImFont* uiTitleFont();
 // mit Tabs (Transport, Gebäude, Natur, Abreißen, Ansicht).
 class Ui {
 public:
+    static void debugOpenDrop(int which); // Test: Auswahlliste im Straßenmenü offen zeigen (1 Spuren, 2 Tempo)
     Ui(SDL_Window* window, VulkanContext& ctx, VkFormat depthFormat);
     ~Ui();
 
@@ -145,7 +146,14 @@ public:
         return r;
     }
     // Anzeige im Ego-Modus statt des Baumenüs: Fadenkreuz und Tastenhinweise
-    void drawWalkHud(bool lampOn, bool running, float windowW, float windowH);
+    // Eigenes Auto im Ego-Modus: steht eins da, ist man an der Tür, sitzt man drin?
+    struct CarHud {
+        bool present = false, canEnter = false, inside = false, driving = false;
+        float kmh = 0.0f;
+        const char* note = nullptr; // kurze Meldung (z. B. Modellname)
+        float noteAlpha = 0.0f;
+    };
+    void drawWalkHud(bool lampOn, bool running, const CarHud& car, float windowW, float windowH);
 
 private:
     enum class Tab { Transport, Buildings, Civic, Utility, Nature, Terrain, Water, Demolish, View, Maps, Parks, Districts, Transit };

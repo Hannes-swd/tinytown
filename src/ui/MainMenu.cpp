@@ -107,8 +107,9 @@ bool sliderRow(const char* id, Icon icon, const char* title, const char* detail,
 void refreshSaves() { g_saves = listSaves(); }
 
 const SaveInfo* continueSave(const Settings& s) {
+    // g_saves ist nach Zeit sortiert: der neuere von Spielstand und "(Auto)" gewinnt
     for (const SaveInfo& i : g_saves) {
-        if (i.valid && i.name == s.lastSave) {
+        if (i.valid && !s.lastSave.empty() && (i.name == s.lastSave || i.name == autoSaveName(s.lastSave))) {
             return &i;
         }
     }
@@ -205,13 +206,13 @@ MainMenu::Action MainMenu::draw(SDL_Window* window, Settings& settings, bool& se
     }
     if (pause) {
         if (button("##home", Icon::Home, m_confirm == Confirm::ToMainMenu, kBig, "Hauptmenü",
-                   "Zurück zum Startbildschirm. Nicht Gespeichertes geht verloren")) {
+                   "Zurück zum Startbildschirm. Die Stadt wird vorher automatisch gesichert")) {
             m_confirm = m_confirm == Confirm::ToMainMenu ? Confirm::None : Confirm::ToMainMenu;
             m_page = Page::Root;
         }
     }
     if (button("##quit", Icon::Power, m_confirm == Confirm::Quit, kBig, "Beenden",
-               pause ? "Spiel beenden. Nicht Gespeichertes geht verloren" : "Spiel beenden")) {
+               pause ? "Spiel beenden. Die Stadt wird vorher automatisch gesichert" : "Spiel beenden")) {
         if (pause) {
             m_confirm = m_confirm == Confirm::Quit ? Confirm::None : Confirm::Quit;
             m_page = Page::Root;
@@ -274,7 +275,7 @@ MainMenu::Action MainMenu::draw(SDL_Window* window, Settings& settings, bool& se
             ImGui::SetCursorPosY(rowY + rowH + 10.0f);
             return clicked;
         };
-        if (option("##budget", Icon::Coin, !m_sandbox, "Mit Startbudget", "50.000 \xe2\x82\xac, Bauen kostet Geld")) {
+        if (option("##budget", Icon::Coin, !m_sandbox, "Mit Startbudget", "50.000 \xe2\x82\xac, am Anfang ist Bauen halb so teuer")) {
             m_sandbox = false;
         }
         if (option("##sandbox", Icon::NewCity, m_sandbox, "Sandkasten", "Unbegrenztes Geld, alles gratis")) {

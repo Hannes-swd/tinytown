@@ -94,10 +94,13 @@ public:
 
     // Ändert sich, wenn sich Versorgung (Strom an/aus) ändert: Lichter neu hochladen
     uint32_t statusVersion() const { return m_statusVersion; }
-    // Ändert sich, wenn Masten/Kanaldeckel/Müllberge neu gebaut werden müssen
+    // Ändert sich, wenn die Müllberge neu gebaut werden müssen
     uint32_t meshVersion() const { return m_meshVersion; }
-    // Masten mit Kabeln, Kanaldeckel, Hydranten, Müllberge
-    MeshData buildMesh(const RoadNetwork& roads, const LotCollection& lots) const;
+    // Müllberge vor den Häusern (klein, ändert sich oft: eigenes Mesh)
+    MeshData buildPiles(const LotCollection& lots) const;
+    // Masten mit Kabeln, Kanaldeckel, Hydranten: hängt nur an Straßen, Leitungen, Bodenhöhe und Haltestellen
+    // keepFree: Wartehäuschen, denen Masten und Hydranten ausweichen
+    MeshData buildMesh(const RoadNetwork& roads, const LotCollection& lots, const std::vector<glm::vec2>& keepFree = {}) const;
 
     // Test: Müll füllt sich f-mal so schnell
     void setGarbageRate(float f) { m_garbageRate = f; }

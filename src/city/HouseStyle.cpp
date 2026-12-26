@@ -362,16 +362,19 @@ const std::vector<Palette>& builtinPalettes() {
         };
         for (const VehicleVariant& v : vv) {
             Palette c = base(v.name, v.family);
-            c.set(Role::Paint, v.paint).set(Role::Roof, v.roof ? v.roof : v.paint)
+            // Dachlack ohne Schnee (Schornstein), die Schneedecke liegt als eigenes Teil darauf (Dach)
+            c.set(Role::Paint, v.paint).set(Role::Chimney, v.roof ? v.roof : v.paint).set(Role::Roof, "#f2f4f7")
                 .set(Role::Accent, v.accent ? v.accent : "#2a2b2e").set(Role::Box, v.box ? v.box : v.paint)
                 .set(Role::Sign, v.sign ? v.sign : "#f6d860")
                 .set(Role::Glass, "#2a3440").set(Role::Metal, "#c3c7cc").set(Role::Frame, "#b4b8be")
                 .set(Role::Plinth, "#3b3532").set(Role::Lamp, "#fff4dc").set(Role::TailLight, "#c8141c")
                 .set(Role::Tyre, "#1c1c1f").set(Role::Wall, "#ecebe4").set(Role::Door, "#1f4fd0")
                 .set(Role::Shutter, "#b8bcc2");
-            c.surface(Role::Paint, Material::CarPaint).surface(Role::Roof, Material::Paint)
+            c.surface(Role::Paint, Material::CarPaint).surface(Role::Chimney, Material::CarPaint)
+                .surface(Role::Roof, Material::Snow)
                 .surface(Role::Accent, Material::CarPaint).surface(Role::Box, Material::Paint)
-                .surface(Role::Frame, Material::Metal).surface(Role::Plinth, Material::None)
+                .surface(Role::Frame, Material::CarPaint)
+                .surface(Role::Tyre, Material::None).inside(Role::Tyre).surface(Role::Metal, Material::CarPaint).surface(Role::Plinth, Material::None) // keine Schneewehen an Rädern
                 .surface(Role::Sign, Material::Emissive).surface(Role::Wall, Material::Paint)
                 .surface(Role::Door, Material::Glass).surface(Role::Shutter, Material::Metal);
             list.push_back(c);

@@ -217,11 +217,12 @@ void Audio::play(Sfx sfx, float gain, float pan, float pitch) {
     m_voices.push_back(v);
 }
 
-void Audio::setLayer(Layer layer, float gain, float pan) {
+void Audio::setLayer(Layer layer, float gain, float pan, float rate) {
     std::lock_guard lock(m_mutex);
     LoopState& s = m_loopState[static_cast<size_t>(layer)];
     s.target = std::clamp(gain, 0.0f, 1.5f);
     s.targetPan = std::clamp(pan, -1.0f, 1.0f);
+    s.targetRate = std::clamp(rate, 0.25f, 4.0f);
 }
 
 void Audio::callback(void* user, SDL_AudioStream* stream, int additional, int /*total*/) {
@@ -271,6 +272,8 @@ void Audio::mix(float* out, int frames) {
         const float p0 = s.pan;
         s.gain += (s.target - s.gain) * smooth;
         s.pan += (s.targetPan - s.pan) * smooth;
+        const float r0 = s.rate;
+        s.rate += (s.targetRate - s.rate) * smooth;
         if (d.empty() || (g0 < 1e-4f && s.gain < 1e-4f)) {
             continue;
         }
@@ -278,9 +281,12 @@ void Audio::mix(float* out, int frames) {
             const float f = static_cast<float>(i) / static_cast<float>(frames);
             const float g = (g0 + (s.gain - g0) * f) * amb;
             const float p = p0 + (s.pan - p0) * f;
-            const float x = d[s.pos] * g;
-            if (++s.pos >= d.size()) {
-                s.pos = 0;
+            const size_t k = std::min(static_cast<size_t>(s.pos), d.size() - 1);
+            const float fr = static_cast<float>(s.pos - static_cast<double>(k));
+            const float x = (d[k] + (d[k + 1 < d.size() ? k + 1 : 0] - d[k]) * fr) * g;
+            s.pos += r0 + (s.rate - r0) * f;
+            if (s.pos >= static_cast<double>(d.size())) {
+                s.pos -= static_cast<double>(d.size());
             }
             out[i * 2] += x * std::sqrt(0.5f * (1.0f - p));
             out[i * 2 + 1] += x * std::sqrt(0.5f * (1.0f + p));

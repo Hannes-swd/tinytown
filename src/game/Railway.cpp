@@ -4,6 +4,7 @@
 #include "city/Lots.h"
 #include "city/RoadNetwork.h"
 #include "city/Terrain.h"
+#include "game/MeshParts.h"
 #include "game/Transit.h"
 #include "game/VehicleCatalog.h"
 #include "geometry/Polygon.h"
@@ -23,7 +24,8 @@ constexpr float kLocoLen = 12.0f;
 constexpr float kCoachLen = 14.0f;
 constexpr int kCoaches = 2;
 constexpr float kGap = 0.6f;
-constexpr float kTrainLen = kLocoLen + kCoaches * (kCoachLen + kGap);
+// Lok an beiden Enden (Pendelzug): am Endbahnhof fährt einfach die andere Lok voraus
+constexpr float kTrainLen = 2.0f * kLocoLen + kGap + kCoaches * (kCoachLen + kGap);
 constexpr float kMaxSpeed = 14.0f;     // m/s (~50 km/h in der Stadt)
 constexpr float kAccel = 0.7f;
 constexpr float kBrake = 0.9f;
@@ -95,6 +97,24 @@ void append(Polyline& out, const Polyline& add) {
 } // namespace
 
 float Railway::ground(glm::vec2 p) const { return m_terrain ? m_terrain->heightAt(p) : 0.0f; }
+
+float Railway::railTop(glm::vec2 p, glm::vec2 dir) const {
+    const float here = ground(p);
+    float top = here;
+    for (float s = 1.0f; s <= 32.0f; s += 1.0f) { // vor einer Geländestufe steigt der Damm rechtzeitig an
+        top = std::max({top, ground(p + dir * s) - 0.11f * s, ground(p - dir * s) - 0.11f * s});
+    }
+    float y = top + kRailY - 0.06f;
+    for (const RailCrossing& c : m_crossings) {
+        constexpr float kRamp = 22.0f; // Länge der Rampe neben der Straße
+        const float t = std::clamp((glm::distance(c.pos, p) - c.half - 2.0f) / kRamp, 0.0f, 1.0f);
+        y = glm::mix(c.y, y, t * t * (3.0f - 2.0f * t));
+        if (t > 0.0f) {
+            y = std::max(y, here + 0.05f); // nie im Hang verschwinden
+        }
+    }
+    return y;
+}
 
 // ---------------------------------------------------------------------------
 // Gleise
@@ -398,6 +418,29 @@ bool Railway::removeLine(uint32_t id) {
 
 int Railway::trainsOn(uint32_t line) const { return m_trains.count(line) != 0 ? 1 : 0; }
 
+Polyline Railway::beyond(glm::vec2 from, glm::vec2 dir) const {
+    const RailTrack* best = nullptr;
+    float s = 0.0f;
+    float bd = 3.0f;
+    for (const auto& [id, t] : m_tracks) {
+        const ClosestPoint cp = closestPointOnPolyline(t.path, from);
+        if (cp.distance < bd) {
+            bd = cp.distance;
+            best = &t;
+            s = cp.arcLength;
+        }
+    }
+    if (best == nullptr) {
+        return {};
+    }
+    glm::vec2 p;
+    glm::vec2 d;
+    pointAt(best->path, s, p, d);
+    const float len = polylineLength(best->path);
+    const float to = glm::dot(d, dir) > 0.0f ? std::min(len, s + kTrainLen * 0.5f) : std::max(0.0f, s - kTrainLen * 0.5f);
+    return std::abs(to - s) < 0.5f ? Polyline{} : piece(best->path, s, to);
+}
+
 bool Railway::buildTrainPath(const LotCollection& lots, const TrainLine& line, Train& t) const {
     std::vector<glm::vec2> pts;
     for (uint32_t s : line.stations) {
@@ -418,7 +461,23 @@ bool Railway::buildTrainPath(const LotCollection& lots, const TrainLine& line, T
         append(t.path, leg);
         t.stops.push_back(polylineLength(t.path));
     }
-    return t.path.size() >= 2 && t.stops.back() > kTrainLen + 5.0f;
+    if (t.path.size() < 2) {
+        return false;
+    }
+    // Gleis geht hinter dem Endbahnhof weiter: bis zur halben Zuglänge mitnehmen, damit der Zug mittig am Bahnsteig hält
+    const Polyline before = beyond(t.path[0], t.path[0] - t.path[1]);
+    const Polyline after = beyond(t.path.back(), t.path.back() - t.path[t.path.size() - 2]);
+    if (before.size() >= 2) {
+        const float extra = polylineLength(before);
+        Polyline full(before.rbegin(), before.rend());
+        append(full, t.path);
+        t.path = std::move(full);
+        for (float& s : t.stops) {
+            s += extra;
+        }
+    }
+    append(t.path, after);
+    return polylineLength(t.path) > kTrainLen + 5.0f;
 }
 
 void Railway::restore(std::map<uint32_t, RailTrack> tracks, std::map<uint32_t, TrainLine> lines) {
@@ -458,6 +517,7 @@ void Railway::rebuildCrossings(const RoadNetwork& roads) {
                     c.along = glm::normalize(e.path[j + 1] - e.path[j]);
                     c.rail = glm::normalize(t.path[i + 1] - t.path[i]);
                     c.half = e.width * 0.5f;
+                    c.y = roads.heightOnEdge(eid, closestPointOnPolyline(e.path, c.pos).arcLength) + RoadNetwork::kRoadHeight;
                     bool dup = false;
                     for (const RailCrossing& o : m_crossings) {
                         dup = dup || glm::distance(o.pos, c.pos) < 3.0f;
@@ -479,6 +539,7 @@ void Railway::update(float dt, const LotCollection& lots, const RoadNetwork& roa
     if (key != m_crossingsFor) {
         m_crossingsFor = key;
         rebuildCrossings(roads);
+        ++m_crossingsVersion;
         std::vector<Traffic::Barrier> bars;
         for (const RailCrossing& c : m_crossings) {
             bars.push_back({c.edge, c.pos, 3.5f});
@@ -498,20 +559,8 @@ void Railway::update(float dt, const LotCollection& lots, const RoadNetwork& roa
                 if (!stop || m_demand.count(sid) != 0) {
                     continue;
                 }
-                float people = 0.0f;
-                for (const auto& [id, lot] : lots.lots()) {
-                    if (lot.civic != CivicType::None) {
-                        continue;
-                    }
-                    for (const LotLayout::House& h : lot.layout.houses) {
-                        const float d = glm::distance(h.center, *stop);
-                        if (d < kStationRadius) {
-                            const float residents = 4.0f * h.halfSize.x * h.halfSize.y * static_cast<float>(h.floors) / 35.0f;
-                            people += residents * (1.0f - d / kStationRadius);
-                        }
-                    }
-                }
-                m_demand[sid] = people * 0.025f;
+                const float people = Transit::residentsNear(lots, *stop, kStationRadius);
+                m_demand[sid] = people * 0.025f * Transit::testDemand;
             }
         }
     }
@@ -541,7 +590,7 @@ void Railway::update(float dt, const LotCollection& lots, const RoadNetwork& roa
         if (t.path.size() < 2) {
             continue;
         }
-        const float len = t.stops.back();
+        const float len = polylineLength(t.path);
         const int n = static_cast<int>(t.stops.size());
         // Ziel der Zugspitze: Zug mittig am Bahnsteig, aber ganz auf der Strecke
         float target = t.stops[static_cast<size_t>(t.nextStop)] + static_cast<float>(t.dir) * kTrainLen * 0.5f;
@@ -573,6 +622,7 @@ void Railway::update(float dt, const LotCollection& lots, const RoadNetwork& roa
             }
             // Fahrgäste
             const uint32_t sid = line.stations[static_cast<size_t>(t.nextStop)];
+            t.exits = t.onboard * 0.5f;
             t.onboard *= 0.5f;
             float& wait = m_waiting[sid];
             const float board = std::floor(std::min(wait, kSeats - t.onboard));
@@ -614,6 +664,20 @@ void Railway::update(float dt, const LotCollection& lots, const RoadNetwork& roa
     traffic.setBarrierClosed(std::move(closed));
 }
 
+std::vector<std::pair<uint32_t, float>> Railway::waitingAt() const {
+    std::vector<std::pair<uint32_t, float>> out;
+    for (const auto& [sid, perMin] : m_demand) {
+        const auto it = m_waiting.find(sid);
+        out.emplace_back(sid, it == m_waiting.end() ? 0.0f : it->second);
+    }
+    return out;
+}
+
+float Railway::exiting(uint32_t viewId) const {
+    const auto it = m_trains.find((viewId - kCoachId) / 8u);
+    return it == m_trains.end() ? 0.0f : it->second.exits / static_cast<float>(kCoaches);
+}
+
 void Railway::appendViews(std::vector<VehicleView>& out) const {
     static const int loco = vehicleModelIndex("train_loco");
     static const int coach = vehicleModelIndex("train_coach");
@@ -626,8 +690,9 @@ void Railway::appendViews(std::vector<VehicleView>& out) const {
         // Wagen von der Lok (Ende in +Richtung der Strecke = dort, wo dir=+1 hinfährt) aus
         const float head = t.dir > 0 ? t.s : t.s + kTrainLen; // vorderes Ende in Streckenrichtung
         float s = head;
-        for (int k = 0; k <= kCoaches; ++k) {
-            const float l = k == 0 ? kLocoLen : kCoachLen;
+        for (int k = 0; k <= kCoaches + 1; ++k) {
+            const bool isLoco = k == 0 || k == kCoaches + 1;
+            const float l = isLoco ? kLocoLen : kCoachLen;
             glm::vec2 pf;
             glm::vec2 pb;
             glm::vec2 d;
@@ -636,10 +701,17 @@ void Railway::appendViews(std::vector<VehicleView>& out) const {
             glm::vec2 fwd = pf - pb;
             fwd = glm::length(fwd) > 1e-3f ? glm::normalize(fwd) : d;
             const glm::vec2 c = (pf + pb) * 0.5f;
-            const float y = ground(c) + kRailY;
+            if (k == kCoaches + 1) { // die zweite Lok schaut in die Gegenrichtung
+                std::swap(pf, pb);
+                fwd = -fwd;
+            }
+            const float yf = railTop(pf, fwd) + 0.06f; // Wagen neigt sich mit dem Gleis (Rampen am Bahnübergang)
+            const float yb = railTop(pb, fwd) + 0.06f;
+            const float y = (yf + yb) * 0.5f;
             VehicleView v;
             v.kind = VehicleKind::Bus;
-            v.model = k == 0 ? loco : coach;
+            v.model = isLoco ? loco : coach;
+            v.parked = isLoco && (k == 0) != (t.dir > 0); // hintere Lok: Licht aus
             v.palette = pal;
             v.length = l;
             v.width = 2.8f;
@@ -649,16 +721,17 @@ void Railway::appendViews(std::vector<VehicleView>& out) const {
             v.right = -r;
             glm::mat4 m(1.0f);
             m[0] = glm::vec4(glm::cross(glm::vec3(0, 1, 0), f), 0.0f);
-            m[1] = glm::vec4(0, 1, 0, 0);
-            m[2] = glm::vec4(f, 0.0f);
+            const glm::vec3 slope = glm::normalize(f + glm::vec3(0.0f, (yf - yb) / std::max(1.0f, glm::distance(pf, pb)), 0.0f));
+            m[1] = glm::vec4(glm::cross(slope, glm::vec3(m[0])), 0.0f);
+            m[2] = glm::vec4(slope, 0.0f);
             m[3] = glm::vec4(c.x, y, c.y, 1.0f);
             v.transform = m;
             v.speed = t.v;
-            if (k > 0 && t.dwell > 0.0f) { // Türen zum Bahnsteig hin
+            if (!isLoco && t.dwell > 0.0f) { // Türen zum Bahnsteig hin
                 v.doorsOpen = std::clamp(std::min((kDwell - t.dwell) / 1.2f, t.dwell / 1.2f), 0.0f, 1.0f);
                 v.doorSide = glm::dot(t.doorTo - c, glm::vec2(m[0].x, m[0].z)) >= 0.0f ? 1.0f : -1.0f;
             }
-            v.id = 0x7f000000u + lid * 8u + static_cast<uint32_t>(k);
+            v.id = kCoachId + lid * 8u + static_cast<uint32_t>(k);
             out.push_back(v);
             s -= l + kGap;
         }
@@ -668,10 +741,88 @@ void Railway::appendViews(std::vector<VehicleView>& out) const {
 // ---------------------------------------------------------------------------
 // Anzeige: Gleise (Schotter, Schwellen, Schienen), Bahnübergänge mit Schranken
 // ---------------------------------------------------------------------------
-MeshData Railway::buildMesh(const RoadNetwork& roads) const {
+MeshData Railway::buildMesh() const {
     MeshData mesh;
     const glm::vec3 ballast(0.48f, 0.45f, 0.42f);
     const glm::vec3 sleeper(0.32f, 0.24f, 0.18f);
+    const glm::vec3 steel(0.45f, 0.46f, 0.48f);
+    auto onRoad = [&](glm::vec2 p) {
+        for (const RailCrossing& c : m_crossings) {
+            if (glm::distance(c.pos, p) < c.half + 1.5f) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const auto& [id, t] : m_tracks) {
+        // in kurze Stücke teilen: Höhe und Bahnübergang werden je Stück bestimmt
+        Polyline fine;
+        for (size_t i = 0; i + 1 < t.path.size(); ++i) {
+            const int n = std::max(1, static_cast<int>(std::ceil(glm::distance(t.path[i], t.path[i + 1]) / 1.4f)));
+            for (int k = 0; k < n; ++k) {
+                fine.push_back(glm::mix(t.path[i], t.path[i + 1], static_cast<float>(k) / static_cast<float>(n)));
+            }
+        }
+        if (!t.path.empty()) {
+            fine.push_back(t.path.back());
+        }
+        for (size_t i = 0; i + 1 < fine.size(); ++i) {
+            const glm::vec2 a = fine[i];
+            const glm::vec2 b = fine[i + 1];
+            const float d = glm::distance(a, b);
+            if (d < 0.01f) {
+                continue;
+            }
+            const glm::vec2 dir = (b - a) / d;
+            const glm::vec2 m = (a + b) * 0.5f;
+            const float g = ground(m);
+            const bool road = onRoad(m);
+            const float yTop = railTop(m, dir);
+            const float ya = railTop(a, dir);
+            const float yb = railTop(b, dir);
+            const glm::vec2 r = rightOf(dir);
+            const glm::vec3 side(r.x, 0.0f, r.y);
+            const auto at = [&](glm::vec2 p, float h) { // Höhe folgt der Steigung des Stücks
+                return glm::vec3(p.x, glm::mix(ya, yb, std::clamp(glm::dot(p - a, dir) / d, 0.0f, 1.0f)) + h, p.y);
+            };
+            if (!road) {
+                // Schotterbett: Damm mit schrägen Flanken, oben Schwellen, die nur halb herausschauen
+                const float base = std::min(g - yTop - 0.08f, -0.06f);
+                parts::extrude(mesh, {{-1.55f + base * 0.8f, base}, {1.55f - base * 0.8f, base}, {1.55f, -0.02f}, {1.35f, 0.0f}, {-1.35f, 0.0f}, {-1.55f, -0.02f}},
+                               at(a - dir * 0.05f, 0.0f), at(b + dir * 0.05f, 0.0f), side, ballast, Material::CarPaint, false);
+                const int sleepers = std::max(1, static_cast<int>(std::lround(d / 0.65f)));
+                for (int k = 0; k < sleepers; ++k) {
+                    const glm::vec2 q = a + dir * (d * (static_cast<float>(k) + 0.5f) / static_cast<float>(sleepers));
+                    parts::extrude(mesh, {{-0.13f, -0.06f}, {0.13f, -0.06f}, {0.10f, 0.045f}, {-0.10f, 0.045f}}, at(q - r * 1.28f, 0.0f), at(q + r * 1.28f, 0.0f),
+                                   glm::vec3(dir.x, 0.0f, dir.y), sleeper, Material::CarPaint);
+                    for (float s : {-0.72f, 0.72f}) { // Schienenbefestigung
+                        addOriented(mesh, q + r * s, dir, {0.16f, 0.035f, 0.26f}, yTop + 0.04f, steel * 0.55f, Material::CarPaint);
+                    }
+                }
+            } else {
+                // Übergang: Gummiplatten zwischen und neben den Schienen
+                addOriented(mesh, m, dir, {d + 0.05f, 0.05f, 1.24f}, yTop + 0.035f, glm::vec3(0.17f, 0.17f, 0.18f), Material::CarPaint);
+                for (float s : {-1.18f, 1.18f}) {
+                    addOriented(mesh, m + r * s, dir, {d + 0.05f, 0.05f, 0.72f}, yTop + 0.035f, glm::vec3(0.17f, 0.17f, 0.18f), Material::CarPaint);
+                }
+            }
+            // Schiene: breiter Fuß, Steg, blanker Kopf
+            for (float s : {-0.72f, 0.72f}) {
+                const glm::vec2 e = dir * 0.025f;
+                parts::extrude(mesh, {{-0.075f, 0.0f}, {0.075f, 0.0f}, {0.02f, 0.03f}, {-0.02f, 0.03f}}, at(a + r * s - e, 0.045f), at(b + r * s + e, 0.045f), side,
+                               steel * 0.6f, Material::CarPaint, false);
+                addOriented(mesh, m + r * s, dir, {d + 0.05f, 0.06f, 0.028f}, yTop + 0.06f, steel * 0.6f, Material::CarPaint);
+                parts::extrude(mesh, {{-0.036f, -0.025f}, {0.036f, -0.025f}, {0.036f, 0.008f}, {0.022f, 0.02f}, {-0.022f, 0.02f}, {-0.036f, 0.008f}},
+                               at(a + r * s - e, 0.10f), at(b + r * s + e, 0.10f), side, steel * 1.45f, Material::CarPaint, false);
+            }
+        }
+    }
+    return mesh;
+}
+
+// Bahnübergänge: Andreaskreuz + Schranke je Straßenseite (Schranke zu = waagerecht über der Fahrbahn)
+MeshData Railway::buildBarriers(const RoadNetwork& roads) const {
+    MeshData mesh;
     const glm::vec3 steel(0.45f, 0.46f, 0.48f);
     auto roadY = [&](glm::vec2 p) {
         float best = 1e30f;
@@ -688,41 +839,6 @@ MeshData Railway::buildMesh(const RoadNetwork& roads) const {
         }
         return y;
     };
-    auto onRoad = [&](glm::vec2 p) {
-        for (const RailCrossing& c : m_crossings) {
-            if (glm::distance(c.pos, p) < c.half + 1.5f) {
-                return true;
-            }
-        }
-        return false;
-    };
-    for (const auto& [id, t] : m_tracks) {
-        const Polyline fine = t.path;
-        for (size_t i = 0; i + 1 < fine.size(); ++i) {
-            const glm::vec2 a = fine[i];
-            const glm::vec2 b = fine[i + 1];
-            const float d = glm::distance(a, b);
-            if (d < 0.01f) {
-                continue;
-            }
-            const glm::vec2 dir = (b - a) / d;
-            const glm::vec2 m = (a + b) * 0.5f;
-            const float g = ground(m);
-            const bool road = onRoad(m);
-            const float yTop = road ? roadY(m) : g + kRailY - 0.06f;
-            if (!road) {
-                addOriented(mesh, m, dir, {d + 0.1f, yTop - g + 0.05f, 3.2f}, g - 0.05f, ballast, Material::CarPaint); // Schotter: ohne Schnee, sonst unsichtbar
-                for (float k = 0.3f; k < d; k += 0.65f) { // Schwellen
-                    addOriented(mesh, a + dir * k, dir, {0.25f, 0.08f, 2.5f}, yTop - 0.02f, sleeper, Material::CarPaint);
-                }
-            }
-            const glm::vec2 r = rightOf(dir);
-            for (float s : {-0.72f, 0.72f}) {
-                addOriented(mesh, m + r * s, dir, {d + 0.05f, 0.12f, 0.07f}, yTop, steel, Material::CarPaint);
-            }
-        }
-    }
-    // Bahnübergänge: Andreaskreuz + Schranke je Straßenseite (Schranke zu = waagerecht über der Fahrbahn)
     const glm::vec3 red(0.85f, 0.12f, 0.10f);
     const glm::vec3 white(0.95f, 0.95f, 0.93f);
     for (const RailCrossing& c : m_crossings) {
@@ -731,20 +847,50 @@ MeshData Railway::buildMesh(const RoadNetwork& roads) const {
         for (int side : {-1, 1}) {
             // Schranke steht vor dem Gleis, rechts der ankommenden Fahrspur
             const glm::vec2 base = c.pos - c.along * (static_cast<float>(side) * 4.5f) - across * (static_cast<float>(side) * (c.half + 0.8f));
-            addOriented(mesh, base, c.along, {0.25f, 1.2f, 0.25f}, y, white, Material::Paint);
-            addOriented(mesh, base, c.along, {0.12f, 2.3f, 0.12f}, y, white, Material::Metal);
-            // Andreaskreuz
-            addOriented(mesh, base + c.along * (static_cast<float>(side) * -0.3f), across, {1.1f, 0.12f, 0.06f}, y + 2.15f, red, Material::Paint);
-            const float armLen = c.half + 0.6f;
-            if (c.closed) {
-                const glm::vec2 mid = base + across * (static_cast<float>(side) * armLen * 0.5f);
-                addOriented(mesh, mid, across, {armLen, 0.1f, 0.1f}, y + 1.0f, white, Material::Paint);
-                for (float k = -0.35f; k <= 0.36f; k += 0.35f) {
-                    addOriented(mesh, mid + across * (static_cast<float>(side) * k * armLen), across, {armLen * 0.12f, 0.11f, 0.11f}, y + 1.0f, red, Material::Paint);
-                }
-            } else {
-                addOriented(mesh, base + across * 0.05f, c.along, {0.1f, armLen, 0.1f}, y + 1.1f, white, Material::Paint);
+            const float sd = static_cast<float>(side);
+            const glm::vec3 black(0.09f, 0.09f, 0.10f);
+            // Punkt am Übergang: a = zum ankommenden Auto hin, b = zur Fahrbahnmitte hin
+            const auto at = [&](float a, float b, float h) {
+                const glm::vec2 q = base - c.along * (sd * a) + across * (sd * b);
+                return glm::vec3(q.x, y + h, q.y);
+            };
+            // Antriebsgehäuse auf Betonsockel
+            addOriented(mesh, base, c.along, {0.62f, 0.16f, 0.62f}, y - 0.04f, glm::vec3(0.62f), Material::Stone);
+            addOriented(mesh, base, c.along, {0.36f, 0.95f, 0.40f}, y + 0.10f, glm::vec3(0.70f, 0.72f, 0.74f), Material::CarPaint);
+            addOriented(mesh, base, c.along, {0.42f, 0.05f, 0.46f}, y + 1.05f, glm::vec3(0.45f, 0.47f, 0.50f), Material::Paint);
+            // Mast mit Andreaskreuz (zwei gekreuzte Balken, rote Spitzen) und Blinklichtern auf schwarzer Tafel
+            parts::rod(mesh, at(0.42f, -0.10f, -0.05f), at(0.42f, -0.10f, 3.05f), 0.05f, 0.05f, white * 0.85f, Material::CarPaint, 12);
+            for (float q : {-1.0f, 1.0f}) {
+                const glm::vec3 lo = at(0.50f + 0.012f * q, -0.10f - 0.46f * q, 2.38f);
+                const glm::vec3 hi = at(0.50f + 0.012f * q, -0.10f + 0.46f * q, 2.98f);
+                const glm::vec3 fwd = at(0.0f, 0.0f, 0.0f) - at(1.0f, 0.0f, 0.0f);
+                const std::vector<glm::vec2> board = {{-0.012f, -0.075f}, {0.012f, -0.075f}, {0.012f, 0.075f}, {-0.012f, 0.075f}};
+                parts::extrude(mesh, board, glm::mix(lo, hi, 0.24f), glm::mix(lo, hi, 0.76f), fwd, white, Material::CarPaint);
+                parts::extrude(mesh, board, lo, glm::mix(lo, hi, 0.24f), fwd, red, Material::CarPaint);
+                parts::extrude(mesh, board, glm::mix(lo, hi, 0.76f), hi, fwd, red, Material::CarPaint);
             }
+            addOriented(mesh, base - c.along * (sd * 0.50f) - across * (sd * 0.10f), across, {0.62f, 0.30f, 0.05f}, y + 1.86f, black, Material::CarPaint);
+            for (float q : {-0.16f, 0.16f}) {
+                const bool lit = c.closed;
+                parts::rod(mesh, at(0.50f, -0.10f + q, 2.01f), at(0.56f, -0.10f + q, 2.01f), 0.095f, 0.095f, lit ? glm::vec3(1.0f, 0.16f, 0.10f) : red * 0.35f,
+                           lit ? Material::Emissive : Material::Glass, 18);
+                parts::rod(mesh, at(0.53f, -0.10f + q, 2.115f), at(0.68f, -0.10f + q, 2.095f), 0.05f, 0.035f, black, Material::CarPaint, 8); // Blende
+            }
+            // Schrankenbaum: rot-weiß geringelt, schlanker werdend, Gegengewicht; offen steht er schräg nach oben
+            const float armLen = c.half + 0.6f;
+            const float ang = c.closed ? 0.0f : 1.36f;
+            const auto arm = [&](float l) { return at(-0.02f, l * std::cos(ang), 0.92f + l * std::sin(ang)); };
+            constexpr int kRings = 10;
+            for (int k = 0; k < kRings; ++k) {
+                const float l0 = armLen * static_cast<float>(k) / kRings;
+                const float l1 = armLen * static_cast<float>(k + 1) / kRings;
+                parts::rod(mesh, arm(l0), arm(l1), 0.062f - 0.0028f * static_cast<float>(k), 0.062f - 0.0028f * static_cast<float>(k + 1), k % 2 == 0 ? red : white,
+                           Material::CarPaint, 10);
+            }
+            parts::beam(mesh, arm(-0.75f), arm(0.10f), 0.09f, 0.11f, glm::vec3(0.45f, 0.47f, 0.50f), Material::CarPaint);
+            parts::beam(mesh, arm(-0.95f), arm(-0.55f), 0.26f, 0.24f, black, Material::CarPaint);
+            parts::rod(mesh, at(-0.24f, 0.0f, 0.92f), at(0.20f, 0.0f, 0.92f), 0.10f, 0.10f, black, Material::CarPaint, 14);
+            parts::rod(mesh, arm(armLen), arm(armLen + 0.05f), 0.05f, 0.05f, c.closed ? glm::vec3(1.0f, 0.2f, 0.12f) : red, c.closed ? Material::Emissive : Material::CarPaint, 10);
         }
     }
     return mesh;

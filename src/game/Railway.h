@@ -48,6 +48,7 @@ struct RailCrossing {
     glm::vec2 rail{0.0f, 1.0f};  // Richtung des Gleises
     float half = 3.5f;      // halbe Fahrbahnbreite
     bool closed = false;
+    float y = 0.0f;         // Höhe der Fahrbahn am Übergang
 };
 
 class Railway {
@@ -87,12 +88,19 @@ public:
         m_income = 0.0;
         return v;
     }
+    // Wartende je Bahnhof (nur Bahnhöfe mit Linie) und Aussteiger je Wagen (Kennung aus appendViews)
+    std::vector<std::pair<uint32_t, float>> waitingAt() const;
+    static constexpr uint32_t kCoachId = 0x7f000000u;
+    float exiting(uint32_t viewId) const;
     const std::vector<RailCrossing>& crossings() const { return m_crossings; }
 
     // --- Anzeige ---
     uint32_t version() const { return m_version; }        // Gleise/Linien geändert
     uint32_t barrierVersion() const { return m_barrierVersion; } // Schranken auf/zu
-    MeshData buildMesh(const RoadNetwork& roads) const;
+    MeshData buildMesh() const;                           // Gleise (ändern sich nur beim Bauen)
+    MeshData buildBarriers(const RoadNetwork& roads) const; // Andreaskreuze und Schranken (bei jedem Zug)
+    // Ändert sich, wenn Bahnübergänge neu bestimmt wurden (Gleis dort mit Platten)
+    uint32_t crossingsVersion() const { return m_crossingsVersion; }
 
     // --- Spielstand ---
     void restore(std::map<uint32_t, RailTrack> tracks, std::map<uint32_t, TrainLine> lines);
@@ -110,6 +118,7 @@ private:
         int nextStop = 1;           // Index in stops
         glm::vec2 doorTo{0.0f};     // Bahnsteig-Seite beim Halt (Mitte des Bahnhofs)
         float onboard = 0.0f;
+        float exits = 0.0f;         // Aussteiger beim letzten Halt
         uint32_t pathFor = 0;       // Version, für die path gilt
     };
     const Terrain* m_terrain = nullptr;
@@ -121,14 +130,17 @@ private:
     uint32_t m_nextId = 1;
     uint32_t m_version = 1;
     uint32_t m_barrierVersion = 1;
+    uint32_t m_crossingsVersion = 1;
     double m_income = 0.0;
     float m_demandTimer = 0.0f;
     std::map<uint32_t, float> m_waiting; // Bahnhof -> Wartende
     std::map<uint32_t, float> m_demand;  // Bahnhof -> Fahrgäste je Minute
 
     float ground(glm::vec2 p) const;
+    float railTop(glm::vec2 p, glm::vec2 dir) const; // Oberkante des Gleisbetts: Damm mit Rampen an Geländestufen, vor Bahnübergängen sanft auf Straßenhöhe
     void splitAt(glm::vec2 p);
     bool routeBetween(glm::vec2 a, glm::vec2 b, Polyline& out) const;
+    Polyline beyond(glm::vec2 from, glm::vec2 dir) const; // Gleisstück ab "from" in Richtung dir, höchstens eine halbe Zuglänge
     bool buildTrainPath(const LotCollection& lots, const TrainLine& line, Train& t) const;
     void rebuildCrossings(const RoadNetwork& roads);
 };

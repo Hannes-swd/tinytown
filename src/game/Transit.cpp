@@ -3,6 +3,7 @@
 #include "city/Civic.h"
 #include "city/Lots.h"
 #include "city/RoadNetwork.h"
+#include "game/MeshParts.h"
 #include "game/Traffic.h"
 #include "game/VehicleCatalog.h"
 #include "geometry/Polygon.h"
@@ -208,6 +209,39 @@ void Transit::restore(std::map<uint32_t, TransitStop> stops, std::map<uint32_t, 
 // ---------------------------------------------------------------------------
 // Simulation
 // ---------------------------------------------------------------------------
+float Transit::residentsNear(const LotCollection& lots, glm::vec2 p, float radius) {
+    float people = 0.0f;
+    const auto count = [&](glm::vec2 center, float area, int floors) {
+        const float d = glm::distance(center, p);
+        if (d < radius) {
+            people += area * static_cast<float>(floors) / 35.0f * (1.0f - d / radius);
+        }
+    };
+    for (const auto& [lid, lot] : lots.lots()) {
+        if (lot.civic != CivicType::None) {
+            continue;
+        }
+        for (uint32_t i = 0; i < lot.layout.houses.size(); ++i) {
+            const LotLayout::House& h = lot.layout.houses[i];
+            if (lot.unbuilt.count(i) == 0) {
+                count(h.center, 4.0f * h.halfSize.x * h.halfSize.y, h.floors);
+            }
+        }
+        for (size_t b = 0; b < lot.layout.blocks.size(); ++b) { // Blockrand
+            const LotLayout::Block& blk = lot.layout.blocks[b];
+            if (blk.outline.empty() || lot.unbuilt.count(LotCollection::blockId(b)) != 0) {
+                continue;
+            }
+            glm::vec2 c(0.0f);
+            for (const glm::vec2 q : blk.outline) {
+                c += q / static_cast<float>(blk.outline.size());
+            }
+            count(c, std::abs(signedArea(blk.outline)), blk.floors);
+        }
+    }
+    return people;
+}
+
 void Transit::update(float dt, Traffic& traffic, const LotCollection& lots) {
     // Nachfrage je Haltestelle: Bewohner (grob aus Grundfläche x Geschosse) in Gehweite, alle paar Sekunden
     m_demandTimer -= dt;
@@ -215,20 +249,8 @@ void Transit::update(float dt, Traffic& traffic, const LotCollection& lots) {
         m_demandTimer = 5.0f;
         m_demand.clear();
         for (const auto& [sid, s] : m_stops) {
-            float people = 0.0f;
-            for (const auto& [lid, lot] : lots.lots()) {
-                if (lot.civic != CivicType::None) {
-                    continue;
-                }
-                for (const LotLayout::House& h : lot.layout.houses) {
-                    const float d = glm::distance(h.center, s.pos);
-                    if (d < kWalkRadius) {
-                        const float residents = 4.0f * h.halfSize.x * h.halfSize.y * static_cast<float>(h.floors) / 35.0f;
-                        people += residents * (1.0f - d / kWalkRadius);
-                    }
-                }
-            }
-            m_demand[sid] = people * 0.02f; // so viele steigen je Minute an dieser Haltestelle ein
+            const float people = residentsNear(lots, s.pos, kWalkRadius);
+            m_demand[sid] = people * 0.02f * testDemand; // so viele steigen je Minute an dieser Haltestelle ein
         }
     }
     // Nur Haltestellen, die eine Linie bedient, sammeln Wartende
@@ -325,6 +347,7 @@ void Transit::update(float dt, Traffic& traffic, const LotCollection& lots) {
             continue;
         }
         float& onboard = m_onboard[ev.bus];
+        m_exiting[ev.bus] = onboard * 0.45f;
         onboard *= 0.55f; // etwa die Hälfte steigt aus
         const Lot* dl = lots.lot(line.depot);
         const float seats = dl && dl->civic == CivicType::TramDepot ? kTramSeats : kBusSeats;
@@ -351,6 +374,31 @@ void Transit::update(float dt, Traffic& traffic, const LotCollection& lots) {
 // ---------------------------------------------------------------------------
 // Anzeige: Wartehäuschen (Glas, Dach, Bank, Haltestellenschild mit Linienfarben)
 // ---------------------------------------------------------------------------
+glm::vec3 Transit::shelterSpot(const RoadNetwork& roads, const LotCollection& lots, const TransitStop& s) {
+    // Straße darunter: Höhe und Gehweg
+    float y = RoadNetwork::kRoadHeight;
+    float back = 1.4f; // Abstand des Häuschens vom Bordstein
+    float bestD = 20.0f;
+    for (const auto& [eid, e] : roads.edges()) {
+        if (!isCarRoad(e.type)) {
+            continue;
+        }
+        const ClosestPoint cp = closestPointOnPolyline(e.path, s.pos);
+        if (cp.distance < bestD) {
+            bestD = cp.distance;
+            y = roads.heightOnEdge(eid, cp.arcLength) + RoadNetwork::kRoadHeight +
+                (e.sidewalk > 0.0f ? kCurbHeight : 0.0f);
+            back = e.sidewalk > 0.0f ? e.sidewalk * 0.62f + 0.3f : 1.5f;
+        }
+    }
+    const glm::vec2 r = rightOf(s.dir);
+    const glm::vec2 c = s.pos + r * back;
+    if (const auto ly = lots.surfaceAt(c)) {
+        y = std::max(y, *ly);
+    }
+    return {c.x, y, c.y};
+}
+
 MeshData Transit::buildMesh(const RoadNetwork& roads, const LotCollection& lots) const {
     MeshData mesh;
     const glm::vec3 steel(0.30f, 0.32f, 0.35f);
@@ -359,50 +407,119 @@ MeshData Transit::buildMesh(const RoadNetwork& roads, const LotCollection& lots)
     const glm::vec3 signYellow(0.98f, 0.82f, 0.18f);
     const glm::vec3 signGreen(0.10f, 0.50f, 0.30f);
     for (const auto& [sid, s] : m_stops) {
-        // Straße darunter: Höhe und Gehweg
-        float y = RoadNetwork::kRoadHeight;
-        float back = 1.4f; // Abstand des Häuschens vom Bordstein
-        float bestD = 20.0f;
-        for (const auto& [eid, e] : roads.edges()) {
-            if (!isCarRoad(e.type)) {
-                continue;
-            }
-            const ClosestPoint cp = closestPointOnPolyline(e.path, s.pos);
-            if (cp.distance < bestD) {
-                bestD = cp.distance;
-                y = roads.heightOnEdge(eid, cp.arcLength) + RoadNetwork::kRoadHeight +
-                    (e.sidewalk > 0.0f ? kCurbHeight : 0.0f);
-                back = e.sidewalk > 0.0f ? e.sidewalk * 0.62f + 0.3f : 1.5f;
-            }
-        }
         const glm::vec2 r = rightOf(s.dir);
-        const glm::vec2 c = s.pos + r * back;
-        if (const auto ly = lots.surfaceAt(c)) {
-            y = std::max(y, *ly);
-        }
-        // Boden-Platte (Wartefläche)
-        addOriented(mesh, c, s.dir, {4.2f, 0.06f, 2.0f}, y - 0.03f, glm::vec3(0.72f, 0.72f, 0.70f), Material::Stone);
-        // Pfosten
-        for (float a : {-1.8f, 1.8f}) {
-            for (float b : {-0.75f, 0.75f}) {
-                addOriented(mesh, c + s.dir * a + r * b, s.dir, {0.08f, 2.45f, 0.08f}, y, steel, Material::Metal);
+        const glm::vec3 spot = shelterSpot(roads, lots, s);
+        const glm::vec2 c(spot.x, spot.z);
+        const float y = spot.y;
+        // Punkt im Häuschen: a entlang der Straße, b von der Straße weg, h über dem Boden
+        const auto at = [&](float a, float b, float h) {
+            const glm::vec2 q = c + s.dir * a + r * b;
+            return glm::vec3(q.x, y + h, q.y);
+        };
+        const glm::vec3 along3(s.dir.x, 0.0f, s.dir.y);
+        const glm::vec3 dark(0.16f, 0.17f, 0.19f);
+        // Wartefläche mit Einfassung und taktilem Streifen
+        addOriented(mesh, c, s.dir, {4.3f, 0.07f, 2.1f}, y - 0.04f, glm::vec3(0.58f, 0.58f, 0.57f), Material::Stone);
+        addOriented(mesh, c, s.dir, {4.1f, 0.03f, 1.9f}, y + 0.02f, glm::vec3(0.72f, 0.72f, 0.70f), Material::Slabs);
+        addOriented(mesh, c - r * 0.88f, s.dir, {4.1f, 0.015f, 0.22f}, y + 0.045f, glm::vec3(0.93f, 0.91f, 0.84f), Material::Paint);
+        // Runde Pfosten auf Fußplatten; das Dach kragt nach vorne aus
+        for (float a : {-1.75f, 0.0f, 1.75f}) {
+            parts::rod(mesh, at(a, 0.72f, 0.0f), at(a, 0.72f, 2.42f), 0.045f, 0.045f, steel, Material::Metal, 10);
+            addOriented(mesh, c + s.dir * a + r * 0.72f, s.dir, {0.18f, 0.03f, 0.18f}, y + 0.04f, dark, Material::Metal);
+            glm::vec3 prev = at(a, 0.72f, 2.12f); // geschwungener Kragarm
+            for (int k = 1; k <= 5; ++k) {
+                const float t = static_cast<float>(k) / 5.0f;
+                const glm::vec3 q = at(a, 0.72f - 1.55f * t, 2.12f + 0.42f * std::sin(t * 1.5708f));
+                parts::beam(mesh, prev, q, 0.05f, 0.09f, steel, Material::Metal);
+                prev = q;
             }
         }
-        // Dach (leicht geneigt wirkt durch Kante), Rückwand + Seitenwände aus Glas
-        addOriented(mesh, c + r * 0.05f, s.dir, {4.0f, 0.12f, 1.9f}, y + 2.45f, steel, Material::Metal);
-        addOriented(mesh, c + r * 0.05f, s.dir, {3.9f, 0.06f, 1.8f}, y + 2.57f, glm::vec3(0.95f), Material::Snow);
-        addOriented(mesh, c + r * 0.72f, s.dir, {3.5f, 2.0f, 0.04f}, y + 0.35f, glass, Material::ClearGlass);
-        for (float a : {-1.8f, 1.8f}) {
-            addOriented(mesh, c + s.dir * a + r * 0.15f, s.dir, {0.04f, 1.9f, 1.0f}, y + 0.4f, glass, Material::ClearGlass);
+        // Gewölbtes Dach in Streifen, Regenrinne hinten, Schneedecke mit freiem Rand
+        constexpr int kRoof = 8;
+        const auto roofAt = [&](float t, float a, float lift) {
+            return at(a, 0.95f - 1.95f * t, 2.42f + 0.24f * std::sin(t * 2.6f + 0.15f) + lift);
+        };
+        for (int k = 0; k < kRoof; ++k) {
+            const float t0 = static_cast<float>(k) / kRoof;
+            const float t1 = static_cast<float>(k + 1) / kRoof;
+            const glm::vec3 a0 = roofAt(t0, -2.1f, 0.0f);
+            const glm::vec3 a1 = roofAt(t1, -2.1f, 0.0f);
+            const glm::vec3 b0 = roofAt(t0, 2.1f, 0.0f);
+            const glm::vec3 b1 = roofAt(t1, 2.1f, 0.0f);
+            glm::vec3 n = glm::normalize(glm::cross(b0 - a0, a1 - a0));
+            n = n.y < 0.0f ? -n : n;
+            const glm::vec3 th = n * 0.06f;
+            parts::face(mesh, {a0 + th, b0 + th, b1 + th, a1 + th}, n, steel, Material::CarPaint);
+            parts::face(mesh, {a0, b0, b1, a1}, -n, glm::vec3(0.82f, 0.83f, 0.84f), Material::Paint);
+            parts::face(mesh, {a0, a1, a1 + th, a0 + th}, -along3, dark, Material::CarPaint);
+            parts::face(mesh, {b0, b1, b1 + th, b0 + th}, along3, dark, Material::CarPaint);
+            if (k > 0 && k + 1 < kRoof) {
+                const glm::vec3 up = n * 0.115f;
+                const glm::vec3 in = along3 * 0.14f;
+                parts::face(mesh, {a0 + in + up, b0 - in + up, b1 - in + up, a1 + in + up}, n, glm::vec3(0.95f), Material::Snow);
+                parts::face(mesh, {a0 + in, a1 + in, a1 + in + up, a0 + in + up}, -along3, glm::vec3(0.95f), Material::Snow);
+                parts::face(mesh, {b0 - in, b1 - in, b1 - in + up, b0 - in + up}, along3, glm::vec3(0.95f), Material::Snow);
+                if (k == 1 || k + 2 == kRoof) {
+                    const glm::vec3 e0 = (k == 1 ? a0 : a1) + in;
+                    const glm::vec3 e1 = (k == 1 ? b0 : b1) - in;
+                    parts::face(mesh, {e0, e1, e1 + up, e0 + up}, glm::vec3(r.x, 0, r.y) * (k == 1 ? 1.0f : -1.0f), glm::vec3(0.95f), Material::Snow);
+                }
+            }
         }
-        // Bank
-        addOriented(mesh, c + r * 0.45f, s.dir, {2.4f, 0.06f, 0.45f}, y + 0.45f, wood, Material::Wood);
-        addOriented(mesh, c + r * 0.62f, s.dir, {2.4f, 0.35f, 0.06f}, y + 0.55f, wood, Material::Wood);
-        // Haltestellenschild an der Bordsteinkante: Mast + gelbes Schild mit grünem "H"
+        for (float t : {0.0f, 1.0f}) {
+            parts::rod(mesh, roofAt(t, -2.14f, 0.03f), roofAt(t, 2.14f, 0.03f), 0.05f, 0.05f, dark, Material::CarPaint, 8);
+        }
+        // Rückwand und Seiten: Scheiben in schmalen Rahmen
+        for (int k = 0; k < 2; ++k) {
+            const float mid = k == 0 ? -0.875f : 0.875f;
+            addOriented(mesh, c + s.dir * mid + r * 0.72f, s.dir, {1.62f, 1.75f, 0.025f}, y + 0.28f, glass, Material::ClearGlass);
+            for (float h : {0.26f, 2.03f}) {
+                parts::beam(mesh, at(mid - 0.83f, 0.72f, h), at(mid + 0.83f, 0.72f, h), 0.05f, 0.05f, steel, Material::Metal);
+            }
+        }
+        for (float a : {-1.75f, 1.75f}) {
+            addOriented(mesh, c + s.dir * a + r * 0.16f, s.dir, {0.025f, 1.75f, 0.98f}, y + 0.28f, glass, Material::ClearGlass);
+            for (float h : {0.26f, 2.03f}) {
+                parts::beam(mesh, at(a, 0.70f, h), at(a, -0.35f, h), 0.05f, 0.05f, steel, Material::Metal);
+            }
+            parts::rod(mesh, at(a, -0.35f, 0.04f), at(a, -0.35f, 2.06f), 0.028f, 0.028f, steel, Material::Metal, 8);
+        }
+        // Bank: Holzlatten auf Stahlfüßen, mit Lehne
+        for (int k = 0; k < 4; ++k) {
+            parts::beam(mesh, at(-1.45f, 0.18f + 0.105f * static_cast<float>(k), 0.47f), at(0.75f, 0.18f + 0.105f * static_cast<float>(k), 0.47f), 0.085f, 0.035f, wood, Material::Wood);
+        }
+        for (int k = 0; k < 2; ++k) {
+            parts::beam(mesh, at(-1.45f, 0.60f, 0.68f + 0.13f * static_cast<float>(k)), at(0.75f, 0.60f, 0.68f + 0.13f * static_cast<float>(k)), 0.03f, 0.09f, wood, Material::Wood);
+        }
+        for (float a : {-1.2f, 0.5f}) {
+            parts::beam(mesh, at(a, 0.34f, 0.04f), at(a, 0.34f, 0.45f), 0.06f, 0.06f, dark, Material::Metal);
+            parts::beam(mesh, at(a, 0.14f, 0.43f), at(a, 0.62f, 0.43f), 0.05f, 0.04f, dark, Material::Metal);
+            parts::beam(mesh, at(a, 0.61f, 0.43f), at(a, 0.63f, 0.88f), 0.05f, 0.03f, dark, Material::Metal);
+        }
+        // Fahrplankasten an der Rückwand, Papierkorb
+        addOriented(mesh, c + s.dir * 1.25f + r * 0.66f, s.dir, {0.62f, 0.86f, 0.05f}, y + 0.98f, dark, Material::Metal);
+        addOriented(mesh, c + s.dir * 1.25f + r * 0.628f, s.dir, {0.54f, 0.78f, 0.02f}, y + 1.02f, glm::vec3(0.95f, 0.94f, 0.88f), Material::Paint);
+        for (int k = 0; k < 6; ++k) {
+            addOriented(mesh, c + s.dir * 1.25f + r * 0.615f, s.dir, {0.44f, 0.018f, 0.01f}, y + 1.10f + 0.09f * static_cast<float>(k), dark, Material::Paint);
+        }
+        addOriented(mesh, c + s.dir * 1.25f + r * 0.615f, s.dir, {0.44f, 0.07f, 0.01f}, y + 1.68f, signGreen, Material::Paint);
+        parts::rod(mesh, at(2.35f, 0.45f, 0.25f), at(2.35f, 0.45f, 0.80f), 0.17f, 0.20f, glm::vec3(0.20f, 0.30f, 0.24f), Material::Paint, 14);
+        parts::rod(mesh, at(2.35f, 0.45f, 0.0f), at(2.35f, 0.45f, 0.95f), 0.03f, 0.03f, dark, Material::Metal, 8);
+        parts::rod(mesh, at(2.35f, 0.45f, 0.94f), at(2.35f, 0.45f, 1.0f), 0.24f, 0.10f, dark, Material::Paint, 14);
+        // Haltestellenschild: runder Mast, runde gelbe Scheibe mit grünem Ring und "H", von beiden Seiten lesbar
         const glm::vec2 signP = c - s.dir * 2.6f - r * 0.6f;
-        addOriented(mesh, signP, s.dir, {0.07f, 2.6f, 0.07f}, y, steel, Material::Metal);
-        addOriented(mesh, signP, s.dir, {0.04f, 0.55f, 0.55f}, y + 2.35f, signYellow, Material::Paint);
-        addOriented(mesh, signP - s.dir * 0.03f, s.dir, {0.02f, 0.35f, 0.35f}, y + 2.45f, signGreen, Material::Paint);
+        const auto sg = [&](float a, float b, float h) {
+            const glm::vec2 q = signP + s.dir * a + r * b;
+            return glm::vec3(q.x, y + h, q.y);
+        };
+        parts::rod(mesh, sg(0, 0, 0.0f), sg(0, 0, 2.95f), 0.035f, 0.035f, steel, Material::Metal, 10);
+        parts::rod(mesh, sg(-0.02f, 0, 2.62f), sg(0.02f, 0, 2.62f), 0.31f, 0.31f, signGreen, Material::CarPaint, 28);
+        parts::rod(mesh, sg(-0.03f, 0, 2.62f), sg(0.03f, 0, 2.62f), 0.26f, 0.26f, signYellow, Material::CarPaint, 28);
+        for (float f : {-0.036f, 0.036f}) {
+            parts::beam(mesh, sg(f, -0.09f, 2.48f), sg(f, -0.09f, 2.76f), 0.016f, 0.055f, signGreen, Material::CarPaint);
+            parts::beam(mesh, sg(f, 0.09f, 2.48f), sg(f, 0.09f, 2.76f), 0.016f, 0.055f, signGreen, Material::CarPaint);
+            parts::beam(mesh, sg(f, -0.09f, 2.62f), sg(f, 0.09f, 2.62f), 0.016f, 0.055f, signGreen, Material::CarPaint);
+        }
         // Linienfarben als kleine Täfelchen unter dem Schild
         int k = 0;
         for (const auto& [lid, line] : m_lines) {
@@ -429,8 +546,8 @@ MeshData Transit::buildMesh(const RoadNetwork& roads, const LotCollection& lots)
             continue;
         }
         const Polyline core = trimEnd(trimStart(e.path, t0), t1);
-        const float w = roadWidth(e.type, e.lanes);
-        const float laneW = w / static_cast<float>(2 * e.lanes);
+        const float w = e.width;
+        const float laneW = w / static_cast<float>(RoadNetwork::lanesPerDirection(e) * (e.oneWay ? 1 : 2));
         const float off = w * 0.5f - laneW * 0.5f; // Mitte der rechten Spur
         std::vector<float> centers;
         if (e.oneWay) {

@@ -253,7 +253,7 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
     // Unterhalt der Straßen und Leitungen (pro Minute)
     for (const auto& [eid, e] : roads.edges()) {
         const double len = polylineLength(e.path);
-        m_upkeepRoads += len * roadPricePerMeter(e.type, e.lanes, e.sidewalk > 0.0f) * kRoadUpkeep;
+        m_upkeepRoads += len * roadPricePerMeter(e) * kRoadUpkeep;
         m_upkeepUtilities += len * utilityPricePerMeter(e.utilities) * kLineUpkeep;
     }
 
@@ -460,11 +460,11 @@ void CityStats::rebuildSources(const RoadNetwork& roads, const LotCollection& lo
         switch (e.type) {
         case RoadType::Avenue:
             radius = 45.0f;
-            weight = 0.07f + 0.02f * static_cast<float>(std::max(0, e.lanes - 1));
+            weight = 0.07f + 0.02f * static_cast<float>(std::max(0.0f, static_cast<float>(RoadNetwork::lanesPerDirection(e)) * (e.oneWay ? 0.5f : 1.0f) - 1.0f));
             break;
         case RoadType::Street:
             radius = 25.0f;
-            weight = 0.045f + 0.02f * static_cast<float>(std::max(0, e.lanes - 1));
+            weight = 0.045f + 0.02f * static_cast<float>(std::max(0.0f, static_cast<float>(RoadNetwork::lanesPerDirection(e)) * (e.oneWay ? 0.5f : 1.0f) - 1.0f));
             break;
         default: break;
         }
@@ -1260,14 +1260,14 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
         seniorsTotal += h.seniors;
         capacity += h.capacity;
         const double mood = 0.5 + h.happiness;
-        // Steuern: je Einwohner 1,2 €/min, je Laden 4 €/min, zufriedene zahlen mehr (x0,5 .. x1,5)
-        const double res = (static_cast<double>(h.residents) * 1.2 / 60.0) * mood * resTax * (0.6 + 0.8 * h.landValue);
+        // Steuern: je Einwohner 1,8 €/min, je Laden 6 €/min, zufriedene zahlen mehr (x0,5 .. x1,5)
+        const double res = (static_cast<double>(h.residents) * 1.8 / 60.0) * mood * resTax * (0.6 + 0.8 * h.landValue);
         incomePerSec += res;
         lines.residential += res * 60.0;
         if (h.shop) {
             ++shops;
             // Läden ohne Waren verdienen weniger (Waren aus der Industrie, sonst teure Einfuhr)
-            const double com = (4.0 / 60.0) * mood * comTax * (0.6 + 0.8 * h.landValue) * (0.5 + 0.5 * m_goods) *
+            const double com = (6.0 / 60.0) * mood * comTax * (0.6 + 0.8 * h.landValue) * (0.5 + 0.5 * m_goods) *
                                ((m_districts != nullptr && (m_districts->rulesAt(h.center) & kRuleNightQuiet)) ? 0.9 : 1.0);
             incomePerSec += com;
             lines.commercial += com * 60.0;
@@ -1298,7 +1298,7 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
     // Gewerbebauten: zahlen Gewerbesteuer und zählen als Läden (je Stufe zwei); Büros/Hotels brauchen keine Waren
     for (const IndustryLot& l : m_commerceLots) {
         const double goods = l.factory ? 1.0 : (0.5 + 0.5 * m_goods);
-        const double com = (5.0 * l.level / 60.0) * comTax * goods;
+        const double com = (7.0 * l.level / 60.0) * comTax * goods;
         incomePerSec += com;
         lines.commercial += com * 60.0;
         shops += l.factory ? 0 : 2 * l.level;
@@ -1397,10 +1397,18 @@ void CityStats::update(float dt, const RoadNetwork& roads, const LotCollection& 
     lines.services = m_upkeepServices;
     lines.utilities = m_upkeepUtilities;
     lines.roads = m_upkeepRoads;
+    // Starthilfe: das Land übernimmt in kleinen Städten einen Teil des Unterhalts
+    lines.aid = 0.6 * startHelp() * (lines.services + lines.utilities + lines.roads);
+    incomePerSec += lines.aid / 60.0;
+    double fullRate = 0.0;
+    for (const Loan& l : m_loans) {
+        fullRate += l.perMinute;
+    }
+    m_loanScale = g_startHelp && fullRate > 0.0 ? std::min(1.0, kLoanShare * incomePerSec * 60.0 / fullRate) : 1.0;
     for (Loan& l : m_loans) {
-        const double pay = std::min(l.remaining, l.perMinute * dt / 60.0);
+        const double pay = std::min(l.remaining, l.perMinute * m_loanScale * dt / 60.0);
         l.remaining -= pay;
-        lines.loans += l.perMinute;
+        lines.loans += l.perMinute * m_loanScale;
         if (!m_sandbox) {
             m_money -= pay;
         }
@@ -1485,7 +1493,7 @@ bool CityStats::takeLoan(double amount) {
         return false;
     }
     const double total = amount * 1.10; // 10 % Zinsen
-    m_loans.push_back({amount, total, total / 40.0});
+    m_loans.push_back({amount, total, total / (g_startHelp ? 60.0 : 40.0)});
     m_money += amount;
     return true;
 }

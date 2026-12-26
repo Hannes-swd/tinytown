@@ -1,5 +1,6 @@
 #pragma once
 
+#include "game/Hitch.h"
 #include "game/VehicleCatalog.h"
 #include "geometry/Mesh.h"
 #include "geometry/Polyline.h"
@@ -17,8 +18,9 @@
 namespace tt {
 
 // Test-Wachhund: wo die Simulation gerade steckt (nur zur Fehlersuche bei Hängern)
-inline std::atomic<int> g_watchStage{0};
+inline WatchStage g_watchStage;
 inline std::atomic<int> g_watchVehicle{-1};
+inline bool g_steerLog = false; // --steerlog: misslungene Ein-/Ausparkzüge melden (Test)
 
 class RoadNetwork;
 class LotCollection;
@@ -86,6 +88,7 @@ struct VehicleView {
     float width = 1.8f;
     bool braking = false;
     float speed = 0.0f; // m/s
+    float steer = 0.0f; // Einschlag der Vorderräder (rad, + = rechts)
     int indicator = 0; // -1 Blinker links, +1 rechts, 0 aus
     bool siren = false; // Blaulicht blinkt
     float doorsOpen = 0.0f; // Bus/Bahn an der Haltestelle: 0 zu .. 1 ganz offen
@@ -243,6 +246,23 @@ public:
         out.swap(m_stopEvents);
         return out;
     }
+    // Test: Zähler der Fahrmanöver
+    struct SteerStats {
+        int forwardIn = 0;  // vorwärts eingeparkt
+        int reverseIn = 0;  // rückwärts eingeparkt
+        int flatIn = 0;     // ohne geplanten Zug an den Rand gerollt
+        int laneStop = 0;   // auf der Fahrbahn abgestellt (zweite Reihe)
+        int out = 0;        // ausgeparkt
+        int outBack = 0;    // davon erst zurückgesetzt
+        int outFree = 0;    // ohne geplanten Zug losgefahren
+        int turns = 0;      // in der Sackgasse gewendet
+        int moved = 0;      // woanders geparkt, weil der Platz nicht ging
+        int aborted = 0;    // Zug abgebrochen (verstellt)
+        int backOff = 0;    // festgefahren, zurückgesetzt
+    };
+    const SteerStats& steerStats() const { return m_steer; }
+    // Test: ein Fahrzeug, das gerade beginnt (1 vorwärts einparken, 2 rückwärts, 3 ausparken, 4 wenden, 5 abbiegen); 0 = keins
+    uint32_t findManoeuvre(int kind, glm::vec3& pos) const;
     std::string debugDescribe(uint32_t id) const; // Test: Zustand eines Fahrzeugs als Text
     std::string debugStuck(float minStuck) const; // Test: alle, die länger stehen
 
@@ -314,8 +334,24 @@ public:
         float hl = 2.0f;
         float hw = 0.9f;
     };
+    // Auto des Spielers: ein Hindernis, hinter dem man herfährt bzw. anhält
+    void setPlayerCar(std::optional<Box> box, float speed);
+    static bool overlap(const Box& a, const Box& b);
 
 private:
+    // Lage eines lenkenden Fahrzeugs: ändert sich nur durch Fahren (siehe TrafficSteering.cpp)
+    struct Pose {
+        glm::vec2 p{0.0f};  // Mitte der Hinterachse
+        float psi = 0.0f;   // Richtung (rad, x nach z)
+        float steer = 0.0f; // Lenkeinschlag (rad, + = rechts)
+    };
+    struct ManPoint { // Punkt eines geplanten Zuges (Ein-/Ausparken, Wenden)
+        Pose q;
+        float arc = 0.0f;  // Weg seit dem Beginn
+        float vmax = 1.0f;
+        bool reverse = false;
+    };
+    enum class ManKind : uint8_t { None, PullIn, PullOut, Turn };
     struct Seg {
         bool connector = false;
         Polyline pts;
@@ -344,6 +380,10 @@ private:
         int from = -1;
         int to = -1;
         TurnKind turn = TurnKind::Straight;
+        float turnAngle = 0.0f;      // Richtungsänderung vom Anfang bis zum Ende (+ = rechts)
+        std::vector<float> curveCap; // je Punkt: Tempo für die Kurven ab hier (m/s)
+        bool deadStart = false;      // Spur beginnt / endet in einer Sackgasse (dort wird gewendet)
+        bool deadEnd = false;
         glm::vec2 inDir{1.0f, 0.0f}; // Richtung, in der man in die Kreuzung einfährt
         Movement movement;
         bool enabled = true; // gesperrte Standard-Wege gibt es nur für den Editor
@@ -411,6 +451,30 @@ private:
         float dwell = 0.0f; // steht so lange schon an der Haltestelle
         float avoidK = 0.0f;      // wie weit das Ausweichen um Abgestellte schon eingeblendet ist (sanft beim Losfahren)
         bool siren = false; // Blaulicht: Vorrang an Kreuzungen
+        // Lenkung (nicht Straßenbahn)
+        bool posed = false;          // pose gilt (sonst noch nie gefahren: Bordstein bzw. Leitlinie)
+        Pose pose;
+        std::vector<ManPoint> man;   // laufender geplanter Zug (leer = normale Fahrt)
+        float manU = 0.0f;           // Weg im Zug
+        float manWait = 0.0f;        // steht noch: Blinker, Gangwechsel, Räder einschlagen
+        ManKind manKind = ManKind::None;
+        uint8_t parkPlan = 0;        // Einparken: 0 offen, 1 vorwärts, 2 vorbeifahren und rückwärts, 3 flach heranfahren
+        float planDist = 0.0f;       // vorwärts: Beginn so weit vor dem Platz; rückwärts: so weit daran vorbei
+        float parkTry = 0.0f;
+        uint32_t waitFor = 0;        // steht wegen diesem Fahrzeug (nur Testausgabe)
+        uint8_t replans = 0;         // so oft schon ein anderes Ziel gesucht
+        bool settled = false;        // steht fertig eingeparkt
+        float outWait = 0.0f;        // wartet mit dem Ausparken
+        bool outDone = false;        // Ausparken erledigt (oder aufgegeben: fährt ohne Zug los)
+        float shiftGone = 0.0f;      // Spurwechsel: gefahrener Weg seit Beginn
+        float shiftLen = 0.0f;       // Weg, über den hinübergezogen wird
+        float backOff = 0.0f;        // festgefahren: noch so viele Meter zurücksetzen
+        float passAsk = 0.0f;        // frühestens dann wieder jemanden bitten zurückzusetzen (m_time)
+        float holdMax = 25.0f;        // so lange höchstens für den Entgegenkommenden zurückstehen
+        float forceUntil = 0.0f;     // Notausgang: bis dahin an einem Verkeilten vorbeischieben (m_time)
+        int backOffs = 0;            // so oft hintereinander festgefahren
+        float backOffTime = 0.0f;
+        float backOffCool = 0.0f;
         float pull = 0.0f;    // fährt für ein Blaulicht-Fahrzeug an den Rand (0..1)
         bool yielding = false; // hinter mir kommt ein Blaulicht
     };
@@ -437,7 +501,10 @@ private:
         float latRear = 0.0f; // seitlich hinten (ownLat)
         bool homePending = false; // soll losfahren, sobald der Platz daneben frei ist
         bool homeSiren = false;
+        bool moveAway = false;    // steht einer Buslinie im Weg: soll bald wegfahren
         glm::vec2 homeTo{0.0f};
+        bool posed = false;   // steht genau so (Lage beim Einparken)
+        Pose pose;
         uint8_t driver = 0;   // 0 = ohne Fahrer-Figur, 1 = wartet auf den Fahrer, 2 = Fahrer ist eingestiegen
         float driverWait = 0.0f;
     };
@@ -469,7 +536,43 @@ private:
 
     glm::vec3 pointOn(const Seg& seg, float s, glm::vec2* tangent = nullptr) const;
     glm::vec3 vehiclePoint(const Vehicle& v, float back, glm::vec2* tangent) const;
-    float lateralOffset(const Vehicle& v, float back) const;
+    float lateralOffset(const Vehicle& v, float back) const; // Straßenbahn
+    // --- Lenkung (TrafficSteering.cpp) ---
+    void routeAt(const Vehicle& v, float back, size_t& k, float& s) const;
+    glm::vec2 segPoint(const Seg& seg, float s, glm::vec2& tangent) const;
+    float guideLat(const Vehicle& v, size_t k, float s, float back) const; // gewünschter seitlicher Versatz
+    glm::vec2 guidePoint(const Vehicle& v, float back, glm::vec2* tangent = nullptr) const;
+    Pose guidePose(const Vehicle& v, float back) const;
+    Pose curbPose(int lane, float s, float lat, float length, int model) const;
+    Pose poseOf(const Vehicle& v) const;
+    static Box poseBox(const Pose& q, int model, float length, float width);
+    static Pose poseFromBox(const Box& b, int model);
+    float actualLat(const Vehicle& v, float back) const; // wirklicher seitlicher Versatz
+    Pose nextPose(const Vehicle& v, float ds, float dt) const;
+    Pose manPose(const Vehicle& v, float u) const;
+    float manSpeed(const Vehicle& v, bool& reverse, float& toStop) const;
+    float curveLimit(const Vehicle& v) const;
+    void buildCurveCaps();
+    bool addLeg(std::vector<ManPoint>& out, const Pose& a, const Pose& b, bool reverse, int model) const;
+    void addArc(std::vector<ManPoint>& out, Pose from, float dist, bool reverse, int model) const;
+    void finishMan(std::vector<ManPoint>& man, int model, float endSpeed) const;
+    std::vector<Box> obstaclesNear(glm::vec2 p, float radius, uint32_t selfId) const;
+    bool manFree(const std::vector<ManPoint>& man, const std::vector<Box>& obstacles, const Vehicle& v, float margin) const;
+    bool planPullIn(const Vehicle& v, const Pose& from, bool reverse, std::vector<ManPoint>& man) const;
+    bool planPullOut(const Vehicle& v, std::vector<ManPoint>& man) const;
+    bool planTurnAround(const Vehicle& v, std::vector<ManPoint>& man) const;
+    bool askBack(uint32_t id);
+    float yieldDistance(const Vehicle& v, const Vehicle& w) const;
+    void startMan(Vehicle& v, std::vector<ManPoint>&& man, ManKind kind, float pause);
+    void syncToPose(Vehicle& v);
+    void advanceMan(Vehicle& v, float ds);
+    bool newDestination(Vehicle& v);
+    float toDestination(const Vehicle& v) const;
+    void updateParking(Vehicle& v, float dt);
+    void steerNote(const Vehicle& v, const char* what) const; // Testausgabe (--steerlog)
+    mutable uint32_t m_passWho = 0; // wer das Vorbeifahren an einem Abgestellten verhindert
+    SteerStats m_steer;
+    float m_dt = 0.02f; // Zeitschritt der laufenden Simulation
     void buildEntries();
     bool mayEnter(const Vehicle& v, int connector, int* reason = nullptr, uint32_t* blocker = nullptr) const;
     bool yieldsTo(const Seg& mine, const Seg& other) const;
@@ -486,6 +589,8 @@ private:
     uint32_t m_tramFor = ~0u;
     size_t m_tramSegs = 0;
     void refreshTramTracks();
+    bool tramNoPark(int lane) const; // Gleise in der Spur und am Bordstein kein Platz: Parkende stünden der Bahn im Weg
+    float tramBlock(const Vehicle& v) const; // Straßenbahn: Weg bis zum nächsten Abgestellten auf den Schienen
     bool replan(Vehicle& v);
     bool access(glm::vec2 p, int& lane, float& s) const;
     bool trySpawn();                        // neues Fahrzeug außer Sicht am Bordstein
@@ -493,11 +598,15 @@ private:
     bool parkedDoor(const Parked& q, glm::vec3& door, glm::vec3& forward) const; // Bordstein-Tür
     std::vector<DoorEvent> m_doorEvents;                       // ein lange stehendes Fahrzeug fährt wieder los
     std::vector<StopEvent> m_stopEvents;
+    struct NoPark { int lane; float a, b; };
+    std::vector<NoPark> m_noPark; // Haltverbot an Bushaltestellen (auch gegenüber, wo es eng ist)
+    float m_noParkT = 0.0f;       // bis zur nächsten Auffrischung
+    void updateNoPark();
     bool routeToStop(Vehicle& v, int fromLane, float fromS); // Linienbus: Weg zur nächsten Haltestelle
     void setupVehicle(Vehicle& v, int model); // Maße, Fahrverhalten, Farbe nach Katalog
     int pickModel(bool shopDest, bool alleyOk);
     // freier Platz am Bordstein nahe s (Fahrzeuglänge len), -1 = keiner
-    float freeCurbSpot(int lane, float s, float len, uint32_t ignoreId) const;
+    float freeCurbSpot(int lane, float s, float len, uint32_t ignoreId, bool brief = false) const; // brief = fährt gleich wieder ab
     float curbOffset(int lane, float width) const; // seitlicher Abstand zur Spurmitte beim Parken
     float avoidParked(int lane, float s, float width, uint32_t selfId) const; // Ausweichen um Parker (negativ = links)
     static void parkedExtent(const Parked& q, float& rear, float& front); // Länge am Bordstein (auch schräg)
@@ -552,7 +661,14 @@ private:
     void buildBarrierStops();
     std::optional<glm::vec2> m_walker;
     float m_weatherSpeed = 1.0f;
-    std::vector<std::pair<int, float>> m_walkerOn; // Spuren, auf denen der Spieler steht (Segment, Lage entlang)
+    struct PlayerOn {      // Spieler auf einer Spur
+        int seg = -1;
+        float s = 0.0f;    // Lage entlang
+        float room = 0.0f; // Abstand Leitlinie - Hindernis (0 = zu Fuß: betrifft jeden)
+        float v = 0.0f;    // Tempo in Fahrtrichtung der Spur
+    };
+    std::vector<PlayerOn> m_walkerOn;
+    std::optional<Box> m_playerBox;
     void buildZebraStops(const RoadNetwork& roads);
     std::vector<std::vector<int>> m_groups;           // Gruppe -> Spuren (nach laneIndex)
     std::map<std::pair<uint32_t, bool>, int> m_groupOf; // (Straße, vorwärts) -> Gruppe

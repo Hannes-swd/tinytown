@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <random>
 #include <string>
@@ -18,6 +19,8 @@ class Kit;
 class Terrain;
 class LotCollection;
 class RoadNetwork;
+class Transit;
+class Railway;
 struct VehicleView;
 
 // ---------------------------------------------------------------------------
@@ -68,6 +71,7 @@ enum class Activity : uint8_t {
     Sing,        // Weihnachtssänger (Liedblatt in beiden Händen)
     Car,         // steigt ins Auto ein / aus (Tür auf, geduckt hinein/heraus, Tür zu)
     Sled,        // Rodeln am Hang (Schlitten hochziehen, hinunterfahren; das Ereignis lenkt)
+    Ride,        // Fahrgast: wartet an der Haltestelle, steigt in Bus/Bahn/Zug ein oder aus
     Count
 };
 
@@ -104,6 +108,28 @@ public:
         glm::vec3 forward{0.0f, 0.0f, 1.0f};
     };
     void carDoors(const std::vector<CarDoor>& doors);
+    // Haltestellen und Bahnsteige: dort warten Fahrgäste, dort gehen die Türen von Bus/Bahn/Zug auf
+    struct Platform {
+        uint32_t key = 0;
+        bool rail = false;
+        glm::vec2 c{0.0f};           // Mitte der Wartefläche
+        glm::vec2 along{1.0f, 0.0f};
+        glm::vec2 out{0.0f, 1.0f};   // vom Fahrzeug weg
+        float y = 0.0f;              // Höhe der Wartefläche
+        float waiting = 0.0f;        // so viele warten
+        float halfLen = 4.0f;
+        float edge = 1.0f;           // Bahnsteig: Kante zum Gleis (Abstand von c)
+        float depth = 1.0f;          // Bahnsteig: hinterer Rand
+        float back = 4.0f;           // Bahnsteig: Wand des Bahnhofs
+        float rise = 0.0f;           // Bahnsteig: Höhe über dem Hof
+    };
+    // exits(Fahrzeug) = so viele steigen bei diesem Halt aus
+    void setPlatforms(std::vector<Platform> list, std::function<float(uint32_t)> exits) {
+        m_platforms = std::move(list);
+        m_rideExits = std::move(exits);
+    }
+    // Test: Fahrgast in diesem Schritt (3 steigt ein, 4 steigt aus) mitten in der Tür
+    bool rideProbe(int stage, bool rail, glm::vec3& pos) const;
     // Gelände (für Rodelhänge): built(p, rand) = Straße/Grundstück näher als rand Meter
     void setGround(const Terrain* terrain, std::function<bool(glm::vec2, float)> built) {
         m_terrain = terrain;
@@ -151,7 +177,11 @@ public:
     void setPalettes(std::vector<int> palettes) { m_palettes = std::move(palettes); }
 
     // Gehwege, Türen und Schaufenster neu bestimmen (nach Änderungen an Straßen/Grundstücken)
+    // Das Gehwegnetz entsteht nur neu, wenn sich Straßen, Umrisse oder Hausgrundrisse geändert haben. Wächst nur ein Haus,
+    // werden bloß Türen und Schaufenster neu bestimmt; Leute und Ereignisse laufen weiter
     void rebuild(const RoadNetwork& roads, const LotCollection& lots, const Kit& kit);
+    // Straßen haben neue Höhen (Gelände geändert): Gehweg-Punkte und Türen nachziehen
+    void refreshHeights();
 
     // Kamera: Leute tauchen nur außer Sicht aus Türen auf, Menge richtet sich nach der Umgebung
     void setViewer(const glm::mat4& viewProj, glm::vec3 eye, glm::vec3 target);
@@ -162,6 +192,24 @@ public:
         m_player = pos;
         m_playerVel = velocity;
     }
+    // Figur des Spielers beim Ein-/Aussteigen am eigenen Auto (PlayerCar steuert sie)
+    struct PlayerFigure {
+        enum class Mode : uint8_t { Off, Walk, GetIn, GetOut };
+        Mode mode = Mode::Off;
+        glm::vec2 pos{0.0f};
+        float y = 0.0f;
+        float heading = 0.0f;
+        float speed = 0.0f;
+        uint32_t car = 0;
+        glm::vec2 spot{0.0f}, side{1.0f, 0.0f}, forward{0.0f, 1.0f};
+    };
+    void updatePlayerFigure(float dt, const PlayerFigure& f);
+    // Auto des Spielers: Leute gehen zur Seite (nullopt = keins)
+    struct PlayerCarBox {
+        glm::vec2 c{0.0f}, f{0.0f, 1.0f};
+        float hl = 2.2f, hw = 0.9f, y = 0.0f, speed = 0.0f;
+    };
+    void setPlayerCar(std::optional<PlayerCarBox> box) { m_playerCar = box; }
     // Leute im Umkreis als Kreise (x, z, Radius) für die Kollision des Spielers; feetY = Fußhöhe je Person
     void collectNear(glm::vec2 center, float radius, std::vector<glm::vec3>& out, std::vector<float>& feetY) const;
 
@@ -220,6 +268,15 @@ private:
     };
     std::vector<Place> m_places;
     std::vector<uint32_t> m_doors, m_shops;
+    void rebuildPlaces(const Kit& kit, const std::function<bool(glm::vec2)>& blocked);
+    bool m_netBuilt = false;
+    uint32_t m_netRoads = 0, m_netLots = 0; // Stand von Straßen und Grundrissen, für den das Netz gilt
+    struct EdgeBox { // Straße mit Rahmen (halbe Breite schon dazu), für groundY
+        uint32_t id = 0;
+        glm::vec2 lo{0.0f}, hi{0.0f};
+    };
+    std::vector<EdgeBox> m_edgeBoxes;
+    uint32_t edgeAt(glm::vec2 p) const; // wie RoadNetwork::edgeAt, prüft nur Straßen in der Nähe
     const RoadNetwork* m_roads = nullptr;
     const LotCollection* m_lots = nullptr;
 
@@ -247,6 +304,8 @@ private:
         std::vector<uint8_t> pathCross; // Wegpunkt liegt auf einem Überweg (Fahrbahn)
         std::vector<int> pathZebra;     // Zebrastreifen des Wegpunkts (-1 = keiner)
         size_t pathIndex = 0;
+        glm::vec2 groundFor{1e9f};    // hier wurde groundAhead zuletzt gemessen
+        float groundAhead = 0.0f;     // Boden unter den Füßen (beim Gehen laufend neu)
         int goalPlace = -1;           // Ziel (Tür/Laden), -1 = nur bummeln
         bool goalEnter = false;       // am Ziel ins Haus gehen (verschwinden)
         int waitCrossAt = -1;         // Wegpunkt, vor dem nach Autos geschaut wird
@@ -279,6 +338,16 @@ private:
         uint32_t boardCar = 0;        // geht zu diesem Auto und steigt ein
         bool boarding = false;        // steht an der Autotür
         bool riding = false;          // sitzt (Kind auf dem Schlitten)
+        // Fahrgast (Activity::Ride, siehe PeopleRide.cpp)
+        uint32_t stopKey = 0;         // Haltestelle (0 = kein Fahrgast)
+        int rideStage = 0;            // 0 auf dem Weg, 1 wartet, 2 zur Tür, 3 hinein, 4 heraus, 5 geht weg
+        int rideSlot = -1;
+        bool leaving = false;         // war lange genug unterwegs: geht nur noch in ein Haus
+        uint32_t rideQueue = 0; // Reihenfolge in der Schlange vor der Tür
+        uint32_t rideVeh = 0;
+        int rideDoor = 0;
+        glm::vec2 rideOut{0.0f}, rideIn{0.0f}, rideFrom{0.0f};
+        float rideInY = 0.0f, rideFromY = 0.0f, rideT = 0.0f, rideDelay = 0.0f;
         // Ein-/Aussteigen (Activity::Car)
         bool hidden = false;          // sitzt im Auto (nicht zeichnen)
         bool carExit = false;         // true = steigt aus
@@ -316,6 +385,10 @@ private:
     std::vector<Person> m_people;
     std::optional<glm::vec2> m_player;
     glm::vec2 m_playerVel{0.0f};
+    std::optional<PlayerCarBox> m_playerCar;
+    std::optional<Person> m_figure; // immer dieselbe Person
+    PlayerFigure::Mode m_figureMode = PlayerFigure::Mode::Off;
+    void dodgePlayerCar(float dt);
     uint32_t m_nextId = 1;
     std::mt19937 m_rng{12345u};
     float rnd(float a, float b);
@@ -451,9 +524,40 @@ private:
     std::vector<int> dress(int body, uint32_t seed, bool child) const;
     Person makePerson(glm::vec2 pos, float y, float heading, float childChance);
 
+    // --- Fahrgäste (PeopleRide.cpp) ---
+    struct PlatformState {
+        bool filled = false;
+        float timer = 0.0f;
+    };
+    struct Ride { // Fahrzeug mit offenen Türen
+        float t = 0.0f;
+        bool seen = true;
+        bool closing = false;
+        std::vector<float> free; // je Tür: ab dann ist sie frei
+    };
+    std::vector<Platform> m_platforms;
+    std::function<float(uint32_t)> m_rideExits;
+    std::map<uint32_t, PlatformState> m_platformState;
+    uint32_t m_rideQueue = 0;
+    // Nachbarsuche: Personen nach Bodenfeldern sortiert (statt jeder gegen jeden)
+    std::vector<int> m_cellHead, m_cellNext;
+    void buildCells();
+    template <class F> void eachNear(glm::vec2 q, F&& f) const; // Felder rund um q (alles bis 4,5 m sicher dabei)
+    void limitCrowd(int target);
+    std::map<uint32_t, Ride> m_rides;
+    int m_rideIn = 0, m_rideOut = 0;
+    const Platform* platform(uint32_t key) const;
+    float platformY(const Platform& pl, glm::vec2 q) const;
+    glm::vec2 platformSlot(const Platform& pl, int slot) const;
+    int freeSlot(const Platform& pl);
+    bool addWaiting(const Platform& pl, bool direct);
+    void updateRides(float dt, const std::vector<VehicleView>& cars);
+    void stepRide(Person& p, float dt);
+
     int targetCount() const;
     bool spawn(bool unseenOnly);
     void newErrand(Person& p);
+    void followGround(Person& p, float dt) const; // Höhe beim Gehen: wirklicher Boden statt Linie zwischen Wegpunkten
     void keepOnPath(Person& p) const; // nicht weiter als ein Stück neben dem Laufweg (sonst durch Wände)
     void startWalk(Person& p, glm::vec2 to, float toY, int place, bool enter);
     void stepPerson(Person& p, float dt, const std::vector<VehicleView>& cars, const std::vector<glm::vec3>& spots);
@@ -463,5 +567,9 @@ private:
     // Pose einer Person berechnen (Knochen anhängen)
     void posePerson(const Person& p, std::vector<glm::vec4>& bones) const;
 };
+
+// Wartebereiche aller Haltestellen mit Linie und aller Bahnhöfe mit Zug (PeopleRide.cpp)
+std::vector<People::Platform> passengerPlatforms(const RoadNetwork& roads, const LotCollection& lots, const Transit& transit,
+                                                 const Railway& railway);
 
 } // namespace tt

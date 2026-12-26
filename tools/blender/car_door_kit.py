@@ -54,20 +54,31 @@ def make_car_doors(d):
     def win_rear(z):
         return min(y1 - 0.03, y_c + (y_c2 - y_c) * t_of(z) - 0.05)
 
+    # Oberkante der Seitenscheibe an der Stelle y (folgt A-Säule und Dach der Hülle)
+    top_fn = d.get("roof_z")
+
+    def win_pos(z_low):
+        """(u, v) -> (y, z) der Scheibe; mit roof_z an der Dachlinie abgeschnitten, sonst schräge Vorderkante."""
+        def at(u, v):
+            if top_fn:
+                a, b = win_front(belt), win_rear(belt)
+                y = a + (b - a) * u
+                return y, z_low + (max(z_low + 0.004, min(zt, top_fn(y))) - z_low) * v
+            z = z_low + (zt - z_low) * v
+            return win_front(z) + (win_rear(z) - win_front(z)) * u, z
+        return at
+
     for s, tag in ((1, "p"), (-1, "n")):
         # --- Tür ---------------------------------------------------------------------
         p = Piece("%s_door_%s" % (d["name"], tag))
         _door_sheet(p, "Lack", lambda u, v: (y0 + (y1 - y0) * u, z0 + (zl - z0) * v),
                     lambda y, z: hw_fn(y, z) + 0.008, s, 8, 6, 0.05)
         # Scheibe mit Rahmen
-        _door_sheet(p, "Glas", lambda u, v: (win_front(belt + (zt - belt) * v) + (win_rear(belt + (zt - belt) * v)
-                                                                                  - win_front(belt + (zt - belt) * v)) * u,
-                                              belt + (zt - belt) * v),
-                    lambda y, z: gwf(z) + 0.012, s, 3, 4, 0.012)
-        frame = [(win_front(belt), belt), (win_front(zt), zt), (win_rear(zt), zt), (win_rear(belt), belt)]
-        for (ya, za), (yb, zb_) in zip(frame, frame[1:]):
-            p.rod("Lack", (s * (gwf(za) + 0.016), ya, za), (s * (gwf(zb_) + 0.016), yb, zb_), 0.018,
-                  segments=4, smooth=False)
+        wp = win_pos(belt)
+        _door_sheet(p, "Glas", wp, lambda y, z: gwf(z) + 0.012, s, 10, 4, 0.012)
+        frame = [wp(0, k / 3) for k in range(4)] + [wp(k / 10, 1) for k in range(1, 11)] + [wp(1, 1 - k / 3) for k in range(1, 4)]
+        frame = [q for k, q in enumerate(frame) if k == 0 or abs(q[0] - frame[k - 1][0]) + abs(q[1] - frame[k - 1][1]) > 0.006]
+        p.tube("Lack", [(s * (gwf(z) + 0.012), y, z) for (y, z) in frame], [0.018] * len(frame), sides=4, smooth=False, tip=False)
         p.rod("Lack", (s * (gwf(belt) + 0.016), win_front(belt), belt - 0.01),
               (s * (gwf(belt) + 0.016), win_rear(belt), belt - 0.01), 0.022, segments=4, smooth=False)
         # Griff, Innenverkleidung (dunkel, sieht man bei offener Tür)
@@ -83,11 +94,7 @@ def make_car_doors(d):
         g = Piece("%s_doorgap_%s" % (d["name"], tag))
         _door_sheet(g, "Reifen", lambda u, v: (y0 + (y1 - y0) * u, z0 + (zl - z0) * v),
                     lambda y, z: hw_fn(y, z) + 0.028, s, 8, 6, 0.006)
-        _door_sheet(g, "Reifen", lambda u, v: (win_front(belt - 0.03 + (zt - belt + 0.03) * v)
-                                               + (win_rear(belt - 0.03 + (zt - belt + 0.03) * v)
-                                                  - win_front(belt - 0.03 + (zt - belt + 0.03) * v)) * u,
-                                               belt - 0.03 + (zt - belt + 0.03) * v),
-                    lambda y, z: gwf(z) + 0.03, s, 3, 4, 0.006)
+        _door_sheet(g, "Reifen", win_pos(belt - 0.03), lambda y, z: gwf(z) + 0.03, s, 10, 4, 0.006)
         # Sitz-Lehne (hellerer Stoff), sieht man durch die Öffnung
         sy = y0 + (y1 - y0) * 0.62
         sx = hw_fn(sy, belt) + 0.034

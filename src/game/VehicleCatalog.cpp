@@ -138,3 +138,44 @@ int vehicleModelIndex(const char* piece) {
     return 0;
 }
 } // namespace tt
+
+namespace tt {
+const VehicleAxles& vehicleAxles(int model) {
+    // Vorder- und Hinterachse je Modell; große Fahrzeuge schlagen weiter, aber langsamer ein
+    struct Row {
+        const char* piece;
+        float front;
+        float rear;
+    };
+    static const Row rows[] = {
+        {"car_small", 1.18f, 1.20f},    {"car_compact", 1.32f, 1.32f},  {"car_sedan", 1.42f, 1.42f},  {"car_wagon", 1.44f, 1.44f},
+        {"car_suv", 1.40f, 1.40f},      {"van_minibus", 1.62f, 1.55f},  {"car_pickup", 1.72f, 1.62f}, {"car_taxi", 1.42f, 1.42f},
+        {"car_police", 1.44f, 1.44f},   {"car_luxury", 1.62f, 1.62f},   {"car_sports", 1.25f, 1.32f}, {"car_classic", 1.30f, 1.32f},
+        {"van_delivery", 1.72f, 1.55f}, {"van_ambulance", 2.12f, 1.45f}, {"truck_box", 2.68f, 2.20f},  {"truck_garbage", 3.03f, 2.43f},
+        {"truck_plow", 2.15f, 2.45f},   {"truck_fire", 2.93f, 2.20f},   {"bus_city", 2.72f, 2.75f},
+    };
+    static const std::vector<VehicleAxles> table = [] {
+        std::vector<VehicleAxles> out;
+        for (const VehicleModel& m : vehicleModels()) {
+            VehicleAxles a;
+            const std::string piece = m.piece;
+            a.rail = piece == "tram_car" || piece.rfind("train_", 0) == 0;
+            a.front = m.length * 0.30f;
+            a.rear = m.length * 0.29f;
+            for (const Row& r : rows) {
+                if (piece == r.piece) {
+                    a.front = r.front;
+                    a.rear = r.rear;
+                }
+            }
+            a.wheelbase = a.front + a.rear;
+            const bool big = a.wheelbase > 3.8f;
+            a.maxSteer = big ? 0.82f : 0.68f; // Lkw/Bus 47 Grad, Pkw 39 Grad
+            a.steerRate = big ? 0.85f : 1.05f;
+            out.push_back(a);
+        }
+        return out;
+    }();
+    return table[static_cast<size_t>(model < 0 || model >= static_cast<int>(table.size()) ? 0 : model)];
+}
+} // namespace tt

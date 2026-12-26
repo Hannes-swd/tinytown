@@ -14,6 +14,7 @@
 namespace tt {
 
 class RoadNetwork;
+double buildPriceFactor(); // Budget.h
 class LotCollection;
 class NatureCollection;
 class Utilities;
@@ -224,11 +225,14 @@ public:
         double perMinute = 0.0; // Rate
     };
     const std::vector<Loan>& loans() const { return m_loans; }
-    // Kredit aufnehmen: zurück mit 10 % Zinsen in 40 Spielminuten (Raten); höchstens 3 Kredite
+    // Kredit aufnehmen: zurück mit 10 % Zinsen in 60 Spielminuten; alle Raten zusammen nie mehr als ein Viertel der
+    // Einnahmen (dann dauert es länger); höchstens 3 Kredite
     bool takeLoan(double amount);
     // Rest sofort zurückzahlen (wenn das Geld reicht)
     bool repayLoan(size_t index);
     static constexpr int kMaxLoans = 3;
+    static constexpr double kLoanShare = 0.25;
+    double loanScale() const { return m_loanScale; } // so viel der vollen Rate wird gerade gezahlt
     // Einnahmen und Ausgaben pro Spielminute
     struct BudgetLines {
         double residential = 0.0; // Steuern Einwohner
@@ -239,8 +243,9 @@ public:
         double roads = 0.0;       // Unterhalt: Straßen
         double loans = 0.0;       // Kreditraten
         double trade = 0.0;       // Handel: verkaufte Waren und Touristen
+        double aid = 0.0;         // Starthilfe: Zuschuss zum Unterhalt
         double imports = 0.0;     // eingekaufte Waren (Nachbarstädte)
-        double income() const { return residential + commercial + industrial + trade; }
+        double income() const { return residential + commercial + industrial + trade + aid; }
         double expenses() const { return services + utilities + roads + loans + imports; }
     };
     const BudgetLines& budget() const { return m_budget; }
@@ -249,8 +254,17 @@ public:
     // --- Baukosten (siehe Budget.h) ---
     bool sandbox() const { return m_sandbox; }
     void setSandbox(bool on) { m_sandbox = on; }
-    // Reicht das Geld für etwas, das cost kostet? (Sandkasten: immer)
-    bool canAfford(double cost) const { return m_sandbox || cost <= 0.0 || m_money >= cost - 0.5; }
+    // Reicht das Geld für etwas mit dem Listenpreis cost? (Starthilfe eingerechnet; Sandkasten: immer)
+    bool canAfford(double cost) const { return m_sandbox || cost <= 0.0 || m_money >= cost * buildPriceFactor() - 0.5; }
+    // Starthilfe 0..1: volle Hilfe bis kHelpFull Einwohner, ab kHelpEnd keine mehr
+    static constexpr float kHelpFull = 150.0f;
+    static constexpr float kHelpEnd = 600.0f;
+    float startHelp() const {
+        return m_sandbox || !g_startHelp ? 0.0f
+                                         : std::clamp((kHelpEnd - static_cast<float>(m_population)) / (kHelpEnd - kHelpFull), 0.0f, 1.0f);
+    }
+    double priceFactor() const { return 1.0 - 0.5 * startHelp(); } // Bauen bis zu 50 % günstiger
+    static inline bool g_startHelp = true;                         // --nohelp: Test ohne Starthilfe
     // Bezahlen (cost > 0) bzw. Geld zurück (cost < 0); im Sandkasten nichts
     void spend(double cost);
     double spent() const { return m_spent; } // insgesamt fürs Bauen ausgegeben
@@ -415,6 +429,7 @@ private:
     float m_expensePerMin = 0.0f;
     std::array<float, 3> m_taxes{kDefaultTax, kDefaultTax, kDefaultTax};
     std::vector<Loan> m_loans;
+    double m_loanScale = 1.0;
     BudgetLines m_budget;
     double m_upkeepServices = 0.0; // pro Minute, aus rebuildSources
     double m_upkeepUtilities = 0.0;

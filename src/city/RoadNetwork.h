@@ -28,6 +28,10 @@ float roadWidth(RoadType type, int lanes = 1);
 const char* roadTypeName(RoadType type);
 // Höchste Zahl Fahrstreifen je Richtung (Gasse: 1)
 int maxLanes(RoadType type);
+// Breite einer Einbahnstraße mit genau n Fahrstreifen (2 = so breit wie die normale Straße)
+float oneWayWidth(RoadType type, int lanes);
+// Tempo in km/h, wenn für die Straße nichts eingestellt ist (Gasse 20, Straße 40, Hauptstraße 50)
+int autoSpeed(RoadType type);
 // Breite eines Fahrstreifens bei mehrspurigen Straßen
 constexpr float kLaneWidth = 3.2f;
 
@@ -52,6 +56,8 @@ public:
         int lanes = 1; // Fahrstreifen je Richtung
         float sidewalk = 0.0f; // Gehweg je Seite (0 = keiner), erhöht mit Bordstein
         bool oneWay = false;   // Einbahnstraße: Autos fahren nur von a nach b (auf allen 2 * lanes Spuren)
+        bool exactLanes = false; // Einbahnstraße mit genau lanes Spuren (sonst 2 * lanes, z. B. Kreisverkehr)
+        uint8_t speed = 0;     // Tempo in km/h, 0 = automatisch nach Art der Straße
         bool ring = false;     // Teil eines Kreisverkehrs: Einbahn gegen den Uhrzeigersinn, hat Vorfahrt
         uint8_t utilities = 0; // Leitungen entlang der Straße: Bits kUtilityPower / kUtilityWater
     };
@@ -65,7 +71,9 @@ public:
     // Ändert sich bei jeder Änderung an Leitungen und Straßen
     uint32_t utilityVersion() const { return m_utilityVersion + m_version; }
     // Fahrstreifen einer Richtung: bei Einbahnstraßen alle (2 * lanes), sonst lanes
-    static int lanesPerDirection(const Edge& e) { return e.oneWay ? 2 * e.lanes : e.lanes; }
+    static int lanesPerDirection(const Edge& e) { return e.oneWay && !e.exactLanes ? 2 * e.lanes : e.lanes; }
+    // Geltendes Tempo in km/h
+    static int speedOf(const Edge& e) { return e.speed != 0 ? e.speed : autoSpeed(e.type); }
     // Abstand der Mitte von Fahrstreifen k (0 = innen an der Mittellinie) zur Mittellinie
     // (+ = rechts in Fahrtrichtung). Einbahnstraße: k = 0 ist die linke Spur, Werte auch negativ.
     static float laneOffset(const Edge& e, int k);
@@ -101,7 +109,8 @@ public:
     // bestehende Straßen an, Kreuzungen mit bestehenden Straßen entstehen automatisch.
     // sharp[i] = true: an diesem Punkt scharfe Ecke statt Kurve.
     void addRoad(const std::vector<glm::vec2>& clickPoints, RoadType type = RoadType::Street,
-                 const std::vector<bool>& sharp = {}, int lanes = 1, bool sidewalk = false, bool oneWay = false);
+                 const std::vector<bool>& sharp = {}, int lanes = 1, bool sidewalk = false, bool oneWay = false,
+                 bool exactLanes = false, int speed = 0);
     // Einbahnstraße an/aus (Richtung a -> b). false = keine Änderung
     bool setOneWay(uint32_t edge, bool oneWay);
     // Fahrrichtung umdrehen (tauscht Anfang und Ende der Straße). false = keine Änderung
@@ -109,7 +118,11 @@ public:
     // Kreisverkehr: alle Einbahn-Bögen auf dem Kreis (Mitte, Radius) als Ring markieren
     void markRing(glm::vec2 center, float radius);
     // Fahrstreifen je Richtung einer bestehenden Straße ändern (Breite wächst mit). false = keine Änderung
+    // Einbahnstraße: lanes = alle Spuren zusammen
     bool setLanes(uint32_t edge, int lanes);
+    // Gehweg an beiden Seiten an/aus, Tempo in km/h (0 = automatisch). false = keine Änderung
+    bool setSidewalk(uint32_t edge, bool on);
+    bool setSpeed(uint32_t edge, int kmh);
 
     // Prüft eine geplante Straße: Sie darf bestehende Straßen nur an echten Kreuzungen
     // und an ihren Enden (Einmündung) berühren, und nicht zu spitz kreuzen.
@@ -119,7 +132,8 @@ public:
         const char* reason = "";
     };
     RoadCheck checkRoad(const std::vector<glm::vec2>& clickPoints, RoadType type,
-                        const std::vector<bool>& sharp = {}, int lanes = 1, bool sidewalk = false) const;
+                        const std::vector<bool>& sharp = {}, int lanes = 1, bool sidewalk = false,
+                        bool exactOneWay = false) const;
     // Ganze Breite einer Straße (Fahrbahn + Gehwege)
     static float outerWidth(const Edge& e) { return e.width + 2.0f * e.sidewalk; }
 
@@ -217,7 +231,7 @@ public:
 private:
     uint32_t addNode(glm::vec2 position);
     uint32_t addEdge(uint32_t a, uint32_t b, Polyline path, RoadType type, int lanes = 1, float sidewalk = 0.0f,
-                     bool oneWay = false);
+                     bool oneWay = false, bool exactLanes = false, int speed = 0);
     // Knoten in der Nähe, der zur gleichen Art Weg gehört (Straße bzw. Fußweg)
     uint32_t nodeNearOfClass(glm::vec2 p, float radius, bool footpath) const;
     bool nodeIsFootpath(uint32_t node) const;

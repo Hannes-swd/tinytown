@@ -1,4 +1,5 @@
 #include "game/People.h"
+#include "city/Terrain.h"
 
 #include "assets/Kit.h"
 #include "city/HouseStyle.h"
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <queue>
+#include <utility>
 #include <unordered_map>
 
 namespace tt {
@@ -70,6 +72,98 @@ glm::quat rotationBetween(glm::vec3 a, glm::vec3 b) {
     return glm::normalize(glm::quat(1.0f + d, c.x, c.y, c.z));
 }
 
+// Viele Flächen, eine Frage: liegt p in einer davon? Gleiche Rechnung wie pointInPolygon, aber nur mit den Kanten, die auf
+// der Höhe von p liegen (Zeilen à 4 m)
+class AreaIndex {
+public:
+    void add(const Polyline& area) {
+        const uint32_t id = m_count++;
+        for (size_t i = 0, j = area.size() - 1; i < area.size(); j = i++) {
+            const int r0 = rowOf(std::min(area[i].y, area[j].y));
+            const int r1 = rowOf(std::max(area[i].y, area[j].y));
+            for (int r = r0; r <= r1; ++r) {
+                m_rows[r].push_back({area[i], area[j], id});
+            }
+        }
+    }
+    bool contains(glm::vec2 p) const {
+        const auto it = m_rows.find(rowOf(p.y));
+        if (it == m_rows.end()) {
+            return false;
+        }
+        bool inside = false;
+        uint32_t area = UINT32_MAX;
+        for (const Side& e : it->second) { // Kanten einer Fläche stehen hintereinander
+            if (e.area != area) {
+                if (inside) {
+                    return true;
+                }
+                area = e.area;
+            }
+            if ((e.a.y > p.y) != (e.b.y > p.y) && p.x < (e.b.x - e.a.x) * (p.y - e.a.y) / (e.b.y - e.a.y) + e.a.x) {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
+
+private:
+    struct Side {
+        glm::vec2 a, b;
+        uint32_t area;
+    };
+    static int rowOf(float y) { return static_cast<int>(std::floor(y / 4.0f)); }
+    std::unordered_map<int, std::vector<Side>> m_rows;
+    uint32_t m_count = 0;
+};
+
+// Hindernisse für Fußgänger: Häuser (gedrehte Rechtecke) und Blockrand-Umrisse, im Raster à 16 m
+class HouseIndex {
+public:
+    explicit HouseIndex(const LotCollection& lots) {
+        for (const auto& [id, lot] : lots.lots()) {
+            for (const LotLayout::House& h : lot.layout.houses) {
+                const Box b{h.center, h.axisX, h.axisY, h.halfSize + glm::vec2(0.25f)};
+                const glm::vec2 r = glm::abs(b.ax) * b.h.x + glm::abs(b.ay) * b.h.y + 0.01f;
+                const auto i = static_cast<uint32_t>(m_boxes.size());
+                m_boxes.push_back(b);
+                for (int z = cell(b.c.y - r.y); z <= cell(b.c.y + r.y); ++z) {
+                    for (int x = cell(b.c.x - r.x); x <= cell(b.c.x + r.x); ++x) {
+                        m_grid[key(x, z)].push_back(i);
+                    }
+                }
+            }
+            for (const LotLayout::Block& b : lot.layout.blocks) {
+                if (!b.outline.empty()) {
+                    m_blocks.add(b.outline);
+                }
+            }
+        }
+    }
+    bool contains(glm::vec2 p) const {
+        if (const auto it = m_grid.find(key(cell(p.x), cell(p.y))); it != m_grid.end()) {
+            for (const uint32_t i : it->second) {
+                const Box& b = m_boxes[i];
+                const glm::vec2 d = p - b.c;
+                if (std::abs(glm::dot(d, b.ax)) < b.h.x && std::abs(glm::dot(d, b.ay)) < b.h.y) {
+                    return true;
+                }
+            }
+        }
+        return m_blocks.contains(p);
+    }
+
+private:
+    struct Box {
+        glm::vec2 c, ax, ay, h;
+    };
+    static int cell(float v) { return static_cast<int>(std::floor(v / 16.0f)); }
+    static int64_t key(int x, int z) { return (static_cast<int64_t>(x) << 32) ^ static_cast<uint32_t>(z); }
+    std::vector<Box> m_boxes;
+    std::unordered_map<int64_t, std::vector<uint32_t>> m_grid;
+    AreaIndex m_blocks;
+};
+
 float smooth01(float x) {
     x = std::clamp(x, 0.0f, 1.0f);
     return x * x * (3.0f - 2.0f * x);
@@ -116,6 +210,7 @@ const char* activityName(Activity a) {
     case Activity::Sing: return "singt";
     case Activity::Car: return "steigt ein/aus";
     case Activity::Sled: return "rodelt";
+    case Activity::Ride: return "Fahrgast";
     case Activity::Count: break;
     }
     return "?";
@@ -375,6 +470,56 @@ int People::irand(int n) { return n <= 1 ? 0 : std::uniform_int_distribution<int
 // ===========================================================================
 // Gehweg-Netz
 // ===========================================================================
+uint32_t People::edgeAt(glm::vec2 p) const {
+    uint32_t best = 0;
+    float bestDist = 1e30f;
+    for (const EdgeBox& b : m_edgeBoxes) {
+        if (p.x < b.lo.x || p.y < b.lo.y || p.x > b.hi.x || p.y > b.hi.y) {
+            continue;
+        }
+        const RoadNetwork::Edge* e = m_roads->edge(b.id);
+        if (!e) {
+            continue;
+        }
+        const ClosestPoint cp = closestPointOnPolyline(e->path, p);
+        if (cp.distance <= RoadNetwork::outerWidth(*e) * 0.5f && cp.distance < bestDist) {
+            bestDist = cp.distance;
+            best = b.id;
+        }
+    }
+    return best;
+}
+
+void People::refreshHeights() {
+    if (!m_netBuilt) {
+        return;
+    }
+    for (WalkNode& n : m_nodes) {
+        n.y = groundY(n.p);
+    }
+    for (Place& pl : m_places) {
+        pl.y = groundY(pl.p);
+    }
+}
+
+void People::followGround(Person& p, float dt) const {
+    if (glm::distance(p.groundFor, p.pos) > 0.12f) {
+        p.groundFor = p.pos;
+        p.groundAhead = groundY(p.pos);
+    }
+    float want = p.groundAhead;
+    // Ziel liegt höher als der Boden dort (Bahnsteig): auf den letzten Schritten hinauf
+    if (p.pathIndex + 1 == p.path.size()) {
+        const float d = glm::distance(p.path.back(), p.pos);
+        if (d < 1.2f) {
+            want += (p.pathY.back() - groundY(p.path.back())) * (1.0f - std::clamp((d - 0.4f) / 0.8f, 0.0f, 1.0f));
+        }
+    }
+    // Bordstein und Stufen: schneller Schritt, hinauf sofort genug, dass die Füße nicht im Boden stecken
+    const float step = dt * (want > p.y ? 6.0f : 4.0f);
+    p.y = std::max(p.y + std::clamp(want - p.y, -step, step), want - 0.5f);
+}
+
 float People::groundY(glm::vec2 p) const {
     if (m_lots) {
         if (auto s = m_lots->surfaceAt(p)) {
@@ -382,7 +527,7 @@ float People::groundY(glm::vec2 p) const {
         }
     }
     if (m_roads) {
-        if (const uint32_t e = m_roads->edgeAt(p)) {
+        if (const uint32_t e = edgeAt(p)) {
             if (const RoadNetwork::Edge* edge = m_roads->edge(e)) {
                 const ClosestPoint cp = closestPointOnPolyline(edge->path, p);
                 float y = m_roads->heightOnEdge(e, cp.arcLength) + RoadNetwork::kRoadHeight;
@@ -394,6 +539,10 @@ float People::groundY(glm::vec2 p) const {
                 return y;
             }
         }
+    }
+    // Neben Straße und Grundstück (Kreuzungsecken, Ränder): das Gelände selbst
+    if (m_terrain) {
+        return m_terrain->heightAt(p) + RoadNetwork::kRoadHeight;
     }
     return LotCollection::kLotHeight;
 }
@@ -431,6 +580,30 @@ uint32_t People::nearestNode(glm::vec2 p, float maxDist) const {
 void People::rebuild(const RoadNetwork& roads, const LotCollection& lots, const Kit& kit) {
     m_roads = &roads;
     m_lots = &lots;
+    const HouseIndex houses(lots);
+    const auto blocked = [&](glm::vec2 p) { return houses.contains(p); };
+    if (m_netBuilt && m_netRoads == roads.version() && m_netLots == lots.footprintVersion()) {
+        rebuildPlaces(kit, blocked); // nur Häuser gewachsen: Wege bleiben
+        return;
+    }
+    m_netBuilt = true;
+    m_netRoads = roads.version();
+    m_netLots = lots.footprintVersion();
+    m_edgeBoxes.clear();
+    for (const auto& [id, e] : roads.edges()) {
+        if (e.path.empty()) {
+            continue;
+        }
+        EdgeBox b{id, glm::vec2(1e30f), glm::vec2(-1e30f)};
+        for (const glm::vec2 p : e.path) {
+            b.lo = glm::min(b.lo, p);
+            b.hi = glm::max(b.hi, p);
+        }
+        const float reach = RoadNetwork::outerWidth(e) * 0.5f + 0.01f;
+        b.lo -= reach;
+        b.hi += reach;
+        m_edgeBoxes.push_back(b);
+    }
     // Ereignisse hängen an Wegen und Plätzen: neu anfangen
     m_scenes.clear();
     m_crews.clear();
@@ -452,51 +625,21 @@ void People::rebuild(const RoadNetwork& roads, const LotCollection& lots, const 
     m_doors.clear();
     m_shops.clear();
 
-    // Hindernisse: Häuser (gedrehte Rechtecke + Blockrand-Umrisse)
-    struct Box {
-        glm::vec2 c, ax, ay, h;
-    };
-    std::vector<Box> boxes;
-    std::vector<const Polyline*> blockOutlines;
-    for (const auto& [id, lot] : lots.lots()) {
-        for (const LotLayout::House& h : lot.layout.houses) {
-            boxes.push_back({h.center, h.axisX, h.axisY, h.halfSize + glm::vec2(0.25f)});
-        }
-        for (const LotLayout::Block& b : lot.layout.blocks) {
-            blockOutlines.push_back(&b.outline);
+    // Fahrbahn (Autos) bzw. ganze Straßenfläche mit Gehwegen
+    AreaIndex carAreas;
+    for (const Polyline& a : roads.carAreas()) {
+        if (!a.empty()) {
+            carAreas.add(a);
         }
     }
-    auto blocked = [&](glm::vec2 p) {
-        for (const Box& b : boxes) {
-            const glm::vec2 d = p - b.c;
-            if (std::abs(glm::dot(d, b.ax)) < b.h.x && std::abs(glm::dot(d, b.ay)) < b.h.y) {
-                return true;
-            }
+    AreaIndex roadAreas;
+    for (const Polyline& a : roads.areas()) {
+        if (!a.empty()) {
+            roadAreas.add(a);
         }
-        for (const Polyline* o : blockOutlines) {
-            if (pointInPolygon(*o, p)) {
-                return true;
-            }
-        }
-        return false;
-    };
-    // Fahrbahn (Autos) bzw. ganze Straßenfläche mit Gehwegen
-    auto onRoad = [&](glm::vec2 p) {
-        for (const Polyline& a : roads.carAreas()) {
-            if (pointInPolygon(a, p)) {
-                return true;
-            }
-        }
-        return false;
-    };
-    auto inFootprint = [&](glm::vec2 p) {
-        for (const Polyline& a : roads.areas()) {
-            if (pointInPolygon(a, p)) {
-                return true;
-            }
-        }
-        return false;
-    };
+    }
+    auto onRoad = [&](glm::vec2 p) { return carAreas.contains(p); };
+    auto inFootprint = [&](glm::vec2 p) { return roadAreas.contains(p); };
 
     // 1. Gehwege entlang der Bordsteinkanten
     struct Strand {
@@ -599,7 +742,6 @@ void People::rebuild(const RoadNetwork& roads, const LotCollection& lots, const 
     }
 
     // 2. Enden der Gehweg-Stücke um Ecken verbinden (gleiche Straßenseite, kurzer Sprung ohne Fahrbahn)
-    const size_t sidewalkCount = m_nodes.size();
     auto link = [&](uint32_t a, uint32_t b) {
         if (a == b || std::find(m_nodes[a].next.begin(), m_nodes[a].next.end(), b) != m_nodes[a].next.end()) {
             return;
@@ -615,10 +757,27 @@ void People::rebuild(const RoadNetwork& roads, const LotCollection& lots, const 
         }
         return false;
     };
+    // Gehweg-Punkte im Umkreis (aufsteigend); Raster enthält noch keine Überwege
+    auto nodesNear = [&](glm::vec2 p, float radius) {
+        std::vector<uint32_t> out;
+        const auto cell = [&](float v, float lo, int n) {
+            return std::clamp(static_cast<int>(std::floor((v - lo) / kGridCell)), 0, n - 1);
+        };
+        if (m_gridW > 0 && m_gridH > 0) {
+            for (int z = cell(p.y - radius, m_gridMin.y, m_gridH); z <= cell(p.y + radius, m_gridMin.y, m_gridH); ++z) {
+                for (int x = cell(p.x - radius, m_gridMin.x, m_gridW); x <= cell(p.x + radius, m_gridMin.x, m_gridW); ++x) {
+                    const std::vector<uint32_t>& list = m_grid[static_cast<size_t>(z * m_gridW + x)];
+                    out.insert(out.end(), list.begin(), list.end());
+                }
+            }
+            std::sort(out.begin(), out.end());
+        }
+        return out;
+    };
     for (const Strand& s : strands) {
         for (uint32_t end : {s.nodes.front(), s.nodes.back()}) {
             const glm::vec2 p = m_nodes[end].p;
-            for (uint32_t other = 0; other < sidewalkCount; ++other) {
+            for (const uint32_t other : nodesNear(p, 4.0f)) {
                 if (other == end) {
                     continue;
                 }
@@ -640,7 +799,7 @@ void People::rebuild(const RoadNetwork& roads, const LotCollection& lots, const 
         for (int sd = 0; sd < 2; ++sd) {
             const glm::vec2 want = z.pos + z.across * (sd == 0 ? -curb : curb);
             float bestD = 3.5f;
-            for (uint32_t n = 0; n < sidewalkCount; ++n) {
+            for (const uint32_t n : nodesNear(want, 3.5f)) {
                 const float d = glm::length(m_nodes[n].p - want);
                 if (d < bestD && !crossesRoad(m_nodes[n].p, want)) {
                     bestD = d;
@@ -698,9 +857,32 @@ void People::rebuild(const RoadNetwork& roads, const LotCollection& lots, const 
         n.y = groundY(n.p);
     }
 
-    // 4. Türen und Schaufenster aus den Bauteilen der Häuser
+    rebuildPlaces(kit, blocked);
+
+    // Leute, deren Weg ins Leere führt, gehen neu los
+    for (Person& p : m_people) {
+        p.path.clear();
+        p.pathY.clear();
+        p.pathCross.clear();
+        p.pathZebra.clear();
+        p.pathIndex = 0;
+        if (p.activity == Activity::Walk || p.activity == Activity::WaitCross) {
+            p.activity = Activity::Idle;
+            p.timer = rnd(0.5f, 2.0f);
+        }
+        p.goalPlace = -1;
+    }
+    std::fprintf(stderr, "[Leute] Gehweg: %zu Punkte (%d Überwege, %d Teile), %zu Türen, %zu Schaufenster\n",
+                 m_nodes.size(), crossings, m_compCount, m_doors.size(), m_shops.size());
+}
+
+// Türen und Schaufenster aus den Bauteilen der Häuser. Wer schon zu einer Tür unterwegs ist, behält sie
+void People::rebuildPlaces(const Kit& kit, const std::function<bool(glm::vec2)>& blocked) {
+    const std::vector<Place> before = std::exchange(m_places, {});
+    m_doors.clear();
+    m_shops.clear();
     const auto& kp = kit.pieces();
-    for (const PiecePlacement& pp : lots.pieces()) {
+    for (const PiecePlacement& pp : m_lots->pieces()) {
         if (pp.piece < 0 || pp.piece >= static_cast<int>(kp.size())) {
             continue;
         }
@@ -732,22 +914,38 @@ void People::rebuild(const RoadNetwork& roads, const LotCollection& lots, const 
         m_places.push_back(place);
         (door ? m_doors : m_shops).push_back(idx);
     }
-
-    // Leute, deren Weg ins Leere führt, gehen neu los
+    // Alte Nummern auf die neuen Plätze umschreiben (-1 = diese Tür gibt es nicht mehr)
+    const auto renumber = [&](int old) {
+        if (old < 0 || old >= static_cast<int>(before.size())) {
+            return -1;
+        }
+        const Place& was = before[static_cast<size_t>(old)];
+        for (const uint32_t i : was.kind == PlaceKind::Door ? m_doors : m_shops) {
+            if (glm::distance(m_places[i].p, was.p) < 0.5f) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    };
+    for (Scene& s : m_scenes) {
+        s.place = renumber(s.place);
+    }
     for (Person& p : m_people) {
-        p.path.clear();
-        p.pathY.clear();
-        p.pathCross.clear();
-        p.pathZebra.clear();
-        p.pathIndex = 0;
-        if (p.activity == Activity::Walk || p.activity == Activity::WaitCross) {
+        if (p.goalPlace < 0) {
+            continue;
+        }
+        p.goalPlace = renumber(p.goalPlace);
+        if (p.goalPlace < 0 && p.activity == Activity::Walk && p.scene == 0) { // Ziel verschwunden: neu losgehen
+            p.path.clear();
+            p.pathY.clear();
+            p.pathCross.clear();
+            p.pathZebra.clear();
+            p.pathIndex = 0;
+            p.goalEnter = false;
             p.activity = Activity::Idle;
             p.timer = rnd(0.5f, 2.0f);
         }
-        p.goalPlace = -1;
     }
-    std::fprintf(stderr, "[Leute] Gehweg: %zu Punkte (%d Überwege, %d Teile), %zu Türen, %zu Schaufenster\n",
-                 m_nodes.size(), crossings, m_compCount, m_doors.size(), m_shops.size());
 }
 
 std::vector<uint32_t> People::findPath(uint32_t from, uint32_t to) const {
@@ -957,6 +1155,8 @@ void People::newErrand(Person& p) {
     }
     p.hasLook = false;
     p.group = -1;
+    p.stopKey = 0;
+    p.rideStage = 0;
     p.waitCrossAt = -1;
     const float r = rnd(0.0f, 1.0f);
     const uint32_t here = nearestNode(p.pos, 8.0f);
@@ -968,18 +1168,26 @@ void People::newErrand(Person& p) {
                 return static_cast<int>(i);
             }
         }
-        return -1;
+        // große Stadt: Zufallstreffer in der Nähe sind selten, dann gezielt unter den nahen Zielen wählen
+        int pick = -1;
+        int seen = 0;
+        for (const uint32_t i : list) {
+            if (glm::length(m_places[i].p - p.pos) < radius && m_places[i].node != UINT32_MAX && m_comp[m_places[i].node] == comp && irand(++seen) == 0) {
+                pick = static_cast<int>(i);
+            }
+        }
+        return pick;
     };
     const bool night = m_hour < 6.0f || m_hour > 21.0f;
-    if (r < (night ? 0.1f : 0.45f)) {
+    if (!p.leaving && r < (night ? 0.1f : 0.45f)) {
         const int s = nearPlace(m_shops, 90.0f);
         if (s >= 0) {
             startWalk(p, m_places[static_cast<size_t>(s)].p, m_places[static_cast<size_t>(s)].y, s, false);
             return;
         }
     }
-    if (r < 0.8f || p.age > 160.0f) {
-        const int d = nearPlace(m_doors, p.age > 160.0f ? 60.0f : 110.0f);
+    if (r < 0.8f || p.leaving) {
+        const int d = nearPlace(m_doors, p.leaving ? 140.0f : 110.0f);
         if (d >= 0) {
             startWalk(p, m_places[static_cast<size_t>(d)].p, m_places[static_cast<size_t>(d)].y, d, true);
             return;
@@ -992,6 +1200,17 @@ void People::newErrand(Person& p) {
             startWalk(p, m_nodes[n].p, m_nodes[n].y, -1, false);
             return;
         }
+    }
+    uint32_t pick = UINT32_MAX;
+    int seen = 0;
+    for (uint32_t n = 0; n < m_nodes.size(); ++n) {
+        if (!m_nodes[n].crossing && m_comp[n] == comp && glm::length(m_nodes[n].p - p.pos) < 70.0f && irand(++seen) == 0) {
+            pick = n;
+        }
+    }
+    if (pick != UINT32_MAX) {
+        startWalk(p, m_nodes[pick].p, m_nodes[pick].y, -1, false);
+        return;
     }
     p.activity = Activity::Idle;
     p.timer = rnd(2.0f, 5.0f);
@@ -1091,6 +1310,88 @@ void People::carDoors(const std::vector<CarDoor>& doors) {
     }
 }
 
+void People::updatePlayerFigure(float dt, const PlayerFigure& f) {
+    using Mode = PlayerFigure::Mode;
+    if (m_outfits.empty() || f.mode == Mode::Off) {
+        m_figureMode = Mode::Off;
+        return;
+    }
+    dt = std::min(dt, 0.05f);
+    if (!m_figure) {
+        m_figure = makePerson(f.pos, f.y, f.heading, 0.0f);
+        m_figure->scale = 1.0f;
+        m_figure->carry = false;
+        m_figure->posture = 0.0f;
+        m_figure->stride = 1.0f;
+    }
+    Person& p = *m_figure;
+    p.y = f.y;
+    if (f.mode != m_figureMode) {
+        p.gone = false;
+        p.hidden = false;
+        p.companion = 0;
+        p.hasLook = false;
+        p.duck = 0.0f;
+        p.carT = 0.0f;
+        p.carCar = f.car;
+        p.carSpot = f.spot;
+        p.carSide = f.side;
+        p.carFwd = f.forward;
+        p.carExit = f.mode == Mode::GetOut;
+        p.boarding = f.mode != Mode::Walk;
+        p.activity = f.mode == Mode::Walk ? Activity::Walk : Activity::Car;
+        if (f.mode == Mode::GetOut) {
+            p.hidden = true;
+            p.duck = 1.0f;
+            p.pos = f.spot - f.side * 0.85f;
+            p.heading = headingOf(f.side);
+            p.curSpeed = p.blendWalk = 0.0f;
+        }
+        if (m_figureMode == Mode::Off && f.mode == Mode::Walk) {
+            p.curSpeed = p.blendWalk = 0.0f;
+        }
+        m_figureMode = f.mode;
+    }
+    if (f.mode == Mode::Walk) {
+        p.pos = f.pos;
+        p.heading = f.heading;
+        p.curSpeed = f.speed;
+        p.gesture += dt;
+        p.blendWalk += (std::clamp(p.curSpeed / 0.6f, 0.0f, 1.0f) - p.blendWalk) * std::min(1.0f, dt * 6.0f);
+        const float stepLen = p.scale * p.stride * (0.42f + 0.24f * std::min(p.curSpeed, 1.6f));
+        p.phase = std::fmod(p.phase + p.curSpeed * dt / (2.0f * stepLen), 1.0f);
+    } else if (!p.gone) {
+        const int boards = m_boardCount; // zählt nicht als Fahrer aus der Stadt
+        stepPerson(p, dt, {}, {});
+        m_boardCount = boards;
+    }
+}
+
+// Vor dem Auto des Spielers (und dicht daneben) tritt man zur Seite
+void People::dodgePlayerCar(float dt) {
+    if (!m_playerCar) {
+        return;
+    }
+    const PlayerCarBox& b = *m_playerCar;
+    const glm::vec2 r(-b.f.y, b.f.x);
+    const float look = std::clamp(b.speed * 0.8f, -6.0f, 14.0f);
+    for (Person& p : m_people) {
+        if (p.hidden || p.lying > 0.05f || p.boarding || std::abs(p.y - b.y) > 1.6f) {
+            continue;
+        }
+        const glm::vec2 d = p.pos - b.c;
+        const float z = glm::dot(d, b.f);
+        const float x = glm::dot(d, r);
+        const float wide = b.hw + 0.55f;
+        if (std::abs(x) > wide || z > b.hl + 0.4f + std::max(look, 0.0f) || z < -b.hl - 0.4f + std::min(look, 0.0f)) {
+            continue;
+        }
+        const float s = std::abs(x) > 0.05f ? (x > 0.0f ? 1.0f : -1.0f) : ((p.id & 1u) ? 1.0f : -1.0f);
+        const float hurry = std::abs(b.speed) > 1.0f ? 3.6f : 1.4f;
+        p.pos += r * (s * std::min(hurry * dt, wide - std::abs(x)));
+    }
+}
+
 void People::setCarDoor(Person& p, const CarDoor& e, bool exiting) const {
     glm::vec2 f(e.forward.x, e.forward.z);
     f = glm::length(f) > 1e-4f ? glm::normalize(f) : glm::vec2(0.0f, 1.0f);
@@ -1157,6 +1458,12 @@ std::vector<People::DoorState> People::doorStates() const {
         const uint32_t car = p.carCar;
         if (o > 0.01f && car != 0) {
             out.push_back({car, o, glm::vec3(p.carSide.x, 0.0f, p.carSide.y)});
+        }
+    }
+    if (m_figure && m_figureMode != PlayerFigure::Mode::Off && !m_figure->gone) {
+        const float o = carDoorOpen(*m_figure);
+        if (o > 0.01f) {
+            out.push_back({m_figure->carCar, o, glm::vec3(m_figure->carSide.x, 0.0f, m_figure->carSide.y)});
         }
     }
     return out;
@@ -1387,6 +1694,68 @@ void People::prefill(int steps, float hour) {
     }
 }
 
+namespace {
+constexpr float kCell = 5.0f;
+constexpr int kCellMask = 1023;
+int cellOf(int x, int y) { return static_cast<int>((static_cast<uint32_t>(x) * 73856093u ^ static_cast<uint32_t>(y) * 19349663u) & kCellMask); }
+constexpr float kStayTime = 150.0f; // danach geht eine Person nur noch nach Hause
+constexpr int kExtraPeople = 120;   // so viele dürfen über dem Ziel unterwegs sein (Aussteiger u. a.)
+} // namespace
+
+void People::buildCells() {
+    m_cellHead.assign(kCellMask + 1, -1);
+    m_cellNext.assign(m_people.size(), -1);
+    for (size_t i = 0; i < m_people.size(); ++i) {
+        const glm::vec2 q = m_people[i].pos;
+        const int c = cellOf(static_cast<int>(std::floor(q.x / kCell)), static_cast<int>(std::floor(q.y / kCell)));
+        m_cellNext[i] = m_cellHead[static_cast<size_t>(c)];
+        m_cellHead[static_cast<size_t>(c)] = static_cast<int>(i);
+    }
+}
+
+template <class F> void People::eachNear(glm::vec2 q, F&& f) const {
+    const int cx = static_cast<int>(std::floor(q.x / kCell)), cy = static_cast<int>(std::floor(q.y / kCell));
+    int done[9];
+    int n = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int c = cellOf(cx + dx, cy + dy);
+            if (std::find(done, done + n, c) != done + n) {
+                continue; // zwei Felder im selben Fach: nicht doppelt
+            }
+            done[n++] = c;
+            for (int i = m_cellHead[static_cast<size_t>(c)]; i >= 0; i = m_cellNext[static_cast<size_t>(i)]) {
+                f(static_cast<size_t>(i));
+            }
+        }
+    }
+}
+
+// Obergrenze: sind trotz allem zu viele unterwegs, verschwinden die ältesten, am weitesten von der Kamera entfernten
+void People::limitCrowd(int target) {
+    std::vector<std::pair<float, size_t>> order;
+    int free = 0;
+    for (size_t i = 0; i < m_people.size(); ++i) {
+        const Person& p = m_people[i];
+        if (p.stopKey != 0 || p.scene != 0 || p.marker != 0 || p.boardCar != 0 || p.boarding || p.gone) {
+            continue;
+        }
+        ++free;
+        const float eye = glm::length(glm::vec3(p.pos.x, p.y, p.pos.y) - m_eye);
+        if (p.unseen > 0.5f || eye > 60.0f) {
+            order.emplace_back(p.age + eye, i);
+        }
+    }
+    const int over = free - (target + kExtraPeople);
+    if (over <= 0) {
+        return;
+    }
+    std::sort(order.begin(), order.end(), std::greater<>());
+    for (size_t k = 0; k < order.size() && static_cast<int>(k) < over; ++k) {
+        m_people[order[k].second].gone = true;
+    }
+}
+
 void People::update(float dt, float hour, const std::vector<VehicleView>& cars, const std::vector<glm::vec3>& spots) {
     m_hour = hour;
     dt = std::min(dt, 0.1f);
@@ -1439,15 +1808,26 @@ void People::update(float dt, float hour, const std::vector<VehicleView>& cars, 
     const int target = targetCount();
     static float spawnTimer = 0.0f;
     spawnTimer -= dt;
-    if (static_cast<int>(m_people.size()) < target && spawnTimer <= 0.0f) {
+    int walkers = 0; // Fahrgäste kommen zusätzlich
+    for (const Person& p : m_people) {
+        walkers += p.stopKey == 0 ? 1 : 0;
+    }
+    if (walkers < target && spawnTimer <= 0.0f) {
         spawn(m_hasViewer);
         spawnTimer = 0.15f;
     }
     updateScenes(dt);
+    updateRides(dt, cars);
     const glm::vec2 center(m_target.x, m_target.z);
-    int surplus = static_cast<int>(m_people.size()) - target;
+    int surplus = walkers - target;
+    limitCrowd(target);
+    buildCells();
     for (Person& p : m_people) {
         p.age += dt;
+        if (p.gone) {
+            continue;
+        }
+        p.leaving = p.leaving || p.age > kStayTime;
         const glm::vec3 wp(p.pos.x, p.y + 1.0f, p.pos.y);
         const bool seen = visible(wp, 1.0f);
         p.unseen = seen ? 0.0f : p.unseen + dt;
@@ -1456,7 +1836,7 @@ void People::update(float dt, float hour, const std::vector<VehicleView>& cars, 
             p.gone = true;
             continue;
         }
-        if (surplus > 0 && p.activity == Activity::Walk && !p.goalEnter && p.boardCar == 0 && p.scene == 0 &&
+        if (surplus > 0 && p.activity == Activity::Walk && !p.goalEnter && p.boardCar == 0 && p.stopKey == 0 && p.scene == 0 &&
             p.marker == 0 && p.unseen > 3.0f) {
             p.gone = true;
             --surplus;
@@ -1480,9 +1860,13 @@ void People::update(float dt, float hour, const std::vector<VehicleView>& cars, 
             return q.lying > 0.05f || q.activity == Activity::Hug || q.boarding || q.activity == Activity::Fallen ||
                    q.activity == Activity::Sled;
         };
+        buildCells();
         for (size_t i = 0; i < m_people.size(); ++i) {
             Person& a = m_people[i];
-            for (size_t j = i + 1; j < m_people.size(); ++j) {
+            eachNear(a.pos, [&](size_t j) {
+                if (j <= i) {
+                    return;
+                }
                 Person& b = m_people[j];
                 // Liegt einer: Abstand zum Körper (Strecke Füße -> Kopf), nicht nur zu den Füßen
                 auto bodyPoint = [](const Person& lyingP, glm::vec2 q) {
@@ -1499,7 +1883,7 @@ void People::update(float dt, float hour, const std::vector<VehicleView>& cars, 
                 const float dl = glm::length(d);
                 const float minD = (a.lying > 0.2f || b.lying > 0.2f) ? 0.5f : ((a.child || b.child) ? 0.45f : 0.55f);
                 if (dl >= minD || (a.activity == Activity::Hug && b.activity == Activity::Hug)) {
-                    continue;
+                    return;
                 }
                 d = dl > 1e-4f ? d / dl : glm::vec2(1.0f, 0.0f);
                 const float wa = pinned(a) ? 0.0f : (a.activity == Activity::Walk ? 1.0f : 0.25f);
@@ -1507,19 +1891,21 @@ void People::update(float dt, float hour, const std::vector<VehicleView>& cars, 
                 // zwei Gehende, die sich festgefahren haben: kurz eng aneinander vorbei statt ewig schieben
                 if (a.activity == Activity::Walk && b.activity == Activity::Walk && a.stuckT > 1.5f && b.stuckT > 1.5f &&
                     dl > minD * 0.6f) {
-                    continue;
+                    return;
                 }
                 if (wa + wb <= 0.0f) {
-                    continue;
+                    return;
                 }
                 const float move = std::min(minD - dl, 2.0f * dt) / (wa + wb);
                 a.pos -= d * move * wa;
                 b.pos += d * move * wb;
                 keepOnPath(a);
                 keepOnPath(b);
-            }
+            });
         }
     }
+
+    dodgePlayerCar(dt);
 
     // Plaudern: zwei, die sich begegnen, bleiben manchmal stehen
     if (m_people.size() > 1) {
@@ -1540,12 +1926,12 @@ void People::update(float dt, float hour, const std::vector<VehicleView>& cars, 
             const size_t maxChat = m_people.size() / 8; // höchstens etwa jeder Achte plaudert
             for (size_t i = 0; i < m_people.size() && chatting + 2 <= maxChat; ++i) {
                 Person& a = m_people[i];
-                if (a.activity != Activity::Walk || a.child || a.age < 5.0f || nearCrossing(a) || a.scene || a.marker || a.run) {
+                if (a.activity != Activity::Walk || a.child || a.age < 5.0f || nearCrossing(a) || a.stopKey || a.scene || a.marker || a.run) {
                     continue;
                 }
                 for (size_t j = i + 1; j < m_people.size(); ++j) {
                     Person& b = m_people[j];
-                    if (b.activity != Activity::Walk || b.child || b.age < 5.0f || nearCrossing(b) || b.scene || b.marker || b.run) {
+                    if (b.activity != Activity::Walk || b.child || b.age < 5.0f || nearCrossing(b) || b.stopKey || b.scene || b.marker || b.run) {
                         continue;
                     }
                     const float d = glm::length(a.pos - b.pos);
@@ -1578,7 +1964,7 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
     float wantHeading = p.heading;
 
     // Gaffer: bei einem Einsatz in der Nähe stehen bleiben und hinschauen
-    if (!spots.empty() && (p.activity == Activity::Walk || p.activity == Activity::Idle) && !p.goalEnter && p.boardCar == 0 &&
+    if (!spots.empty() && (p.activity == Activity::Walk || p.activity == Activity::Idle) && !p.goalEnter && p.boardCar == 0 && p.stopKey == 0 &&
         p.scene == 0 && p.marker == 0) {
         for (const glm::vec3& s : spots) {
             const float d = glm::length(glm::vec2(s.x, s.z) - p.pos);
@@ -1607,6 +1993,12 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
                 p.carT = 0.0f;
                 p.boarding = true;
                 p.hasLook = false;
+                p.path.clear();
+                break;
+            }
+            if (p.stopKey != 0) { // an der Haltestelle
+                p.activity = Activity::Ride;
+                p.rideStage = 1;
                 p.path.clear();
                 break;
             }
@@ -1659,9 +2051,10 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
         // Ausweichen: früh zur Seite gehen statt ineinander zu laufen. Wer steht, ist ein Hindernis
         // mit mehr Abstand; Entgegenkommende gehen beide nach rechts; hinter Langsameren her bremsen.
         glm::vec2 avoid(0.0f);
-        for (const Person& o : m_people) {
+        eachNear(p.pos, [&](size_t oi) {
+            const Person& o = m_people[oi];
             if (&o == &p || o.gone) {
-                continue;
+                return;
             }
             glm::vec2 op = o.pos;
             if (o.lying > 0.2f) { // liegt: nächster Punkt auf dem Körper (Füße -> Kopf nach hinten)
@@ -1675,16 +2068,16 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
             const bool standing = o.activity != Activity::Walk || o.curSpeed < 0.3f;
             const float range = standing ? 2.4f : 2.8f;
             if (dl > range || dl < 1e-3f) {
-                continue;
+                return;
             }
             const float ahead = glm::dot(d, to);
             const float lat = glm::dot(d, side); // > 0: der andere ist rechts von mir
             if (ahead < -0.1f) {
-                continue; // hinter mir
+                return; // hinter mir
             }
             const float clear = standing ? (o.activity == Activity::Shovel ? 1.4f : 0.95f) : 0.8f;
             if (std::abs(lat) > clear + 0.3f) {
-                continue; // läuft eh vorbei
+                return; // läuft eh vorbei
             }
             const float w = (range - dl) / range;
             const glm::vec2 oDir(std::sin(o.heading), std::cos(o.heading));
@@ -1704,7 +2097,7 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
                     wantSpeed *= std::clamp((dl - 0.45f) / 0.55f, 0.15f, 1.0f);
                 }
             }
-        }
+        });
         // Spieler zu Fuß (Ego-Modus): wie ein Hindernis, dem man früh ausweicht; kommt er entgegen, rechts halten
         if (m_player) {
             const glm::vec2 d = *m_player - p.pos;
@@ -1733,19 +2126,13 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
         keepOnPath(p);
         // kein Durchkommen (z. B. liegt jemand quer auf dem Gehweg): nach einer Weile umkehren
         p.stuckT = p.curSpeed < 0.15f ? p.stuckT + dt : 0.0f;
-        if (p.stuckT > 6.0f && !p.goalEnter && p.scene == 0 && p.marker == 0 && p.boardCar == 0) {
+        if (p.stuckT > 6.0f && p.scene == 0 && p.marker == 0 && p.boardCar == 0) {
             p.stuckT = 0.0f;
             newErrand(p);
             break;
         }
         // Höhe entlang des Wegs
-        const float prevY = p.pathIndex > 0 ? p.pathY[p.pathIndex - 1] : p.y;
-        const glm::vec2 prevP = p.pathIndex > 0 ? p.path[p.pathIndex - 1] : p.pos;
-        const float segLen = glm::length(target - prevP);
-        const float f = segLen > 1e-3f ? std::clamp(1.0f - glm::length(target - p.pos) / segLen, 0.0f, 1.0f) : 1.0f;
-        // Bordstein: kurzer Schritt statt Rampe
-        const float targetY = p.pathY[p.pathIndex];
-        p.y = std::abs(targetY - prevY) > 0.06f ? (f > 0.5f ? targetY : prevY) : glm::mix(prevY, targetY, f);
+        followGround(p, dt);
         // Ab und zu nach einem Auto schauen, das vorbeifährt
         glm::vec3 car;
         if (!p.hasLook && hashf(p.seed + static_cast<uint32_t>(p.age * 0.5f)) < 0.3f &&
@@ -1822,6 +2209,12 @@ void People::stepPerson(Person& p, float dt, const std::vector<VehicleView>& car
         }
         break;
     }
+    case Activity::Ride:
+        stepRide(p, dt);
+        if (p.gone) {
+            return;
+        }
+        break;
     case Activity::Sled:
         break; // das Ereignis Rodeln bewegt die Kinder
     case Activity::Window:
@@ -2128,25 +2521,29 @@ void People::posePerson(const Person& p, std::vector<glm::vec4>& bones) const {
         }
     }
 
-    // Haltung im Stehen (je Person fest): 0 locker, 1 Hände in den Taschen, 2 Hände auf dem Rücken, 3 verschränkt
+    // Haltung im Stehen (je Person fest): 0 locker, 1 Hände in den Taschen, 2 Hände auf dem Rücken, 3 Hände vor dem Bauch
     const int standStyle = p.child ? (hashf(p.seed + 77u) < 0.6f ? 0 : 1) : static_cast<int>(hashf(p.seed + 77u) * 4.0f) % 4;
     auto standHands = [&](int style) {
         switch (style) {
         case 1:
             reachL = reachR = true;
-            handTargetL = -U * 0.50f + F * 0.13f + R * 0.03f;
-            handTargetR = -U * 0.50f + F * 0.13f - R * 0.03f;
+            handTargetL = -U * 0.47f + F * 0.10f - R * 0.10f; // seitlich an der Hüfte, außen am Mantel
+            handTargetR = -U * 0.47f + F * 0.10f + R * 0.10f;
             break;
         case 2:
             reachL = reachR = true;
             handTargetL = -U * 0.46f - F * 0.17f + R * 0.13f;
             handTargetR = -U * 0.44f - F * 0.19f - R * 0.13f;
             break;
-        case 3:
+        case 3: { // Hände vor dem Bauch zusammen, ab und zu warm reiben (verschränkt ginge durch den Mantel)
             reachL = reachR = true;
-            handTargetL = -U * 0.30f + F * 0.30f + R * 0.27f;
-            handTargetR = -U * 0.26f + F * 0.33f - R * 0.25f;
+            const float rub = smooth01((std::sin(t * 0.45f + static_cast<float>(p.seed % 11u)) - 0.55f) / 0.2f);
+            const float slide = 0.03f * std::sin(t * 9.0f) * rub;
+            const float lift = 0.10f * rub;
+            handTargetL = -U * (0.40f - lift) + F * (0.36f + slide) + R * 0.10f;
+            handTargetR = -U * (0.38f - lift) + F * (0.37f - slide) - R * 0.10f;
             break;
+        }
         default:
             elbowL = elbowR = 12.0f;
             break;
@@ -2158,7 +2555,7 @@ void People::posePerson(const Person& p, std::vector<glm::vec4>& bones) const {
     switch (p.activity) {
     case Activity::Window:
         spineLean -= 4.0f;
-        standHands(standStyle == 3 ? 1 : standStyle); // vorm Schaufenster nicht verschränkt
+        standHands(standStyle == 3 ? 1 : standStyle); // vorm Schaufenster: Hände in den Taschen
         break;
     case Activity::Chat: {
         // Abwechselnd reden (Hände gestikulieren, Kopf bewegt sich) und zuhören (nicken, Hände ruhig)
@@ -2201,12 +2598,17 @@ void People::posePerson(const Person& p, std::vector<glm::vec4>& bones) const {
             handTargetR = F * (d.x * fw.x + d.z * fw.y) + R * (d.x * rw.x + d.z * rw.y) + U * d.y;
             handTargetR = handTargetR * 0.7f + U * 0.1f;
         } else {
-            standHands(standStyle == 0 ? 3 : standStyle); // zuschauen: oft verschränkt
+            standHands(standStyle == 0 ? 3 : standStyle); // zuschauen: oft Hände vor dem Bauch
         }
         break;
     case Activity::WaitCross:
         standHands(standStyle == 3 ? 0 : (standStyle == 2 ? 0 : standStyle));
         break;
+    case Activity::Ride:
+        if (p.rideStage != 1 || p.curSpeed > 0.2f) {
+            break;
+        }
+        [[fallthrough]];
     case Activity::Idle:
         if (hashf(p.seed + 21u) < 0.3f) { // aufs Handy schauen: beide Hände, Daumen tippen
             reachL = reachR = true;
@@ -2625,6 +3027,11 @@ void People::buildDraw(std::vector<std::vector<InstanceData>>& perMesh, std::vec
             }
         }
     }
+    // Spieler am eigenen Auto; nicht, solange die Kamera noch in seinem Kopf ist
+    if (m_figure && m_figureMode != PlayerFigure::Mode::Off && !m_figure->hidden && !m_figure->gone &&
+        glm::length(glm::vec3(m_figure->pos.x, m_figure->y + 1.6f, m_figure->pos.y) - m_eye) > 0.95f) {
+        drawFigure(*m_figure);
+    }
     // Schneemänner und Schneebälle (starr: ein Knochen, eine Pose für alle)
     auto rigidPose = [&](const PropMesh& pm) -> long {
         if (pm.mesh < 0 || !boneRoom(pm.skel)) {
@@ -2737,11 +3144,17 @@ std::string People::stats() const {
             ++onZebra;
         }
     }
+    int sunk = 0; // stecken deutlich im Boden
+    for (const Person& p : m_people) {
+        if (!p.hidden && p.lying < 0.05f && p.rideStage < 2 && p.y < groundY(p.pos) - 0.3f) {
+            ++sunk;
+        }
+    }
     int busy = 0;
     for (uint8_t b : m_zebraBusy) {
         busy += b;
     }
-    std::string scenes;
+    std::string scenes = sunk > 0 ? "IM BODEN " + std::to_string(sunk) : "";
     for (int k = 0; k < static_cast<int>(SceneKind::Count); ++k) {
         if (m_sceneCount[k] > 0) {
             scenes += std::string(scenes.empty() ? "" : ", ") + sceneName(static_cast<SceneKind>(k)) + " " + std::to_string(m_sceneCount[k]);
@@ -2759,9 +3172,13 @@ std::string People::stats() const {
                   m_people.size(), targetCount(), counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7],
                   onZebra, busy, m_zebraCount, dogs, sleds, riders, drivers, m_exitCount, m_boardCount);
     std::string out = buf;
-    char extra[160];
-    std::snprintf(extra, sizeof(extra), "; %zu Ereignisse laufen, %zu Einsatz-Gruppen, %zu Schneemaenner", m_scenes.size(),
-                  m_crews.size(), m_snowmen.size());
+    int waiting = 0;
+    for (const Person& p : m_people) {
+        waiting += p.stopKey != 0 && p.rideStage <= 1 ? 1 : 0;
+    }
+    char extra[240];
+    std::snprintf(extra, sizeof(extra), "; %zu Ereignisse laufen, %zu Einsatz-Gruppen, %zu Schneemaenner; Fahrgaeste: %d warten, %d ein-, %d ausgestiegen",
+                  m_scenes.size(), m_crews.size(), m_snowmen.size(), waiting, m_rideIn, m_rideOut);
     out += extra;
     if (!scenes.empty()) {
         out += " (bisher: " + scenes + ")";
@@ -2777,6 +3194,15 @@ std::string People::stats() const {
             }
         }
     }
+    float oldest = 0.0f;
+    int leaving = 0;
+    for (const Person& p : m_people) {
+        if (p.stopKey == 0) {
+            oldest = std::max(oldest, p.age);
+            leaving += p.leaving ? 1 : 0;
+        }
+    }
+    out += "; aelteste Person " + std::to_string(static_cast<int>(oldest)) + " s, " + std::to_string(leaving) + " auf dem Heimweg";
     out += "; zu nah: " + std::to_string(tooClose);
     return out;
 }

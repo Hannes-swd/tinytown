@@ -1,5 +1,6 @@
 #include "render/Renderer.h"
 
+#include "game/Hitch.h"
 #include "geometry/Mesh.h"
 #include "render/VkCheck.h"
 #include "render/VulkanContext.h"
@@ -640,6 +641,8 @@ void Renderer::savePipelineCache() {
     out.write(data.data(), static_cast<std::streamsize>(size));
 }
 
+constexpr int kGlassRole = 3; // Role::Glass in city/HouseStyle.h
+
 MeshHandle Renderer::createMesh(const MeshData& data) {
     m_meshes.emplace_back();
     const auto handle = static_cast<MeshHandle>(m_meshes.size() - 1);
@@ -667,8 +670,26 @@ void Renderer::updateMesh(MeshHandle handle, const MeshData& data) {
     mesh.vertices = createHostBuffer(allocator, vbSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     mesh.indices = createHostBuffer(allocator, ibSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
     std::memcpy(mesh.vertices.mapped, data.vertices.data(), vbSize);
-    std::memcpy(mesh.indices.mapped, data.indices.data(), ibSize);
-    mesh.indexCount = static_cast<uint32_t>(data.indices.size());
+    // Dreiecke der Fensterscheiben ans Ende sortieren (Rolle steht in color.r, markiert durch color.g < 0)
+    auto* out = static_cast<uint32_t*>(mesh.indices.mapped);
+    const auto isGlass = [&](size_t i) {
+        const glm::vec3& c = data.vertices[data.indices[i]].color;
+        return c.g < -0.5f && static_cast<int>(c.r + 0.5f) == kGlassRole;
+    };
+    uint32_t n = 0;
+    for (const bool glass : {false, true}) {
+        if (glass) {
+            mesh.glassFirst = n;
+        }
+        for (size_t i = 0; i + 2 < data.indices.size(); i += 3) {
+            if (isGlass(i) == glass) {
+                out[n++] = data.indices[i];
+                out[n++] = data.indices[i + 1];
+                out[n++] = data.indices[i + 2];
+            }
+        }
+    }
+    mesh.indexCount = n;
 }
 
 InstanceHandle Renderer::createInstances(std::span<const InstanceData> data) {
@@ -829,12 +850,19 @@ void Renderer::drawFrame(const FrameParams& params, std::span<const SceneObject>
         savePipelineCache(); // gleich sichern, falls das Spiel später hart beendet wird
     }
 
-    VK_CHECK(vkWaitForFences(device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX));
+    {
+        hitch::Wait hw;
+        VK_CHECK(vkWaitForFences(device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX));
+    }
     releaseRetiredBuffers();
 
     uint32_t imageIndex = 0;
-    VkResult acquire = vkAcquireNextImageKHR(device, m_ctx.swapchain(), UINT64_MAX, frame.imageAvailable,
-                                             VK_NULL_HANDLE, &imageIndex);
+    VkResult acquire = VK_SUCCESS;
+    {
+        hitch::Wait hw;
+        acquire = vkAcquireNextImageKHR(device, m_ctx.swapchain(), UINT64_MAX, frame.imageAvailable, VK_NULL_HANDLE,
+                                        &imageIndex);
+    }
     if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
         recreateSwapchain();
         return;
@@ -878,7 +906,11 @@ void Renderer::drawFrame(const FrameParams& params, std::span<const SceneObject>
     present.pSwapchains = &swapchain;
     present.pImageIndices = &imageIndex;
 
-    VkResult presentResult = vkQueuePresentKHR(m_ctx.graphicsQueue(), &present);
+    VkResult presentResult = VK_SUCCESS;
+    {
+        hitch::Wait hw;
+        presentResult = vkQueuePresentKHR(m_ctx.graphicsQueue(), &present);
+    }
     if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR || m_resized) {
         recreateSwapchain();
     } else {
@@ -888,7 +920,7 @@ void Renderer::drawFrame(const FrameParams& params, std::span<const SceneObject>
     m_frameIndex = (m_frameIndex + 1) % kFramesInFlight;
 }
 
-void Renderer::drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> objects, DrawPass pass) {
+void Renderer::drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> objects, DrawPass pass, MeshPart part) {
     MeshHandle bound = kInvalidMesh;
     for (const SceneObject& object : objects) {
         const DrawPass objectPass = object.glow        ? DrawPass::Glow
@@ -907,6 +939,11 @@ void Renderer::drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> obj
             continue;
         }
         const GpuMesh& mesh = m_meshes[object.mesh];
+        const uint32_t first = part == MeshPart::Glass ? mesh.glassFirst : 0;
+        const uint32_t end = part == MeshPart::Body ? mesh.glassFirst : mesh.indexCount;
+        if (first >= end) {
+            continue;
+        }
         if (object.mesh != bound) {
             VkDeviceSize offset = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertices.buffer, &offset);
@@ -921,7 +958,7 @@ void Renderer::drawObjects(VkCommandBuffer cmd, std::span<const SceneObject> obj
         push.color = glm::vec4(object.color, 1.0f);
         push.size = glm::vec4(object.size, static_cast<float>(object.surface));
         vkCmdPushConstants(cmd, m_pipelineLayout, kPushStages, 0, sizeof(push), &push);
-        vkCmdDrawIndexed(cmd, mesh.indexCount, inst.count, 0, 0, 0);
+        vkCmdDrawIndexed(cmd, end - first, inst.count, first, 0, 0);
     }
 }
 
@@ -1006,10 +1043,14 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
 
     vkCmdBeginRendering(cmd, &scenePass);
     setViewportAndScissor(cmd, extent);
-    // Sobald der volle Shader (Zimmer) fertig übersetzt ist, wird er benutzt
-    const VkPipeline scenePipeline = roomsReady() ? m_fullScenePipeline : m_scenePipeline;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scenePipeline);
-    drawObjects(cmd, objects, DrawPass::Solid);
+    // Sobald der volle Shader (Zimmer) fertig übersetzt ist, zeichnet er die Fensterscheiben
+    const bool rooms = roomsReady();
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_scenePipeline);
+    drawObjects(cmd, objects, DrawPass::Solid, rooms ? MeshPart::Body : MeshPart::All);
+    if (rooms) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_fullScenePipeline);
+        drawObjects(cmd, objects, DrawPass::Solid, MeshPart::Glass);
+    }
     // Rauch und Schneeflocken: nach allem Festen, halbtransparent
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_particlePipeline);
     drawObjects(cmd, objects, DrawPass::Particles);
